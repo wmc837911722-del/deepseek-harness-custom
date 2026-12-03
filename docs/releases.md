@@ -8,7 +8,9 @@ Codex CLI 适配器 `0.4.4` 在提示中给出多行工具参数的 JSON 写法�
 
 IM 的独立更新见 [IM 定制版 5.11.0+local.weixintickets.8](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/im-v5.11.0-local.8)。微信派给 Bot 的任务在出现支持的工具审批时，原私聊会收到操作说明和一次性编号。可直接回复「批准 #编号」或「拒绝 #编号」。审批与电脑端共用同一次请求。需要查看完整命令、输入内容或其他敏感细节的操作仍由电脑端审批。
 
-Bots 的独立更新见 [Bots v1.0.6](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/v1.0.6)。收到请求的 Bot 根据实际岗位、部门和对话上下文理解职责范围。职责外的工作由该 Bot 调用派单工具创建真实工单，并把原请求中的授权限制带到对应部门。新建 Bot 自动获得同一职责规则。
+Bots `1.0.7` 优化了定时任务卡片。卡片显示可读的重复计划摘要，完整规则可以展开，长规则和指令会在面板内换行。 [Bots v1.0.7](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/v1.0.7)
+
+收到请求的 Bot 根据实际岗位、部门和对话上下文理解职责范围。职责外的工作由该 Bot 调用派单工具创建真实工单，并把原请求中的授权限制带到对应部门。新建 Bot 自动获得同一职责规则。
 
 进行中的 Bots 聊天会在下一可处理的步骤读取用户补充。Bot 根据当前聊天的工单上下文决定更新哪条任务。直接回复工单会把补充送给它的执行者。
 

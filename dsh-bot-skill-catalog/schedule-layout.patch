@@ -1,0 +1,267 @@
+--- a/client.js
++++ b/client.js
+@@ -576,6 +576,7 @@
+         return s % 3600 === 0 ? { ...base, mode: 'every', everyN: s / 3600, everyUnit: 'hours' } : { ...base, mode: 'every', everyN: Math.max(1, Math.round(s / 60)), everyUnit: 'minutes' };
+       }
+       if (k === 'cron' && timing.cron) return { ...base, mode: 'cron', cron: timing.cron.expression || base.cron, tz: timing.cron.time_zone || base.tz };
++      if (k === 'rrule' && str(timing.rrule).trim()) return { ...base, mode: 'rrule', rrule: timing.rrule };
+       if (k === 'at' && timing.at) {
+         const ms = toMs(timing.at);
+         return { ...base, mode: 'at', at: Number.isFinite(ms) ? localInput(ms) : base.at };
+@@ -613,6 +614,8 @@
+           if (expression.split(' ').length !== 5) return { error: 'errCron' };
+           return { kind: 'cron', cron: { expression, time_zone: tz } };
+         }
++        case 'rrule':
++          return str(form.rrule).trim() ? { kind: 'rrule', rrule: form.rrule } : { error: 'errTime' };
+         default:
+           return { error: 'errTime' };
+       }
+@@ -950,6 +953,23 @@
+ .dshb-chip:hover{color:${C.primary};background:${C.hover}}
+ .dshb-chip[data-active=true]{color:${C.label};border-color:${C.label};background:${tint(C.label, 10)}}
+ .dshb-scroll{overflow:auto;scrollbar-width:thin;min-height:0}
++.dshb-schedules{flex:1;min-width:0;padding:20px 24px 28px}
++.dshb-schedule-page{max-width:820px;min-width:0;display:flex;flex-direction:column;gap:16px}
++.dshb-schedule-page>section>div:first-child{flex-wrap:wrap;overflow-wrap:anywhere}
++.dshb-schedule-card{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px 12px;min-width:0}
++.dshb-schedule-info{display:flex;flex:1 1 240px;align-items:flex-start;gap:12px;min-width:0}
++.dshb-schedule-title{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;min-width:0}
++.dshb-schedule-title>strong{min-width:0;overflow-wrap:anywhere;font-weight:600}
++.dshb-schedule-actions{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:2px;max-width:100%;margin-inline-start:auto}
++.dshb-schedule-timing,.dshb-schedule-prompt{min-width:0;overflow-wrap:anywhere}
++.dshb-schedule-window{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px}
++.dshb-schedule-interval{white-space:nowrap}
++.dshb-schedule-prompt pre{white-space:pre-wrap;overflow-wrap:anywhere}
++.dshb-schedule-prompt table{width:100%;table-layout:fixed}
++.dshb-schedule-rule summary{width:fit-content;max-width:100%;padding-block:3px;color:${C.muted};cursor:pointer;font-size:${TINY}}
++.dshb-schedule-rule summary:hover{color:${C.primary}}
++.dshb-schedule-rule summary:focus-visible{outline:2px solid ${C.label};outline-offset:2px}
++.dshb-schedule-rule pre{margin:4px 0 0;color:${C.muted};white-space:pre-wrap;overflow-wrap:anywhere;font-size:${TINY};user-select:text}
+ .dshb-spinner{display:inline-block;flex:none;width:14px;height:14px;border-radius:50%;corner-shape:round;border:2px solid ${tint(C.label, 25)};border-top-color:${C.label};animation:dshb-spin .8s linear infinite}
+ .dshb-appcard{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid ${C.border1};border-radius:12px;background:${C.layer1};transition:border-color .12s,box-shadow .12s;min-width:0}
+ .dshb-appcard:hover{border-color:${C.border};box-shadow:0 2px 10px rgba(0,0,0,.06)}
+@@ -7788,6 +7808,52 @@
+     // --- schedules tab ---------------------------------------------------------------
+ 
+     const MODES = ['at', 'every', 'daily', 'weekly', 'cron'];
++    function scheduleWindow(rule) {
++      const lines = rule.trim().split(/\r?\n/);
++      const definition = lines.at(-1);
++      if (lines.length > 2 || (lines.length === 2 && !/^DTSTART[:;]/.test(lines[0])) || !definition.startsWith('RRULE:')) return;
++      const pairs = definition.slice(6).split(';').map((part) => part.split('='));
++      const fields = new Map(pairs);
++      const keys = ['FREQ', 'BYHOUR', 'BYMINUTE', 'BYSECOND', 'BYSETPOS'];
++      // Only describe a daily window when the rule actually contains uniformly spaced daily times.
++      if (pairs.length !== fields.size || pairs.some(([key, value, extra]) => !keys.includes(key) || !value || extra !== undefined) ||
++          fields.get('FREQ') !== 'DAILY' || fields.get('BYSECOND') !== '0') return;
++      const values = (key, max) => {
++        const value = fields.get(key);
++        if (!value || !/^\d+(?:,\d+)*$/.test(value)) return [];
++        const numbers = value.split(',').map(Number);
++        return numbers.every((n, i) => n <= max && (i === 0 || n > numbers[i - 1])) ? numbers : [];
++      };
++      const hours = values('BYHOUR', 23);
++      const minutes = values('BYMINUTE', 59);
++      let slots = hours.flatMap((hour) => minutes.map((minute) => hour * 60 + minute));
++      if (fields.has('BYSETPOS')) {
++        const positions = values('BYSETPOS', slots.length);
++        if (!positions.length || positions[0] === 0) return;
++        slots = positions.map((position) => slots[position - 1]);
++      }
++      const step = slots[1] - slots[0];
++      if (!step || !slots.every((slot, i) => i === 0 || slot - slots[i - 1] === step)) return;
++      const clock = (slot) => `${pad(Math.floor(slot / 60))}:${pad(slot % 60)}`;
++      return { start: clock(slots[0]), end: clock(slots.at(-1)), step };
++    }
++
++    function ScheduleTiming({ t, task }) {
++      const rule = task.timing?.kind === 'rrule' ? str(task.timing.rrule) : '';
++      const window = rule ? scheduleWindow(rule) : null;
++      const zone = /^DTSTART;TZID=([-+\w/]+):/m.exec(rule)?.[1];
++      return h(
++        'div',
++        { className: 'dshb-schedule-timing', style: { fontSize: SMALL, color: C.muted }, 'data-dsh-bots-timing': true },
++        rule ? h('div', { className: 'dshb-schedule-window' },
++          h('span', null, window ? t('scheduleDailyWindow', window) : t('scheduleCustomRecurrence')),
++          window ? h('span', { className: 'dshb-schedule-interval' }, t('timingEveryMinutes', { n: window.step })) : null,
++          zone ? h('span', null, zone) : null,
++        ) : describeTiming(t, task.timing, task.describe),
++        rule ? h('details', { className: 'dshb-schedule-rule' }, h('summary', null, t('scheduleOriginalRule')), h('pre', null, rule)) : null,
++      );
++    }
++
+     function SchedulesTab({ t, bot, toast, catalog }) {
+       const [items, setItems] = useState(null);
+       const [failed, setFailed] = useState(false);
+@@ -7836,7 +7902,8 @@
+         if (timing.error) return void toast(t(timing.error), 'error');
+         if (!e.title.trim() || !e.prompt.trim()) return void toast(t('errTitlePrompt'), 'error');
+         setBusyId('form');
+-        postJson('schedules/save', { botId: bot.id, ...(e.id ? { id: e.id } : {}), title: e.title.trim(), prompt: e.prompt.trim(), timing })
++        const keepOriginalTiming = e.id && e.form.mode === 'rrule';
++        postJson('schedules/save', { botId: bot.id, ...(e.id ? { id: e.id } : {}), title: e.title.trim(), prompt: e.prompt.trim(), ...(keepOriginalTiming ? {} : { timing }) })
+           .then((r) => {
+             if (r?.ok) {
+               toast(e.id ? t('scheduleUpdated') : t('scheduleCreated'));
+@@ -7851,10 +7918,10 @@
+       const list = items ?? [];
+       return h(
+         'div',
+-        { className: 'dshb-scroll', style: { flex: 1, padding: '20px 24px 28px' } },
++        { className: 'dshb-scroll dshb-schedules' },
+         h(
+           'div',
+-          { style: { maxWidth: 820, display: 'flex', flexDirection: 'column', gap: 16 } },
++          { className: 'dshb-schedule-page' },
+           h(
+             Section,
+             {
+@@ -7878,30 +7945,34 @@
+                       const last = task.lastDelivery?.deliveredAt;
+                       return h(
+                         'div',
+-                        { key: task.id, className: 'dshb-card', 'data-dsh-bots-task': task.id, style: { display: 'flex', gap: 12, alignItems: 'flex-start', opacity: active ? 1 : 0.72 } },
+-                        h('span', { style: { width: 32, height: 32, borderRadius: 9, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: active ? tint(C.label, 14) : C.layer2, color: active ? C.label : C.faint, flex: 'none' } }, Icon.clock(16)),
++                        { key: task.id, className: 'dshb-card dshb-schedule-card', 'data-dsh-bots-task': task.id, style: { opacity: active ? 1 : 0.72 } },
+                         h(
+                           'div',
+-                          { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 } },
++                          { className: 'dshb-schedule-info' },
++                          h('span', { style: { width: 32, height: 32, borderRadius: 9, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: active ? tint(C.label, 14) : C.layer2, color: active ? C.label : C.faint, flex: 'none' } }, Icon.clock(16)),
+                           h(
+                             'div',
+-                            { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
+-                            h('span', { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, task.title || t('untitled')),
+-                            h(Badge, { color: active ? C.ok : ended ? C.faint : C.warn }, t(`taskStatus_${task.status}`) || task.status),
+-                            task.executionActive ? h(Badge, { color: C.label }, t('runningNow')) : null,
++                            { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 } },
++                            h(
++                              'div',
++                              { className: 'dshb-schedule-title' },
++                              h('strong', null, task.title || t('untitled')),
++                              h(Badge, { color: active ? C.ok : ended ? C.faint : C.warn }, t(`taskStatus_${task.status}`) || task.status),
++                              task.executionActive ? h(Badge, { color: C.label }, t('runningNow')) : null,
++                            ),
++                            h(ScheduleTiming, { t, task }),
++                            h(
++                              'div',
++                              { style: { display: 'flex', gap: '4px 14px', flexWrap: 'wrap', fontSize: TINY, color: C.faint, overflowWrap: 'anywhere' } },
++                              active && Number.isFinite(next) ? h('span', { title: fmtDate(next) }, t('nextRun', { when: fmtAgo(t, next) })) : null,
++                              last ? h('span', { title: fmtDate(toMs(last)) }, t('lastRun', { when: fmtAgo(t, last) })) : h('span', null, t('neverRun')),
++                            ),
++                            task.prompt ? h('div', { className: 'dshb-schedule-prompt', style: { fontSize: SMALL, color: C.muted, marginTop: 2, padding: '6px 9px', borderRadius: 8, background: C.layer2 } }, h(Clamp, { t, text: task.prompt, lines: 2 })) : null,
+                           ),
+-                          h('div', { style: { fontSize: SMALL, color: C.muted }, 'data-dsh-bots-timing': true }, describeTiming(t, task.timing, task.describe)),
+-                          h(
+-                            'div',
+-                            { style: { display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: TINY, color: C.faint } },
+-                            active && Number.isFinite(next) ? h('span', { title: fmtDate(next) }, t('nextRun', { when: fmtAgo(t, next) })) : null,
+-                            last ? h('span', { title: fmtDate(toMs(last)) }, t('lastRun', { when: fmtAgo(t, last) })) : h('span', null, t('neverRun')),
+-                          ),
+-                          task.prompt ? h('div', { style: { fontSize: SMALL, color: C.muted, marginTop: 2, padding: '6px 9px', borderRadius: 8, background: C.layer2 } }, h(Clamp, { t, text: task.prompt, lines: 2 })) : null,
+                         ),
+                         h(
+                           'div',
+-                          { style: { display: 'flex', alignItems: 'center', gap: 2, flex: 'none' } },
++                          { className: 'dshb-schedule-actions' },
+                           ended ? null : h(Switch, { on: active, disabled: busy, title: active ? t('pause') : t('resume'), onChange: (on) => void act(task, 'schedules/toggle', { id: task.id, active: on }, on ? t('resumed') : t('paused')) }),
+                           h(Btn, { size: 'sm', kind: 'ghost', icon: Icon.play(12), title: t('runNow'), disabled: busy, onClick: () => void act(task, 'schedules/run', { id: task.id }, t('ranNow')) }),
+                           h(Btn, { size: 'sm', kind: 'ghost', icon: Icon.edit(12), title: t('edit'), disabled: busy, onClick: () => setEditing({ id: task.id, title: str(task.title), prompt: str(task.prompt), form: formFromTiming(task.timing, zone) }) }),
+@@ -7980,7 +8051,7 @@
+           draft
+             ? h(
+                 'form',
+-                { onSubmit: save, className: 'dshb-card', style: { display: 'grid', gap: 10 }, 'data-dsh-bots-event-form': true },
++                { onSubmit: save, className: 'dshb-card', style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 10 }, 'data-dsh-bots-event-form': true },
+                 h(Field, { label: t('eventSource') },
+                   h('select', { className: 'dshb-input', value: draft.ticketId, disabled: busy, onChange: (e) => change('ticketId', e.target.value), 'data-dsh-bots-event-source': true },
+                     h('option', { value: '' }, t('eventChooseSource')),
+@@ -8022,14 +8093,16 @@
+       const f = value.form;
+       const setF = (p) => onChange({ ...value, form: { ...f, ...p } });
+       const built = buildTiming(f);
+-      const tzField = h(Field, { label: t('timeZone'), style: { minWidth: 180, flex: 1, maxWidth: 320 } }, h(Input, { value: f.tz, onChange: (e) => setF({ tz: e.target.value }), list: 'dshb-zones' }));
++      const modes = f.rrule ? ['rrule', ...MODES] : MODES;
++      const tzField = h(Field, { label: t('timeZone'), style: { flex: '1 1 180px', maxWidth: 320 } }, h(Input, { value: f.tz, onChange: (e) => setF({ tz: e.target.value }), list: 'dshb-zones' }));
+       const timeField = h(Field, { label: t('atTime'), style: { width: 130 } }, h(Input, { type: 'time', value: f.time, onChange: (e) => setF({ time: e.target.value }) }));
+       let body;
+-      if (f.mode === 'at') body = h(Field, { label: t('onceAt'), style: { maxWidth: 260 } }, h(Input, { type: 'datetime-local', value: f.at, onChange: (e) => setF({ at: e.target.value }) }));
++      if (f.mode === 'rrule') body = h(ScheduleTiming, { t, task: { timing: built } });
++      else if (f.mode === 'at') body = h(Field, { label: t('onceAt'), style: { maxWidth: 260 } }, h(Input, { type: 'datetime-local', value: f.at, onChange: (e) => setF({ at: e.target.value }) }));
+       else if (f.mode === 'every')
+         body = h(
+           'div',
+-          { style: { display: 'flex', alignItems: 'flex-end', gap: 8 } },
++          { style: { display: 'flex', alignItems: 'flex-end', flexWrap: 'wrap', gap: 8 } },
+           h(Field, { label: t('every'), style: { width: 110 } }, h(Input, { type: 'number', min: 1, value: f.everyN, onChange: (e) => setF({ everyN: e.target.value }) })),
+           h('select', { className: 'dshb-input', value: f.everyUnit, onChange: (e) => setF({ everyUnit: e.target.value }), style: { width: 130 } }, h('option', { value: 'minutes' }, t('minutes')), h('option', { value: 'hours' }, t('hours'))),
+         );
+@@ -8062,7 +8135,7 @@
+         body = h(
+           'div',
+           { style: { display: 'flex', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' } },
+-          h(Field, { label: t('cronExpr'), hint: t('cronHint'), style: { flex: 1, minWidth: 200 } }, h(Input, { mono: true, value: f.cron, onChange: (e) => setF({ cron: e.target.value }) })),
++          h(Field, { label: t('cronExpr'), hint: t('cronHint'), style: { flex: '1 1 200px' } }, h(Input, { mono: true, value: f.cron, onChange: (e) => setF({ cron: e.target.value }) })),
+           tzField,
+         );
+       return h(
+@@ -8077,18 +8150,18 @@
+           h(
+             'div',
+             { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+-            MODES.map((m) => h('button', { key: m, type: 'button', className: 'dshb-chip', 'data-active': f.mode === m, 'data-dsh-bots-mode': m, onClick: () => setF({ mode: m }) }, t(`mode_${m}`))),
++            modes.map((m) => h('button', { key: m, type: 'button', className: 'dshb-chip', 'data-active': f.mode === m, 'data-dsh-bots-mode': m, onClick: () => setF({ mode: m }) }, t(`mode_${m}`))),
+           ),
+         ),
+         body,
+         h('datalist', { id: 'dshb-zones' }, [localZone(), 'UTC', 'Asia/Shanghai', 'Asia/Singapore', 'Asia/Tokyo', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles'].map((z, i) => h('option', { key: `${z}${i}`, value: z }))),
+-        h(
++        f.mode === 'rrule' ? null : h(
+           'div',
+           { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: SMALL, color: built.error ? C.error : C.muted } },
+           Icon.clock(13),
+-          built.error ? t(built.error) : describeTiming(t, built),
++          h('span', { style: { minWidth: 0, overflowWrap: 'anywhere' } }, built.error ? t(built.error) : describeTiming(t, built)),
+         ),
+-        h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } }, h(Btn, { onClick: onCancel }, t('cancel')), h(Btn, { kind: 'primary', disabled: busy || Boolean(built.error), onClick: onSave, 'data-dsh-bots-save-schedule': true }, busy ? t('saving') : value.id ? t('save') : t('createSchedule'))),
++        h('div', { style: { display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 } }, h(Btn, { onClick: onCancel }, t('cancel')), h(Btn, { kind: 'primary', disabled: busy || Boolean(built.error), onClick: onSave, 'data-dsh-bots-save-schedule': true }, busy ? t('saving') : value.id ? t('save') : t('createSchedule'))),
+       );
+     }
+ 
+@@ -12433,6 +12506,7 @@
+         mode_daily: 'Daily',
+         mode_weekly: 'Weekly',
+         mode_cron: 'Custom (cron)',
++        mode_rrule: 'Original recurrence',
+         onceAt: 'Date and time',
+         every: 'Every',
+         minutes: 'minutes',
+@@ -12474,6 +12548,9 @@
+         timingCron: 'Cron “{expr}” ({zone})',
+         timingAt: 'Once at {when}',
+         timingRrule: 'Repeats: {rule}',
++        scheduleDailyWindow: 'Daily window {start}–{end}',
++        scheduleCustomRecurrence: 'Custom recurrence',
++        scheduleOriginalRule: 'View original rule',
+         timingUnknown: 'Custom timing',
+         everyDay: 'Every day',
+         weekdays: 'Weekdays',
+@@ -13706,6 +13783,7 @@
+         mode_daily: '每天',
+         mode_weekly: '每周',
+         mode_cron: '自定义（cron）',
++        mode_rrule: '原有重复规则',
+         onceAt: '日期和时间',
+         every: '每隔',
+         minutes: '分钟',
+@@ -13747,6 +13825,9 @@
+         timingCron: 'Cron“{expr}”（{zone}）',
+         timingAt: '一次：{when}',
+         timingRrule: '重复：{rule}',
++        scheduleDailyWindow: '每日时段 {start}–{end}',
++        scheduleCustomRecurrence: '自定义重复规则',
++        scheduleOriginalRule: '查看原始规则',
+         timingUnknown: '自定义时间',
+         everyDay: '每天',
+         weekdays: '工作日',
