@@ -4,7 +4,7 @@
 
 ## 单插件更新
 
-Codex CLI 适配器的独立更新见 [Codex CLI v0.3.5](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/codex-cli-v0.3.5)。下载该发布页的 `dsh-plugin-codex-cli-0.3.5.tgz` 与校验文件，按下方的安装方式替换。
+Codex CLI 适配器的独立更新见 [Codex CLI v0.3.6](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/codex-cli-v0.3.6)。下载该发布页的 `dsh-plugin-codex-cli-0.3.6.tgz` 与校验文件，按下方的安装方式替换。
 
 ## 安装包清单
 

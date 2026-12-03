@@ -53,8 +53,12 @@ function fixture() {
 }
 
 const popover = 'conversation.input.model.options'
-function clickEvent(seat = { disabled: false }) {
-  return { stopPropagation() {}, currentTarget: { parentElement: { parentElement: { querySelector: () => seat } } } }
+function clickEvent(seat = { disabled: false }, nested = false) {
+  const card = { querySelectorAll: () => seats }
+  const seats = seat ? [{ ...seat, closest: () => card }] : []
+  if (nested) seats.unshift({ disabled: false, closest: () => ({}) })
+  const wrapper = { parentElement: {}, closest: selector => selector === '[data-composer-card]' ? card : null }
+  return { stopPropagation() {}, currentTarget: { parentElement: wrapper } }
 }
 test('the composer bolt directly switches on and back without replacing the model or its effort', async () => {
   const { bolt, state, selections } = fixture()
@@ -69,6 +73,14 @@ test('the composer bolt directly switches on and back without replacing the mode
   assert.equal(on.props['aria-pressed'], true)
   await on.props.onClick(clickEvent())
   assert.deepEqual(selections[1], { provider: normal, model: model.id, reasoningEffort: 'high' })
+})
+
+test('the native composer seat can authorize switching while a right-slot session snapshot is unavailable', async () => {
+  const { bolt, selections } = fixture()
+  const control = bolt('conversation.input.right', { useSession: () => undefined })
+  assert.equal(control.props.disabled, false)
+  await control.props.onClick(clickEvent())
+  assert.deepEqual(selections, [{ provider: fast, model: model.id, reasoningEffort: 'high' }])
 })
 
 test('the popover bolt preserves provider-default effort and exposes selection failures', async () => {
@@ -102,6 +114,7 @@ test('unsupported, locked, pending and stale controls cannot switch a different 
   assert.equal(bolt(popover, { locked: true }).props.disabled, true)
   assert.equal(bolt('conversation.input.right', { useSession: get => get({ removed: true }) }).props.disabled, true)
   await bolt().props.onClick(clickEvent({ disabled: true }))
+  await bolt().props.onClick(clickEvent({ disabled: true }, true))
   await bolt().props.onClick(clickEvent(null))
   state.current.model = 'default'
   assert.equal(bolt().props.disabled, true)

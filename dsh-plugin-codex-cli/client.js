@@ -35,7 +35,10 @@ window.__ModuleLoader__.load({
     }
 
     function modelSeat(wrapper) {
-      return wrapper?.parentElement?.querySelector('button[aria-haspopup="menu"][style*="--dsh-model-anchor"]')
+      const card = wrapper?.closest('[data-composer-card]')
+      if (!card) return undefined
+      const seats = card.querySelectorAll('button[aria-haspopup="menu"][style*="--dsh-model-anchor"]')
+      return Array.from(seats).find(seat => seat.closest('[data-composer-card]') === card)
     }
 
     function FastButton({ directory, snapshot, locked, placement, labels, reportFailure, t }) {
@@ -86,21 +89,21 @@ window.__ModuleLoader__.load({
 
     function ComposerFast({ directory, useSession, labels, t }) {
       const snapshot = useModelSnapshot(directory)
-      const locked = useSession(session => Boolean(session.removed || session.subagent)) !== false
+      const locked = useSession(session => Boolean(session.removed || session.subagent)) === true
       const visible = isCodex(snapshot.current)
       const wrapper = React.useRef(null)
       const [seatLocked, setSeatLocked] = React.useState(false)
       const [error, setError] = React.useState('')
       React.useLayoutEffect(() => {
-        const row = wrapper.current?.parentElement
-        if (!visible || !row) return
+        const card = wrapper.current?.closest('[data-composer-card]')
+        if (!visible || !card) return
         const update = () => {
           const seat = modelSeat(wrapper.current)
           setSeatLocked(!seat || seat.disabled)
         }
         update()
         const observer = new MutationObserver(update)
-        observer.observe(row, { subtree: true, childList: true, attributes: true,
+        observer.observe(card, { subtree: true, childList: true, attributes: true,
           attributeFilter: ['disabled'] })
         return () => observer.disconnect()
       }, [directory, visible])
