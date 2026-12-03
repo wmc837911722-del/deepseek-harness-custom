@@ -191,24 +191,34 @@ test('native and once-double-encoded argument objects reach Harness as JSON with
   assert.equal((await cfg.requests()).length, 1)
 })
 
-test('literal control characters in JSON string values reach Harness losslessly without a correction', async t => {
+test('raw control characters in arguments prompt fresh JSON generation before any tool delivery', async t => {
   const text = 'First "quoted" line with a \\path\r\n\tNext line\u0000.\n'.repeat(500)
   const encoded = JSON.stringify(text)
   const literal = encoded.replaceAll('\\r', '\r').replaceAll('\\n', '\n').replaceAll('\\t', '\t').replaceAll('\\u0000', '\u0000')
   const input = '{\n  "nested": [' + literal + '], "largeInteger": 9007199254740993, "pattern": "a\\\\d"\n}'
-  const batch = { text: '', toolCalls: [
-    { name: 'write', arguments: input },
-    { name: 'write', arguments: JSON.stringify(input) },
-  ] }
-  const cfg = await scriptedTurns(t, [batch, correctedBatch])
-  const events = await collect(repairOptions, cfg)
-  const calls = events.filter(event => event.type === 'tool-call-delta')
-  assert.equal((await cfg.requests()).length, 1)
-  assert.equal(calls.length, 2)
-  for (const call of calls) {
-    assert.equal(call.name, 'write')
-    assert.deepEqual(JSON.parse(call.argumentsDelta).nested, [text])
-    assert.match(call.argumentsDelta, /"largeInteger": 9007199254740993, "pattern": "a\\\\d"/)
+  const corrected = '{"nested":[' + encoded + '],"largeInteger":9007199254740993,"pattern":"a\\\\d"}'
+  for (const draft of [input, JSON.stringify(input)]) {
+    const cfg = await scriptedTurns(t, [
+      { text: 'Discarded draft', toolCalls: [malformedBatch.toolCalls[0], { name: 'grep', arguments: draft }] },
+      { text: '', toolCalls: [{ name: 'grep', arguments: corrected }] },
+    ])
+    const events = await collect(repairOptions, cfg)
+    const calls = events.filter(event => event.type === 'tool-call-delta')
+    const requests = await cfg.requests()
+    assert.equal(requests.length, 2)
+    assert.deepEqual(calls.map(call => [call.name, call.argumentsDelta]), [['grep', corrected]])
+    assert.ok(events.every(event => event.type !== 'text-delta'))
+    const first = JSON.parse(requests[0].input)
+    const retry = JSON.parse(requests[1].input)
+    assert.deepEqual(retry.conversation, first.conversation)
+    assert.equal(retry.toolCallCorrection.tool, 'grep')
+    assert.equal(retry.toolCallCorrection.callIndex, 1)
+    assert.match(retry.toolCallCorrection.reason, /unescaped control character/)
+    assert.doesNotMatch(requests[1].input, /Discarded draft|discarded-draft|First/)
+    const example = requests[0].instructions.match(/^Serialization example only: (.+)$/m)
+    assert.equal(JSON.parse(JSON.parse(example[1]).arguments).command, 'pwd\nls')
+    assert.match(requests[0].instructions, /JSON\.parse\(arguments\)/)
+    assert.deepEqual(JSON.parse(calls[0].argumentsDelta).nested, [text])
   }
 })
 

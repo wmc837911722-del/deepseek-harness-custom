@@ -168,6 +168,26 @@ function runNative(bridge, messages) {
     }, { executable: '/nonexistent/codex', modelEntry: { slug: fast.model, service_tiers: [{ id: 'priority' }] }, fast: true, native })))
 }
 
+test('a bound Codex turn regenerates malformed tool JSON before handing any calls to Harness', async () => {
+  const invalid = '{"path":"before\nafter"}'
+  const valid = JSON.stringify({ path: 'before\nafter' })
+  let samples = 0
+  const { bridge, dispatched } = fixture(new Map(), function* () {
+    if (++samples === 1) {
+      yield* nativeReply('discarded', [{ name: 'read_workspace', arguments: invalid }])
+    } else {
+      yield* nativeReply('', [{ name: 'read_workspace', arguments: valid }])
+    }
+  })
+  const events = await runNative(bridge, [user('example request')])
+  assert.equal(dispatched.length, 2)
+  const retry = JSON.parse(dispatched[1].input[0].text)
+  assert.match(retry.toolCallCorrection.reason, /unescaped control character/)
+  assert.deepEqual(events.filter(event => event.type === 'tool-call-delta').map(event => event.argumentsDelta), [valid])
+  assert.ok(events.every(event => event.type !== 'text-delta'))
+  await bridge.close()
+})
+
 for (const cause of ['empty reply', 'missing reply', 'confirmed idle interruption']) {
   test(`continues after ${cause} without resending the original native input or yielding discarded work`, async () => {
     let calls = 0
