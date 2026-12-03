@@ -20,7 +20,7 @@ This independent repository contains custom plugins, source patches, and offline
 
 ## Install
 
-Get the Bots tarball from [GitHub Releases](https://github.com/wmc837911722-del/deepseek-harness-custom/releases). The Bots version in the sidebar links to its matching release.
+Get the five plugin tarballs and the optional companion tools archive from [GitHub Releases](https://github.com/wmc837911722-del/deepseek-harness-custom/releases). The Bots version in the sidebar links to its matching release. See the [release asset list and update commands](docs/releases.md).
 
 Follow the [build and installation commands](README.md#构建与安装) to package the selected plugins. Install a built tarball through Harness Desktop or the `dsh plugin` command. Host, provider, and project configuration belong to your local environment. See the [IM build guide](dsh-weixin-ticket-replies/BUILD_FROM_UPSTREAM.md) and the [desktop profile example](profiles/desktop.example.patch.yml) for optional settings.
 

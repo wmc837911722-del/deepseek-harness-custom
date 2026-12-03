@@ -24,7 +24,7 @@
 
 ## 安装发布版
 
-Bots 的安装包在本仓库的 [GitHub Releases](https://github.com/wmc837911722-del/deepseek-harness-custom/releases) 发布。下载所需版本下的 `kadaliao-dsh-bots-<版本>.tgz`，在 Harness 插件面板用本地路径安装。左下角版本号指向对应发布页，旁边的 GitHub 图标指向这个仓库。插件沿用原有包标识，以便更新已有安装。
+本仓库的 [GitHub Releases](https://github.com/wmc837911722-del/deepseek-harness-custom/releases) 提供 Bots、IM 定制版、Codex CLI、Git 环境和 macOS 侧栏的安装包，以及独立的配套工具源码包。下载所需版本，在 Harness 插件面板用本地路径安装。左下角 Bots 版本号指向对应发布页。 [安装与更新说明](docs/releases.md)
 
 ## 构建与安装
 
