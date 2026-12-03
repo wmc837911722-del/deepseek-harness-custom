@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createSessionBridge } from '../session-bridge.mjs'
+import { streamCodex } from '../transport.mjs'
 
 const normal = { provider: 'codex-cli', model: 'model-a', reasoningEffort: 'high' }
 const fast = { ...normal, provider: 'codex-cli-fast' }
@@ -8,12 +9,18 @@ const user = id => ({ id, role: 'user', source: { kind: 'user' }, content: [{ ty
 const assistant = id => ({ id, role: 'assistant', content: [{ type: 'text', text: id }] })
 const tool = id => ({ id, role: 'tool', toolCallId: 'call-1', content: [{ type: 'text', text: id }] })
 
-function fixture(rows = new Map()) {
+function fixture(rows = new Map(), nativeTurn) {
   const started = [], resumed = [], calls = []
+  const injected = [], dispatched = []
   const connection = {
     async startThread(request) { started.push(request); return { threadId: `fixture-${rows.size + 1}` } },
     async resumeThread(request) { resumed.push(request); return { threadId: request.threadId } },
-    async injectItems() {},
+    async injectItems(request) { injected.push(request) },
+    async *streamTurn(request) {
+      await request.beforeDispatch()
+      dispatched.push(request)
+      yield* nativeTurn(request)
+    },
     async getGoal({ threadId }) { return { goal: calls.findLast(c => c.threadId === threadId)?.goal ?? null } },
     async setGoal({ threadId, objective, status }) { const goal = { objective, status }; calls.push({ threadId, goal }); return { goal } },
     async clearGoal({ threadId }) { calls.push({ threadId, goal: null }); return { cleared: true } },
@@ -28,7 +35,7 @@ function fixture(rows = new Map()) {
   const get = id => rows.get(id)
   const save = async (id, row) => { rows.set(id, { ...row }); return row }
   const bridge = createSessionBridge({ connect: async () => connection, get, save })
-  return { bridge, rows, started, resumed, calls }
+  return { bridge, rows, started, resumed, calls, injected, dispatched }
 }
 
 async function sample(bridge, selection, messages, sessionId = 'host-1') {
@@ -51,6 +58,68 @@ test('uses only the new conversation tail and resumes the exact backend thread a
   assert.deepEqual(next, { threadId: call.threadId, inputs: ['new-tool-output'] })
   assert.deepEqual(second.resumed.map(row => row.threadId), [call.threadId])
   assert.equal(second.resumed[0].serviceTier, 'default')
+})
+
+test('injects current trusted system context once per native model step, separate from the conversation tail', async () => {
+  const sessionId = 'policy-host'
+  const initialPolicy = 'Trusted duty policy: coordinate work among the eligible bots.'
+  const updatedPolicy = 'Updated duty policy: use the new roster when coordinating work.'
+  const system = text => ({ role: 'system', content: [{ type: 'text', text }] })
+  const firstInput = 'first-live-request'
+  const nextInput = 'next-live-request'
+  const toolOutput = 'read-result-for-first-request'
+  const options = { model: normal.model, tools: [{ name: 'read_workspace', parameters: { type: 'object' } }] }
+  const config = { executable: '/nonexistent/codex', modelEntry: { slug: normal.model } }
+  const history = [user('previous-request'), assistant('previous-answer')]
+  const toolCall = { type: 'tool-call', id: 'call-1', name: 'read_workspace', arguments: '{}' }
+  const assistantStep = { id: 'native-tool-call', role: 'assistant', content: [toolCall] }
+  function* nativeTurn(request) {
+    const isFirst = request.input.some(item => item.text?.includes(firstInput))
+    const result = isFirst ? { text: '', toolCalls: [{ name: 'read_workspace', arguments: '{}' }] } : { text: 'answer', toolCalls: [] }
+    yield { method: 'item/completed', params: { item: { type: 'agentMessage', text: JSON.stringify(result) } } }
+    yield { method: 'turn/completed', params: { turn: { status: 'completed' } } }
+  }
+  function run(bridge, selection, messages) {
+    return bridge.withTurn({ sessionId, selection, messages }, native =>
+      Array.fromAsync(streamCodex({ ...options, messages: native.messages }, { ...config, native })))
+  }
+
+  const first = fixture(new Map(), nativeTurn)
+  const firstEvents = await run(first.bridge, normal, [system(initialPolicy), ...history, user(firstInput)])
+  assert.equal(firstEvents.at(-1).reason.kind, 'tool-calls')
+  assert.equal(first.rows.get(sessionId).cursor, firstInput)
+  const toolHistory = [...history, user(firstInput), assistantStep, tool(toolOutput)]
+  await run(first.bridge, normal, [system(initialPolicy), ...toolHistory])
+  assert.equal(first.rows.get(sessionId).cursor, toolOutput)
+  await first.bridge.close()
+
+  const second = fixture(first.rows, nativeTurn)
+  await run(second.bridge, normal, [system(updatedPolicy), ...toolHistory, assistant('completed-answer'), user(nextInput)])
+  assert.equal(second.rows.get(sessionId).cursor, nextInput)
+  const threadId = second.rows.get(sessionId).threadId
+  assert.deepEqual(second.resumed.map(request => request.threadId), [threadId])
+
+  const [binding, ...firstInstructions] = first.injected
+  assert.match(binding.items[0].content[0].text, /persistent Codex thread belongs to a DeepSeek Harness conversation/)
+  const developerItems = [...firstInstructions, ...second.injected].map(request => {
+    assert.equal(request.threadId, threadId)
+    assert.equal(request.items.length, 1)
+    assert.equal(request.items[0].role, 'developer')
+    return request.items[0].content[0].text
+  })
+  assert.equal(developerItems.length, 3)
+  assert.deepEqual(developerItems.map(text => [initialPolicy, updatedPolicy].map(policy => text.split(policy).length - 1)), [[1, 0], [1, 0], [0, 1]])
+  const conversations = [...first.dispatched, ...second.dispatched].map(request => {
+    assert.equal(request.threadId, threadId)
+    assert.equal(request.serviceTier, 'default')
+    return JSON.parse(request.input[0].text).conversation
+  })
+  assert.deepEqual(conversations, [
+    [{ role: 'user', content: user(firstInput).content }],
+    [{ role: 'assistant', content: [toolCall] }, { role: 'tool', content: tool(toolOutput).content, toolCallId: 'call-1', isError: false }],
+    [{ role: 'user', content: user(nextInput).content }],
+  ])
+  await second.bridge.close()
 })
 
 test('keeps commands scoped to the selected session/route and never forwards goal attachment data', async () => {
@@ -87,7 +156,6 @@ test('detects an ambiguous native request and refuses to send it twice after reo
 })
 
 test('a bound model step submits the accepted schema and preserves Harness tool execution ownership', async () => {
-  const { streamCodex } = await import('../transport.mjs')
   const mutations = []
   const native = {
     threadId: 'bound-native',

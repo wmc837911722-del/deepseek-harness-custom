@@ -183,11 +183,14 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
       const visible = newInputs(messages, boundary, eligible, floor)
       if (!visible.length) throw failure('INVALID_REQUEST', '没有可发送给 Codex 的新消息。')
       const cursor = fingerprint(visible.at(-1))
+      // Harness replaces its active system prompt in the transcript prefix.
+      // Project it from the full snapshot, independently of the native input cursor.
+      const instructions = messages.filter(message => message.role === 'system')
       let row = starting
       return run({
         connection,
         get threadId() { return row?.threadId },
-        messages: visible,
+        messages: [...instructions, ...visible.filter(message => message.role !== 'system')],
         inputFingerprint: cursor,
         async open(instructions) {
           row = await binding(connection, sessionId, selection, row, instructions, signal, true)
