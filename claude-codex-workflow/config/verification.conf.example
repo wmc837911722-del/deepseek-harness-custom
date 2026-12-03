@@ -1,0 +1,12 @@
+# This file is sourced by Bash. Keep it under normal repository review.
+
+# Required. Use the repository's deterministic test entry point.
+VERIFY_TEST_COMMAND=''
+
+# Optional deterministic checks.
+VERIFY_LINT_COMMAND=''
+VERIFY_BUILD_COMMAND=''
+
+# Required for data-changing tasks. It should exercise the public entry point against a disposable
+# production-equivalent database and reconcile the committed state with structured logs/events.
+VERIFY_INTEGRITY_COMMAND=''

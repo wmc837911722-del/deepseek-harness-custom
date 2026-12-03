@@ -6,6 +6,7 @@ The upstream desktop application and provider credentials are configured separat
 
 ## Project documentation
 
+- [Standalone Claude Code + Codex verification workflow](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/main/claude-codex-workflow/README.md)
 - [Bots releases and install packages](https://github.com/wmc837911722-del/deepseek-harness-custom/releases)
 - [IM upstream build guide](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/main/dsh-weixin-ticket-replies/BUILD_FROM_UPSTREAM.md)
 - [中文项目说明与构建步骤](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/main/README.md)

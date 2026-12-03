@@ -4,6 +4,13 @@
 
 一个面向 DeepSeek Harness Desktop 的第三方定制仓库。用 Codex CLI 作为模型供应方，并扩展 Bots 的聊天进度、结果直达、多 Bot 协作、任务完成触发和本机工作现场。仓库包括源码、补丁、离线测试和构建步骤，适用于 macOS 上的 DeepSeek Harness `0.2.2-rc.5`。
 
+## 仓库里的两套 Harness
+
+- **DeepSeek Harness 定制**包括下表的 8 个模块，使用者自行安装官方 DeepSeek Harness 客户端。
+- **Claude Code + Codex 验证工作流**可以单独接入 Git 项目，由 Claude Code 实现，由 Codex 审核测试证据和代码变更。包含限次修复循环、Shell 脚本、JSON Schema 和离线测试。 [工作流文档](claude-codex-workflow/README.md)
+
+## DeepSeek Harness 定制模块
+
 | 目录 | 内容 |
 | --- | --- |
 | [dsh-bot-skill-catalog](dsh-bot-skill-catalog) | Bots `0.21.0` 的累计定制。含角色技能、委派、协作、事件触发、工作现场、应用目录和需求看板 |

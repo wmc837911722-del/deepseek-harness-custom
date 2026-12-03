@@ -4,7 +4,12 @@
 
 This independent repository contains custom plugins, source patches, and offline tests for DeepSeek Harness Desktop on macOS. It adds a Codex CLI model provider and extends the Bots panel with task progress, one-click results, multi-Bot collaboration, completion-triggered routines, and a local work preview. The source was verified with Harness `0.2.2-rc.5`.
 
-## Components
+## Two independent projects
+
+- **DeepSeek Harness customizations** are the eight modules listed below. Install the vendor's Desktop application separately.
+- **Claude Code + Codex verification workflow** is a standalone Git workflow. It separates implementation from test and diff review and includes a bounded repair loop, shell scripts, JSON schemas, and offline tests. [Workflow guide](claude-codex-workflow/README.md)
+
+## DeepSeek Harness components
 
 - [Bots extensions](dsh-bot-skill-catalog) patch upstream `@kadaliao/dsh-bots` 0.21.0. They also cover the app directory, the requirements board, role defaults, and chat scrolling.
 - [Codex CLI provider](dsh-plugin-codex-cli) discovers models and reasoning levels from a signed-in local Codex CLI.
