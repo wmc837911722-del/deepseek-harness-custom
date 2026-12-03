@@ -8,7 +8,9 @@ Codex CLI 适配器的独立更新见 [Codex CLI v0.4.1](https://github.com/wmc8
 
 IM 的独立更新见 [IM 定制版 5.11.0+local.weixintickets.8](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/im-v5.11.0-local.8)。微信派给 Bot 的任务在出现支持的工具审批时，原私聊会收到操作说明和一次性编号。可直接回复「批准 #编号」或「拒绝 #编号」。审批与电脑端共用同一次请求。需要查看完整命令、输入内容或其他敏感细节的操作仍由电脑端审批。
 
-Bots 的独立更新见 [Bots v1.0.3](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/v1.0.3)。配置了「飞书项目部」后，Bot 派单会核对飞书工作项、研发实施和本机界面操作的职责。将 `@meegle` 设为该部门唯一负责人，飞书项目查询由它受理。通过调度员办理开发节点流转时，在原请求中写明工单编号和目标开发状态。
+Bots 的独立更新见 [Bots v1.0.4](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/v1.0.4)。配置了「飞书项目部」后，Bot 派单会核对飞书工作项、研发实施和本机界面操作的职责。直接在 Bots 聊天面板发给其他岗位的明确任务，也会生成转派工单，结果回到原聊天。将 `@meegle` 设为该部门唯一负责人，飞书项目查询由它受理。通过调度员办理开发节点流转时，在原请求中写明工单编号和目标开发状态。
+
+进行中的 Bots 聊天会在下一可处理的步骤读取用户补充。同一个聊天里能唯一对应到进行中工单的纠正会送给当前执行者。
 
 在自己的 Harness 配置覆写 `id: bots`，并保留 `config` 里的现有字段。加入 `defaultAutoApprove: true` 后，新建 Bot 默认开启「自动批准工具调用」。可在各 Bot 的「审批」设置中单独关闭。关闭自动批准的 Bot 创建下属时，下属也从关闭状态开始。
 

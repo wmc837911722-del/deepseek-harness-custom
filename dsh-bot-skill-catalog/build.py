@@ -44,6 +44,7 @@ def build(upstream, output):
             "rail-destinations.patch", "destination-controls.patch", "apps-destination.patch",
             "shared-mac-work.patch", "needs-filter-layout.patch", "release-source.patch",
             "auto-approval-default.patch", "desktop-screenshot.patch", "bot-permissions.patch", "department-dispatch.patch",
+            "direct-department-dispatch.patch", "panel-steering.patch",
         ):
             subprocess.run(
                 ["patch", "--batch", "--no-backup-if-mismatch", "-p1", "-i", str(source / patch)],

@@ -20,7 +20,12 @@ function agent(id) {
     events.push(event);
     for (const fn of hooks.get('session/event') ?? []) fn(session, event);
   };
-  const instance = { session, ctx: { get() {} }, status: 'idle', pending: [], receive, inject: receive, followup: receive, steer: receive };
+  const modes = [];
+  const instance = {
+    session, ctx: { get() {} }, status: 'idle', pending: [], modes, receive, inject: receive,
+    followup(message) { modes.push('followup'); receive(message); },
+    steer(message) { modes.push('steer'); receive(message); },
+  };
   agents.set(id, instance);
   return instance;
 }
@@ -45,6 +50,8 @@ try {
     defs.clear(); hooks.clear(); agents.clear();
   }
   const api = apply(ctx, {}, { prices: false, setTimeout: () => 0, clearTimeout() {} });
+  api.settings.save({ tickets: { maxWorking: 32 } });
+  api.slots.setMax(32);
   const create = (handle, team, extra = {}) => api.store.save({ handle, team, name: handle, sessionId: 'home-' + handle, ...extra });
   const router = create('router', undefined, { role: 'primary' });
   const office = create('office-coordinator', 'custom-team', { lead: true });
@@ -190,5 +197,70 @@ try {
   nextTurn('查飞书工作项当前状态，然后修复前端代码。');
   assert.equal((await dispatch(feishu, lookup)).ticket.botId, feishu.id);
   assert.equal((await dispatch(builder, fix)).ticket.botId, builder.id);
+  const testerRole = create('tester', builder.team);
+  const reviewRole = create('review', builder.team);
+  const feishuHome = agent(feishu.sessionId);
+  const beforeDirect = feishuHome.session.snapshotEvents().length;
+  const unclear = await api.panelSend(feishu, '你帮我修复');
+  assert.equal(feishuHome.session.snapshotEvents().length, beforeDirect, 'an out-of-role request never reaches the specialist model');
+  assert.equal(unclear.message.ticket, undefined);
+  assert.match(api.store.messages({ bot: feishu.id }).at(-1).text, /发工单编号/);
+  const forbiddenDirect = await api.panelSend(feishu, '删除飞书项目工作项 #1234567890');
+  assert.equal(forbiddenDirect.message.ticket, undefined);
+  assert.equal(feishuHome.session.snapshotEvents().length, beforeDirect);
+  api.store.log({ from: feishu.id, to: 'user', chat: feishu.id, kind: 'reply',
+    text: '联系人手机号 13800138000。', thread: `panel:${feishu.sessionId}` });
+  const phone = await api.panelSend(feishu, '你帮我修复？');
+  assert.equal(phone.message.ticket, undefined);
+  const priorWorkItem = api.store.log({ from: feishu.id, to: 'user', chat: feishu.id, kind: 'reply',
+    text: '当前飞书缺陷 #1234567890。', thread: `panel:${feishu.sessionId}` });
+  const repair = await api.panelSend(feishu, '你帮我修复');
+  const repairTask = api.tickets.get(repair.message.ticket);
+  assert.equal(repairTask.botId, builder.id);
+  assert.equal(repairTask.requester.botId, feishu.id);
+  assert.equal(repairTask.origin.threadKey, `panel:${feishu.sessionId}`);
+  assert.equal(repairTask.origin.said, '你帮我修复');
+  assert.match(repairTask.text, /#1234567890/);
+  assert.equal(feishuHome.session.snapshotEvents().length, beforeDirect);
+  const correction = await api.panelSend(feishu, '你不应该自己处理。补充：先确认 #1234567890 的修复范围。');
+  assert.equal(correction.message.ticket, repairTask.id, 'a correction stays attached to the work already delegated');
+  assert.equal(correction.message.taskCorrection, true);
+  assert.equal(api.tickets.list({ botId: builder.id }).filter(ticket => ticket.requester?.botId === feishu.id).length, 1);
+  const badCorrection = await api.panelSend(feishu, '补充：把飞书缺陷 #1234567890 流转到测试。');
+  assert.equal(badCorrection.message.ticket, undefined, 'steering cannot add an out-of-scope state change');
+  assert.match(api.store.messages({ bot: feishu.id }).at(-1).text, /目标开发状态/);
+  const quotedRepair = await api.panelSend(feishu, '请你帮我修复', { replyTo: priorWorkItem.id });
+  assert.equal(api.tickets.get(quotedRepair.message.ticket).botId, builder.id);
+  const reference = await api.panelSend(frontend, '帮我查一下飞书项目工作项 ABC-123 的状态。');
+  assert.equal(api.tickets.get(reference.message.ticket).botId, feishu.id);
+  const roleCorrection = await api.panelSend(frontend, '补充：修复飞书工单 ABC-123 对应的前端代码。');
+  assert.equal(api.tickets.get(roleCorrection.message.ticket).botId, builder.id);
+  const roleQuote = await api.panelSend(frontend, '请修复飞书工单 ABC-123 对应的前端代码。', { replyTo: reference.message.id });
+  assert.equal(api.tickets.get(roleQuote.message.ticket).botId, builder.id, 'a referenced Feishu worker never receives a new coding request');
+  const builderQuery = await api.panelSend(builder, '查询飞书缺陷 #1234567899 的状态。');
+  const ownCorrection = await api.panelSend(builder, '补充：修复飞书工单 #1234567899 对应的前端代码。');
+  assert.equal(api.tickets.get(ownCorrection.message.ticket).botId, builder.id, 'a human correction may open work for the owner of the original chat');
+  const ownQuote = await api.panelSend(builder, '请修复飞书工单 #1234567899 对应的前端代码。', { replyTo: builderQuery.message.id });
+  assert.equal(api.tickets.get(ownQuote.message.ticket).botId, builder.id);
+  const existingQuery = api.tickets.get(reference.message.ticket);
+  const queryMessage = api.store.log({ from: feishu.id, to: 'user', chat: feishu.id, kind: 'reply',
+    text: '已查询飞书缺陷 #1234567890。', ticket: existingQuery.id, thread: `panel:${feishu.sessionId}` });
+  const queryFollowup = await api.panelSend(feishu, '你帮我修复', { replyTo: queryMessage.id });
+  assert.equal(api.tickets.get(queryFollowup.message.ticket).botId, builder.id);
+  const codeReview = await api.panelSend(testerRole, '请审查前端代码');
+  assert.equal(api.tickets.get(codeReview.message.ticket).botId, reviewRole.id);
+  const visualCheck = await api.panelSend(builder, screenshot);
+  assert.equal(api.tickets.get(visualCheck.message.ticket).botId, desktop.id);
+  const ownLookup = await api.panelSend(feishu, lookup);
+  assert.equal(ownLookup.message.ticket, undefined);
+  assert.ok(feishuHome.session.snapshotEvents().length > beforeDirect, 'an in-role lookup reaches the specialist model');
+  await submit({ status: 'done', text: '已完成研发修复并验证。' }, agent(repairTask.sessionId));
+  assert.equal(api.tickets.get(repairTask.id).reports.at(-1).status, 'done');
+  assert.ok(api.store.messages({ bot: feishu.id }).some(row =>
+    row.ticket === repairTask.id && row.text === '已完成研发修复并验证。' && row.thread === repairTask.origin.threadKey));
+  const soloHome = agent(solo.sessionId);
+  soloHome.status = 'running';
+  await api.panelSend(solo, '再补充一下刚才的要求。');
+  assert.equal(soloHome.modes.at(-1), 'steer', 'human corrections enter the current turn, not the next-turn queue');
   console.log('Verified department-head routing and discovery, delegation, legacy tickets, schedules, management and report scope.');
 } finally { rmSync(dir, { recursive: true, force: true }); }
