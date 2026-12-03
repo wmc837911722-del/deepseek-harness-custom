@@ -1,0 +1,118 @@
+--- a/index.js
++++ b/index.js
+@@ -1660,12 +1660,13 @@
+     const text = clip(String(target.text ?? '').replace(/\s+/g, ' ').trim(), QUOTE_CHARS).text;
+     return { id: target.id, from: target.from, text, ...(target.who ? { who: target.who } : {}), ...(target.via ? { via: target.via } : {}) };
+   }
+-  /** The tasks a dispatcher's panel message may continue: open, or ended within a day; the latest change first. */
+-  function openTasksOf(bot) {
++  /** Tasks the Bot requested recently, optionally limited to this chat. */
++  function openTasksOf(bot, thread) {
+     const since = nowMs() - 24 * 3600_000;
+     return tickets
+       .list({ archived: false })
+-      .filter((t) => t.requester?.botId === bot.id && !t.requester?.ticketId && (!t.ended || t.ended.at >= since))
++      .filter((t) => t.requester?.botId === bot.id && !t.requester?.ticketId && (!t.ended || t.ended.at >= since)
++        && (!thread || (t.showIn ?? t.origin?.threadKey) === thread))
+       .sort((a, b) => b.updatedAt - a.updatedAt);
+   }
+   // --- discussions: replies to one message, in a Session of their own (Bots 0.10) ----------
+@@ -1856,7 +1857,9 @@
+       // Queued (its assignment carries the message), waiting for a worker slot, or not taken yet.
+       pending = Boolean(t) && !t.ended && (!t.startedAt || parkedOf(t).some((x) => x.key === key) || (Boolean(t.sessionId) && waiting(t.sessionId, key)));
+     } else if (sid) pending = waiting(sid, `panel:${m.id}`);
+-    return pending ? { ...rest, pending: true } : rest;
++    const nextStep = sid ? agents()?.get?.(sid)?.inbox?.nextStep : undefined;
++    const steering = Array.isArray(nextStep) && nextStep.some(item => item?.id === `${MESSAGE_PREFIX}panel:${m.id}`);
++    return pending ? { ...rest, pending: true, ...(steering ? { steering: true } : {}) } : rest;
+   }
+
+   /** Delivery id of a GitHub issue's message → the card it was filed as (Bots 0.14), until its turn takes it. */
+@@ -2108,8 +2111,8 @@
+    * The user writes to a bot from the panel. `/new` (or `/clear`, `/新话题`) first starts a new
+    * topic of its conversation; text after it goes there. Every message is logged before it is
+    * handed over (the panel shows it at once, `pending` until a model takes it). A message goes
+-   * to the main chat: the bot's home (a router steers it, with the tasks it may continue in a
+-   * header; other homes take it as a turn of its own). With `replyTo` it is a reply in the thread
++   * to the Bot's current conversation via steer. The Bot sees the tasks it can continue and
++   * decides whether to continue one or start new work. With `replyTo` it is a reply in the thread
+    * of that message (Bots 0.10, `threadSend`). Returns `{sessionId, message?}`.
+    */
+   async function userSend(target, text, { replyTo = '', card = null, cardAfter = [], images: refs = [], files = [] } = {}) {
+@@ -2137,11 +2140,16 @@
+     store.log({ id, from: 'user', to: bot.id, chat: bot.id, kind: 'user', text: body, thread: panelThreadKey(sid), sid, ...(card ? { need: card.id } : {}), ...imageIdsOf(refs), ...filesOf(files) });
+     // The panel shows thread replies in the chat: what the person read there since, the main conversation hears first.
+     const news = threadNewsFor(bot, sid);
+-    // The router reads which tasks a message may continue, and the person's open requests (Bots 0.11); a card, what it is (0.12).
++    // Continue or create work in the model. Other chats' assignments stay out of a worker's header.
+     const router = isRouterHome(bot, sid);
+-    const header = [...(router ? [panelHeaderText({ open: openTasksOf(bot) }, cardCtx()), openNeedsLine(bot), card ? '' : cardsNamedLine(body)] : []), card ? cardHeaderText(card, router, cardAfter) : ''].filter(Boolean).join('\n');
++    const open = openTasksOf(bot, router ? undefined : panelThreadKey(sid));
++    const header = [
++      router || open.length ? panelHeaderText({ open }, cardCtx()) : '',
++      ...(router ? [openNeedsLine(bot), card ? '' : cardsNamedLine(body)] : []),
++      card ? cardHeaderText(card, router, cardAfter) : '',
++    ].filter(Boolean).join('\n');
+     try {
+-      await sendTo(agent, { content: [...[news.text, header, body].filter(Boolean).map((text) => ({ type: 'text', text })), ...fileBlocks(files), ...imageBlocks(refs)], source: { kind: 'user' }, mode: homeMode(bot), key: `panel:${id}` });
++      await sendTo(agent, { content: [...[news.text, header, body].filter(Boolean).map((text) => ({ type: 'text', text })), ...fileBlocks(files), ...imageBlocks(refs)], source: { kind: 'user' }, mode: 'steer', key: `panel:${id}` });
+     } catch (error) {
+       // Not handed over: it leaves the chat (the panel keeps its own copy to send again).
+       store.patchMessage(id, { hidden: true });
+@@ -2212,7 +2220,7 @@
+         : '';
+     store.patchMessage(id, { sid: agent.session.id });
+     try {
+-      await sendTo(agent, { content: [...[header, body].filter(Boolean).map((text) => ({ type: 'text', text })), ...fileBlocks(files), ...imageBlocks(refs)], source: { kind: 'user' }, mode: homeMode(bot), key: `panel:${id}` });
++      await sendTo(agent, { content: [...[header, body].filter(Boolean).map((text) => ({ type: 'text', text })), ...fileBlocks(files), ...imageBlocks(refs)], source: { kind: 'user' }, mode: 'steer', key: `panel:${id}` });
+     } catch (error) {
+       store.patchMessage(id, { hidden: true });
+       if (first) discussions.patch(key, { noted: null });
+--- a/lib/prompt.mjs
++++ b/lib/prompt.mjs
+@@ -254,6 +254,16 @@
+   const lines = [];
+   lines.push(`You are ${bot.name} (@${bot.handle}), one of the user's bots in DeepSeek Harness.`);
+   if (bot.persona.trim()) lines.push('', '## Your persona', bot.persona.trim());
++  lines.push('', '## 系统职责与转派规则');
++  if (bot.bio?.trim()) lines.push('本人岗位职责：' + bot.bio.trim());
++  if (bot.team) lines.push('本人所属部门：' + (extra.teamNames?.[bot.team] ?? bot.team));
++  lines.push(
++    '在执行工具前，结合用户原话、上文和当前工单，判断用户要交付什么，以及哪些步骤属于自己的人设职责、岗位说明和部门。工具可用、默认审批或收到工单都不会扩大你的职责和用户授权。',
++    '职责外的工作，在执行任何相关工作前用 bot_list 核对当前有职责的 Bot，再调用 bot_send_message 建立正式工单。能确定归属时主动转派。跨部门交给对应的现任部门负责人，负责人再按自己的名册安排执行者。你作为接单 Bot 也要做同样判断。若合适的负责人恰好是当前任务的请求方，用阻塞回报把职责问题交还给请求方协调。',
++    '分别交付独立工作项。每项只带与它有关的用户原话、已授权资料和限制，写清对象和交付结果。同一输入涉及多项工作时，用 images 和 files 参数选择当前工单相关的附件，其余类型传空数组。保留只读、等确认、环境、测试和发布限制。涉及修改或对外动作时，以用户明确授权的对象、动作和范围为准。',
++    '用户追加消息时，先判断是在调整当前工作，还是发起独立请求。补充自己派出的工单时使用 bot_send_message 的 ticket 参数。正在执行工单时，把收到的补充用于下一步并按工单回报。独立请求按职责另开工单。归属、对象或授权不清楚时，向用户问一个具体的问题。',
++    '工单成功建立后再说明转交情况。收到实际回报后，按现有回报链路把结果交回原聊天。',
++  );
+   const others = roster.filter((b) => b.id !== bot.id);
+   lines.push('', '## The bot team');
+   lines.push(roster.length > 1 ? 'These bots work for the same user and can message each other:' : (bot.role === 'primary' ? 'No department head is available for delegation.' : 'You are the only bot so far.'));
+--- a/client.js
++++ b/client.js
+@@ -2258,7 +2258,7 @@
+           onRetry ? h('button', { type: 'button', className: 'dshb-link', 'data-dsh-bots-resend': m.id, onClick: () => onRetry(m), style: { fontSize: TINY, color: C.error, fontWeight: 600 } }, t('resend')) : null,
+         );
+       }
+-      if (m.pending) return h('span', { 'data-dsh-bots-pending': m.id, title: t('msgPendingHint'), style: { fontSize: TINY, color: C.faint } }, t('msgPending'));
++      if (m.pending) return h('span', { 'data-dsh-bots-pending': m.id, title: t(m.steering ? 'msgSteeringHint' : 'msgPendingHint'), style: { fontSize: TINY, color: C.faint } }, t(m.steering ? 'msgSteering' : 'msgPending'));
+       return null;
+     }
+
+@@ -12224,6 +12224,8 @@
+         movedIn: 'Moved into this thread',
+         versionStale: 'Harness still runs Bots {server}; this page is {client}. Quit and reopen Harness to finish the update.',
+         msgPending: 'Queued',
++        msgSteering: 'Updating current turn',
++        msgSteeringHint: 'This message is available at the next step in the current turn.',
+         msgPendingHint: 'Delivered; the bot takes it as soon as it finishes its current step.',
+         msgFailed: 'Not sent',
+         resend: 'Send again',
+@@ -13504,6 +13506,8 @@
+         movedIn: '归入此讨论串',
+         versionStale: 'Harness 里运行的还是 Bots {server}，界面是 {client}。退出并重新打开 Harness 后生效。',
+         msgPending: '排队中',
++        msgSteering: '补充当前对话',
++        msgSteeringHint: 'Bot 会在当前轮次的下一个可处理步骤读取。',
+         msgPendingHint: '已送达，bot 做完手头这一步就会看到。',
+         msgFailed: '发送失败',
+         resend: '重发',
