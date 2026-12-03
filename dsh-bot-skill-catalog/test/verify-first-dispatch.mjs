@@ -30,7 +30,10 @@ function agent(id) {
   return instance;
 }
 const services = { agents: { get: id => agents.get(id), list: () => [...agents.values()] },
-  sessionController: { resolveAgent: async id => ({ agent: agent(id) }) } };
+  sessionController: {
+    resolveAgent: async id => ({ agent: agent(id) }),
+    create: async ({ sessionId }) => ({ sessionId: agent(sessionId).session.id }),
+  } };
 const ctx = { get: name => services[name], on(name, fn) {
   if (!hooks.has(name)) hooks.set(name, []);
   hooks.get(name).push(fn);
@@ -262,5 +265,61 @@ try {
   soloHome.status = 'running';
   await api.panelSend(solo, '再补充一下刚才的要求。');
   assert.equal(soloHome.modes.at(-1), 'steer', 'human corrections enter the current turn, not the next-turn queue');
+  const baselineTickets = new Set(api.tickets.list({ botId: builder.id }).map(t => t.id));
+  const baselineMeegleEvents = feishuHome.session.snapshotEvents().length;
+  const pairRepro = '9000000041，9000000042修复这两个';
+  const batchReply = await api.panelSend(feishu, pairRepro);
+  const repairBatch = api.tickets.list({ botId: builder.id }).filter(t => !baselineTickets.has(t.id));
+  assert.equal(repairBatch.length, 2, 'a repair request with two explicit IDs opens two engineering tickets');
+  assert.ok(repairBatch.some(t => t.id === batchReply.message.ticket));
+  for (const item of ['9000000041', '9000000042']) {
+    const assigned = repairBatch.find(t => t.title === '研发修复 #' + item);
+    assert.ok(assigned);
+    assert.equal(assigned.requester.botId, feishu.id);
+    assert.equal(assigned.origin.threadKey, `panel:${feishu.sessionId}`);
+    assert.deepEqual([...new Set(assigned.text.match(/\d{10}/gu))], [item]);
+  }
+  assert.equal(feishuHome.session.snapshotEvents().length, baselineMeegleEvents);
+  const { directDepartmentDispatch } = await import(pathToFileURL(join(pkg, 'lib/department-dispatch.mjs')));
+  const numbered = directDepartmentDispatch({ roster: api.store.list(), teamNames: { 'feishu-project': '飞书项目部' }, bot: feishu,
+    text: pairRepro + '；参考历史工单 9000000043。不要提交或推送。' });
+  assert.deepEqual(numbered.assignments.map(a => a.title), ['研发修复 #9000000041', '研发修复 #9000000042']);
+  assert.ok(numbered.assignments.every(a => a.body.includes('不要提交或推送')));
+  const planFirst = directDepartmentDispatch({ roster: api.store.list(), teamNames: { 'feishu-project': '飞书项目部' }, bot: feishu,
+    text: pairRepro + '，先输出修复方案等我批准，再进行改动。' });
+  assert.ok(planFirst.assignments.every(a => a.brief.includes('先输出修复方案等我批准，再进行改动。')));
+  const countMismatch = directDepartmentDispatch({ roster: api.store.list(), teamNames: { 'feishu-project': '飞书项目部' }, bot: feishu,
+    text: '9000000041，9000000042，9000000043修复这两个' });
+  assert.match(countMismatch.reply, /数量不一致/);
+  const qaNew = await api.routes.save.post({
+    bot: { name: '高级软件测试工程师', handle: 'product-quality', team: builder.team },
+  });
+  assert.ok(qaNew.ok);
+  const newTester = api.store.get(qaNew.bot.id);
+  const qaWork = '请测试前端组件的行为。';
+  const directTest = await api.panelSend(newTester, qaWork);
+  assert.equal(directTest.message.ticket, undefined, 'a new QA bot works within its role regardless of its handle');
+  assert.equal((await dispatch(newTester, qaWork, agent(builder.sessionId))).ticket.botId, newTester.id);
+  await assert.rejects(dispatch(newTester, fix, agent(builder.sessionId)), /@builder|职责/);
+  const projectStaff = await api.routes.save.post({
+    bot: { name: '飞书项目专员', handle: 'project-desk', team: feishu.team },
+  });
+  assert.ok(projectStaff.ok);
+  const newProjectStaff = api.store.get(projectStaff.bot.id);
+  assert.equal((await api.panelSend(newProjectStaff, lookup)).message.ticket, undefined);
+  assert.equal((await dispatch(newProjectStaff, lookup, agent(feishu.sessionId))).ticket.botId, newProjectStaff.id);
+  api.store.save({ id: feishu.id, lead: false });
+  api.store.save({ id: newProjectStaff.id, lead: true });
+  nextTurn(lookup);
+  assert.equal((await dispatch(feishu, lookup)).ticket.botId, newProjectStaff.id);
+  api.store.save({ id: builder.id, lead: false });
+  const replacement = create('delivery-lead', builder.team, { lead: true });
+  nextTurn(fix);
+  assert.equal((await dispatch(builder, fix)).ticket.botId, replacement.id);
+  const finance = await api.routes.save.post({ bot: { name: '财务对账专员', handle: 'invoice-reviewer', bio: '负责发票月结和单据核对' } });
+  assert.ok(finance.ok);
+  const customRole = await api.panelSend(api.store.get(finance.bot.id), '帮我处理本月发票对账差异，列出缺失单据。');
+  assert.equal(customRole.message.ticket, undefined);
+  assert.equal(agent(customRole.sessionId).modes.at(-1), 'steer');
   console.log('Verified department-head routing and discovery, delegation, legacy tickets, schedules, management and report scope.');
 } finally { rmSync(dir, { recursive: true, force: true }); }

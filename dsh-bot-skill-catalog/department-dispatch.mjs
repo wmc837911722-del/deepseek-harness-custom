@@ -1,4 +1,5 @@
 import { departmentHead } from './teams.mjs';
+import { standardDispatchRole } from './role-skill-defaults.mjs';
 
 const FEISHU_TEAM = '飞书项目部';
 const PROJECT = /飞书项目|meegle|project\.feishu\.cn|project\.larksuite\.com/iu;
@@ -22,6 +23,53 @@ const REPAIR = /^(?:(?:请|你|帮我|帮忙|给我|麻烦|就|现在)\s*)*(?:#?
 const NEEDS_ITEM = /^(?:(?:请|你|帮我|给我|麻烦|就|现在)\s*)*(?:修复|修一下|改一下|改好)(?:一下|它|这个|这条|该)?(?:缺陷|工作项|工单|问题)?[吧。！!？?\s]*$/u;
 const PERSONAL_OFFICE = /会议纪要|办公日程|董事长办公室|秘书事务|沟通建议|回复建议/u;
 const UNCLEAR_ACTION = /^(?:(?:你|请|帮我|给我|麻烦|现在)\s*)+(?:执行|新建|创建|发送|操作|处理|删除|修改|更新|发布|提交|写|改|做)/u;
+const LEGACY_ENGINEERING = new Set(['builder', 'frontend', 'tester', 'review', 'architect']);
+const NUMBERED_REPAIR = /^(?:(?:请|你|帮我|帮忙|给我|麻烦|现在|把|将)\s*)*(?:(#?\d{9,}(?:[、,和与及\s]+#?\d{9,})*)\s*(?:修复|修一下|修好)|(?:修复|修一下|修好)\s*(?:飞书)?(?:缺陷|工单|工作项)?\s*[:：]?\s*(#?\d{9,}(?:[、,和与及\s]+#?\d{9,})*))/u;
+
+function numberedRepairs(text) {
+  const input = text.trim();
+  const normalized = input.normalize('NFKC');
+  const match = NUMBERED_REPAIR.exec(normalized);
+  const remaining = match && normalized.slice(match[0].length).split(/[，,。；;！!\n]/u, 1)[0];
+  if (!match || /(?:是否|能否|能不能|可不可以|怎么|如何|吗|[?？])/u.test(remaining)) return null;
+  const list = match[1] ?? match[2];
+  const count = /这([一二三四五六七八九十两]|\d+)[个条项]/u.exec(remaining)?.[1];
+  const expected = count ? Number(count) || '一二三四五六七八九十'.indexOf(count === '两' ? '二' : count) + 1 : undefined;
+  return { ids: [...new Set(list.match(/\d{9,}/gu))], list, listOffset: match[0].indexOf(list), input, expected };
+}
+
+function dispatchRole(bot) {
+  return standardDispatchRole(bot) ?? (LEGACY_ENGINEERING.has(bot.handle) ? bot.handle : undefined);
+}
+
+function organization(roster, teamNames) {
+  const feishuTeam = Object.keys(teamNames).find(id => teamNames[id] === FEISHU_TEAM);
+  const namedEngineeringTeam = Object.keys(teamNames).find(id => /^(?:研发部|开发部|Engineering|Development)$/iu.test(teamNames[id]));
+  const engineeringTeam = roster.some(bot => bot.team === 'dev') ? 'dev'
+    : namedEngineeringTeam ?? roster.find(bot => bot.handle === 'builder')?.team;
+  const byHandle = handle => roster.find(bot => bot.handle === handle);
+  return {
+    feishuTeam,
+    feishu: departmentHead(roster, { team: feishuTeam }),
+    engineeringTeam,
+    builder: departmentHead(roster, { team: engineeringTeam }),
+    desktop: byHandle('computer-operator'),
+    office: byHandle('secretary-coordinator'),
+  };
+}
+
+function feishuMember(bot, { feishuTeam, feishu }) {
+  return !!feishu && bot.team === feishuTeam
+    && (bot.id === feishu.id || standardDispatchRole(bot) === 'feishu');
+}
+
+function engineeringOwner(bot, role, roster, { builder, engineeringTeam }) {
+  if (bot.role !== 'primary' && bot.team === engineeringTeam && dispatchRole(bot) === role) return bot;
+  if (!builder || !bot.team || bot.team !== engineeringTeam) return builder;
+  const candidates = roster.filter(member => member.role !== 'primary'
+    && member.team === engineeringTeam && dispatchRole(member) === role);
+  return candidates.length === 1 ? candidates[0] : builder;
+}
 
 function engineeringRole(text) {
   if (/代码审查|审查.{0,10}(?:代码|变更|合并请求)|code review/iu.test(text)) return 'review';
@@ -39,50 +87,64 @@ export function workItems(text) {
 
 /** A panel message addressed to the wrong configured role becomes a linked task. */
 export function directDepartmentDispatch({ roster, teamNames, bot, text, context }) {
-  if (bot.role === 'primary' || !Object.values(teamNames).includes(FEISHU_TEAM)) return null;
+  if (bot.role === 'primary') return null;
+  const org = organization(roster, teamNames);
+  if (!org.feishuTeam) return null;
   const request = intent(text);
   const { scopes, ambiguous } = request;
-  if (!scopes.size && (REPAIR.test(text) || NEEDS_ITEM.test(text)) && !DISCUSSION.test(text)) scopes.add('engineering');
+  const numbered = numberedRepairs(text);
+  const repairIds = numbered?.ids ?? [];
+  if (numbered?.expected !== undefined && numbered.expected !== repairIds.length) {
+    return { reply: '消息中的工单编号数和要修复的数量不一致。请确认具体需要修复哪些工单。' };
+  }
+  if (!scopes.size && (repairIds.length || REPAIR.test(text) || NEEDS_ITEM.test(text)) && !DISCUSSION.test(text)) scopes.add('engineering');
   if (!scopes.size && PERSONAL_OFFICE.test(text)) scopes.add('office');
-  const byHandle = handle => roster.find(member => member.handle === handle);
-  const builder = byHandle('builder');
-  const feishu = byHandle('meegle');
-  if (!scopes.size && bot.id === feishu?.id && request.read && /(?<!\d)\d{9,}(?!\d)/u.test(text)) scopes.add('feishu');
+  if (!scopes.size && feishuMember(bot, org) && request.read && /(?<!\d)\d{9,}(?!\d)/u.test(text)) scopes.add('feishu');
   if (scopes.size > 1 || ambiguous) {
     return { reply: '请明确这一步要交付的结果。飞书工单处理、代码实施和界面验收分别由对应岗位负责。' };
   }
   const [scope] = scopes;
   if (!scope) {
-    return UNCLEAR_ACTION.test(text) ? { reply: '请说明要处理的对象和交付结果，我会按职责转给对应的 Bot。' } : null;
+    const customDuty = !dispatchRole(bot) && !feishuMember(bot, org)
+      && ![org.desktop?.id, org.office?.id].includes(bot.id)
+      && Boolean(bot.bio?.trim() || bot.persona?.trim());
+    return !customDuty && UNCLEAR_ACTION.test(text)
+      ? { reply: '请说明要处理的对象和交付结果，我会按职责转给对应的 Bot。' } : null;
   }
   let owner;
   if (scope === 'engineering') {
-    const role = engineeringRole(text);
-    if (bot.team && bot.team === builder?.team) {
-      const worker = byHandle(role);
-      owner = worker?.team === builder.team ? worker : builder;
-    } else {
-      owner = builder;
-    }
+    owner = engineeringOwner(bot, engineeringRole(text), roster, org);
   } else if (scope === 'feishu') {
     if (request.unsupportedWrite || (request.write && (request.transitions.length !== 1
       || !request.authorizedTransitions.has(request.transitions[0])))) {
       return { reply: '飞书这一步仅限只读查询和明确指明工单编号、目标开发状态的开发节点流转。' };
     }
-    if (bot.id === feishu?.id) return null;
+    if (feishuMember(bot, org)) return null;
     if (!request.read && !request.write) return { reply: '请明确要查询的飞书工作项和期望结果。' };
-    owner = feishu;
+    owner = org.feishu;
   } else if (scope === 'desktop') {
-    owner = byHandle('computer-operator');
+    owner = org.desktop;
   } else {
-    owner = byHandle('secretary-coordinator');
+    owner = org.office;
     if (bot.team && bot.team === owner?.team) return null;
   }
   if (bot.id === owner?.id) return null;
   if (!owner) return { reply: '这个请求超出当前 Bot 的职责，暂时没有找到对应的负责人。' };
   let item;
-  if (scope === 'engineering' && REPAIR.test(text) && new Set(text.match(/#\d{9,}/gu)).size > 1) {
-    return { reply: '这条消息提到了多个工作项。请明确需要修复哪些，以便按工单分别转派。' };
+  if (scope === 'engineering' && repairIds.length > 1) {
+    return {
+      owner,
+      assignments: repairIds.map(id => {
+        const { input, list, listOffset } = numbered;
+        const body = `${input.slice(0, listOffset)}#${id}${input.slice(listOffset + list.length)}`
+          .replace(/(?:修复|修一下|修好)这[一二三四五六七八九十两\d]+(?:个|条|项)/u, '修复此项');
+        return {
+          title: `研发修复 #${id}`,
+          body,
+          brief: `仅处理飞书工作项 #${id}。保留用户的限制。先核对工单及现有本地改动，已有修复先验证，并在本任务回报结果。\n\n${body}`,
+        };
+      }),
+    };
   }
   if (scope === 'engineering' && NEEDS_ITEM.test(text)) {
     const ids = workItems(context?.());
@@ -91,7 +153,7 @@ export function directDepartmentDispatch({ roster, teamNames, bot, text, context
   }
   return {
     owner,
-    title: scope === 'engineering' && REPAIR.test(text) ? `研发修复${item ? ` #${item}` : ''}` : undefined,
+    title: scope === 'engineering' && (repairIds.length || REPAIR.test(text)) ? `研发修复${item || repairIds[0] ? ` #${item ?? repairIds[0]}` : ''}` : undefined,
     brief: `按用户原话和已授权的范围处理，并在本任务回复实际结果。\n\n用户原话：${text}${item ? `\n关联工作项：#${item}。` : ''}`,
   };
 }
@@ -128,7 +190,8 @@ function intent(text) {
     && (FIELD_WRITE.test(part) || MOVE.test(part) || /^作废/u.test(part) || (FIELD_COMMAND.test(part) && !READ.test(part))));
   const isRead = part => (READ.test(part) || READ_PREFIX.test(part) || /几条|几项|几张/u.test(part)) && !CODE.test(part);
   const hasRead = clauses.some(isRead);
-  const hasCode = clauses.some(part => (CODE.test(part) || /(?:做|跑|执行).{0,4}回归测试/u.test(part)) && !(hasProject && MOVE.test(part)));
+  const hasCode = !!numberedRepairs(brief)
+    || clauses.some(part => (CODE.test(part) || /(?:做|跑|执行).{0,4}回归测试/u.test(part)) && !(hasProject && MOVE.test(part)));
   const hasUI = clauses.some(part => UI.test(part) && !CODE.test(part) && !/(?:截图|图片).{0,8}(?:参考|附件|已发|提供)/u.test(part));
   const hasProjectStep = (hasProject && (hasRead || writes.length || (!hasCode && !hasUI && hasIssue)))
     || (!localPanel && hasIssue && (hasRead || /几条|几项|几张/u.test(brief))
@@ -151,10 +214,10 @@ function intent(text) {
 
 /** Enforce the separated Feishu team's dispatch contract before work is queued. */
 export function checkDepartmentDispatch({ roster, teamNames, sender, target, brief, original }) {
-  if (!Object.values(teamNames).includes(FEISHU_TEAM)) return;
-  const feishu = roster.find(bot => bot.handle === 'meegle' && teamNames[bot.team] === FEISHU_TEAM);
-  const builder = roster.find(bot => bot.handle === 'builder');
-  const desktop = roster.find(bot => bot.handle === 'computer-operator');
+  const org = organization(roster, teamNames);
+  const { feishuTeam, feishu, engineeringTeam, builder, desktop } = org;
+  if (!feishuTeam) return;
+  const feishuOwner = feishu ? `飞书项目部负责人 @${feishu.handle}` : '飞书项目部（当前没有唯一负责人）';
   const announced = intent(original);
   const submitted = intent(brief);
   if (announced.ambiguous) throw new Error('请先向用户明确具体飞书项目或期望交付的结果，再派单。');
@@ -171,22 +234,23 @@ export function checkDepartmentDispatch({ roster, teamNames, sender, target, bri
   }
   if (announced.scopes.size === 1 && !submitted.scopes.has(scope)) {
     throw new Error(scope === 'feishu'
-      ? '请改派原请求中的飞书项目事项，由 @meegle 用飞书项目工具处理。'
+      ? `请改派原请求中的飞书项目事项，由${feishuOwner}处理。`
       : '派单说明与原请求的职责不符，请写明原请求的交付结果。');
   }
   if (scope === 'feishu') {
-    if (!feishu || departmentHead(roster, feishu)?.id !== feishu.id || target.id !== feishu.id) {
-      throw new Error('飞书项目的查询和已授权开发节点操作交给飞书项目部负责人 @meegle。');
+    if (!feishu || (target.id !== feishu.id && (sender.team !== feishuTeam || !feishuMember(target, org)))) {
+      throw new Error(`飞书项目的查询和已授权开发节点操作交给${feishuOwner}。`);
     }
     if (!submitted.read && !submitted.write) throw new Error('请明确派单是只读查询，还是用户明确授权的开发节点流转。');
-  } else if (scope === 'engineering' && builder && target.id !== builder.id) {
+  } else if (scope === 'engineering' && target.id !== builder?.id) {
     const role = engineeringRole(brief);
-    if (sender.role === 'primary' || target.team !== builder.team || target.handle !== role) {
-      throw new Error(`代码、架构、测试和审查交给研发负责人 @builder，或按本任务职责交给 @${role}。`);
+    if (!builder || sender.role === 'primary' || target.team !== engineeringTeam || dispatchRole(target) !== role) {
+      const owner = builder ? `研发负责人 @${builder.handle}` : '研发部（当前没有唯一负责人）';
+      throw new Error(`代码、架构、测试和审查交给${owner}，部门内按岗位职责分派。`);
     }
   } else if (scope === 'desktop' && target.id !== desktop?.id) {
     throw new Error('需要实际操作本机界面或可视验收的步骤交给 @computer-operator。');
-  } else if (!scope && (submitted.ambiguous || [feishu?.id, desktop?.id].includes(target.id))) {
+  } else if (!scope && (submitted.ambiguous || feishuMember(target, org) || target.id === desktop?.id)) {
     throw new Error('请先明确飞书工作项或必须操作的本机界面及预期结果，再派给对应负责人。');
   }
 }

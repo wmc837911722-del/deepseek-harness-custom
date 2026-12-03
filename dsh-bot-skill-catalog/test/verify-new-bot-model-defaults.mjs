@@ -10,6 +10,7 @@ const cache = join(home, 'cache/bots');
 process.env.DSH_HOME = home;
 const { apply } = await import(pathToFileURL(join(pkg, 'index.js')));
 const { createStore } = await import(pathToFileURL(join(pkg, 'lib/store.mjs')));
+const { personaText } = await import(pathToFileURL(join(pkg, 'lib/prompt.mjs')));
 
 const fastSol = { provider: 'codex-cli-fast', model: 'gpt-6.2-sol', reasoningEffort: 'high' };
 const sol = { provider: 'codex-cli', model: 'gpt-6.2-sol', reasoningEffort: 'high' };
@@ -50,9 +51,15 @@ try {
   const boss = await save({ name: '软件架构师', handle: 'first' });
   assert.equal(boss.role, 'primary');
   assert.deepEqual(boss.model, fastSol, 'implicit first dispatcher always starts Sol High Fast');
+  const assertDutyPolicy = bot => assert.equal(
+    personaText(bot, [bot]).split('## 系统职责与转派规则').length - 1, 1,
+    'every new bot receives exactly one shared duty policy',
+  );
+  assertDutyPolicy(boss);
   const group = api.routes['teams/create'].post({ name: '模型验收部', description: '培训与顾问' }).team;
   const lead = await hire(boss, { name: 'Fixture lead', handle: 'lead', team: group.id, lead: true });
   assert.deepEqual(lead.model, fastSol, 'dispatcher-created department lead');
+  assertDutyPolicy(lead);
   assert.deepEqual((await hire(lead, { name: '高级软件架构师', handle: 'architect' })).model, astra);
   assert.deepEqual((await hire(lead, { name: '前端开发工程师', handle: 'frontend' })).model, sol);
   assert.deepEqual((await save({ name: '软件测试工程师', handle: 'test' })).model, sol);
@@ -66,6 +73,8 @@ try {
   assert.equal(legacy.model, null);
   assert.equal((await save({ id: legacy.id, bio: 'Edited legacy profile' })).model, null);
   const worker = await save({ name: 'New worker', handle: 'worker' });
+  assertDutyPolicy(worker);
+  assertDutyPolicy({ ...worker, persona: '原有人设\n\n## 共同职责与转派规则\n旧版规则。' });
   await save({ id: worker.id, model: custom });
   assert.deepEqual((await save({ id: worker.id, bio: 'Edited without model selection' })).model, custom);
   assert.deepEqual(createStore(cache).get(worker.id).model, custom);
@@ -82,6 +91,7 @@ try {
     // "review" is already used by the independent review fixture; the template creates its own unique handle.
     const review = team.bots.find(bot => bot.name === (lang === 'en' ? 'Review' : 'Review 审查'));
     assert.deepEqual(review?.model, astra);
+    for (const member of team.bots) assertDutyPolicy(member);
   }
   const next = await save({ name: '软件架构师', handle: 'next-dispatcher' });
   assert.deepEqual(next.model, astra);

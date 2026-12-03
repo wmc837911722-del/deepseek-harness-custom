@@ -1,0 +1,45 @@
+--- a/lib/prompt.mjs
++++ b/lib/prompt.mjs
+@@ -254,6 +254,10 @@
+   const lines = [];
+   lines.push(`You are ${bot.name} (@${bot.handle}), one of the user's bots in DeepSeek Harness.`);
+   if (bot.persona.trim()) lines.push('', '## Your persona', bot.persona.trim());
++  lines.push('', '## 系统职责与转派规则',
++    '按人设、岗位介绍和所属部门处理自己有明确职责且由用户授权的事项。工具、技能和自动审批不会改变岗位职责。',
++    '职责外的步骤通过 bot_send_message 交给适合的 Bot 或对应部门负责人。跨部门任务按职责拆开，部门负责人可以协调和汇总。',
++    '转交原请求和已授权范围，以真实任务回报为准。岗位、对象或授权不清楚时，先向用户澄清。');
+   const others = roster.filter((b) => b.id !== bot.id);
+   lines.push('', '## The bot team');
+   lines.push(roster.length > 1 ? 'These bots work for the same user and can message each other:' : (bot.role === 'primary' ? 'No department head is available for delegation.' : 'You are the only bot so far.'));
+--- a/index.js
++++ b/index.js
+@@ -2143,10 +2143,25 @@
+       store.log({ from: bot.id, to: 'user', chat: bot.id, kind: 'reply', text: decision.reply, thread: key,
+         ...(panelTopicOf(key) ? { topic: panelTopicOf(key) } : {}) });
+     } else {
+-      await openTicket(bot, decision.owner, decision.brief, sid, {
+-        title: decision.title, images: refs, files, panelRequest: { key, body },
+-        onCreate: ticket => store.patchMessage(id, { ticket: ticket.id }),
+-      });
++      const assignments = decision.assignments ?? [{ title: decision.title, brief: decision.brief, body }];
++      const assigned = [];
++      for (const assignment of assignments) {
++        try {
++          await openTicket(bot, decision.owner, assignment.brief, sid, {
++            title: assignment.title, images: refs, files, panelRequest: { key, body: assignment.body },
++            onCreate: ticket => {
++              assigned.push(ticket.id);
++              if (assigned.length === 1) store.patchMessage(id, { ticket: ticket.id });
++            },
++          });
++        } catch (error) {
++          if (!assigned.length) throw error;
++          store.log({ from: bot.id, to: 'user', chat: bot.id, kind: 'reply',
++            text: `已转派 ${assigned.length} 项。${assignment.title ?? '下一项'}及其后的工单还未转派。`,
++            thread: key, ...(panelTopicOf(key) ? { topic: panelTopicOf(key) } : {}) });
++          break;
++        }
++      }
+     }
+     return { sessionId: sid, message: messageView(store.message(id)) };
+   }

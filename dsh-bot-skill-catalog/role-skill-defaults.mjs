@@ -10,23 +10,23 @@ const motion = ['gsap-core', 'gsap-frameworks', 'gsap-react', 'gsap-performance'
   'gsap-timeline', 'gsap-scrolltrigger', 'gsap-plugins', 'gsap-utils'];
 
 const roles = [
-  { names: ['研发项目专员', '飞书项目专员'], skills: ['meegle'] },
+  { names: ['研发项目专员', '飞书项目专员', '飞书项目负责人'], dispatch: 'feishu', skills: ['meegle'] },
   { names: ['软件架构师', '架构师', '系统架构师', 'Software Architect', 'System Architect'],
-    astra: true,
+    astra: true, dispatch: 'architect',
     skills: ['architecture-designer', 'agent-architect', 'diagnosing-bugs'],
     descriptions: { 'diagnosing-bugs': '根据复现证据定位根因，评估原设计并交付修改方案。业务代码修复由对应开发岗位执行。' } },
   { names: ['软件测试工程师', '测试工程师', '测试开发工程师', '质量保障工程师', 'QA Engineer', 'Software Tester', 'Test Engineer'],
-    tests: true,
+    tests: true, dispatch: 'tester',
     template: ['Tester', 'Tester 测试'],
     skills: ['data-integrity-testing', 'verification-before-completion', 'project-qa', 'project-e2e'],
     descriptions: { 'data-integrity-testing': '在隔离测试环境编写和运行用例，核对接口结果、已提交数据和日志。发现不一致时记录复现步骤与证据，业务修复交给开发，修复后复测。' } },
   { names: ['研发经理', '研发负责人', '后端开发', '后端开发工程师', '后端工程师', 'Backend Engineer', 'Backend Developer', 'Engineering Manager'],
-    template: ['Builder', 'Builder 开发'],
+    template: ['Builder', 'Builder 开发'], dispatch: 'builder',
     skills: ['python-pro', ...development, 'data-integrity-testing', ...java] },
   { names: ['前端开发', '前端开发工程师', '前端工程师', 'Frontend Engineer', 'Front-end Engineer', 'Frontend Developer'],
-    skills: [...ui, ...development, ...motion] },
+    dispatch: 'frontend', skills: [...ui, ...development, ...motion] },
   { names: ['代码审查工程师', '代码审计工程师', '代码审查', 'Code Reviewer'],
-    astra: true,
+    astra: true, dispatch: 'review',
     template: ['Review', 'Review 审查'],
     skills: ['code-review', 'data-integrity-testing', 'karpathy-guidelines', 'verification-before-completion', 'project-code'] },
   { names: ['故障排查工程师', '故障诊断工程师', '故障分析工程师', 'Debugging Engineer'],
@@ -64,6 +64,10 @@ function engineeringRole(bot, title) {
 function reservedRole(bot) {
   const handle = typeof bot.handle === 'string' ? bot.handle.slice(0, 32).trim().toLowerCase() : '';
   return bot.role === 'primary' || handle.startsWith('wx-');
+}
+
+export function standardDispatchRole(bot) {
+  return reservedRole(bot) ? undefined : engineeringRole(bot, roleTitle(bot.name))?.dispatch;
 }
 
 export function isAstraSpecialist(bot) {
