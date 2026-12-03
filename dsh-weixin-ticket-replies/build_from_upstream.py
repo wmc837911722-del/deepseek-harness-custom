@@ -12,12 +12,15 @@ import tempfile
 
 
 UPSTREAM_SHA256 = "5701bf76ab971591d2b234fc168ea52edc5440bb2af28489e7d5c77c59a4c251"
+RELEASED_BASE_SHA256 = "cf9c8e57b957e5b9fa64e693bd7d5bcde20e2650e61000be2fbc03ab3cd20800"
 SOURCE = Path(__file__).resolve().parent
 PATCH = "upstream-5.11.0-to-local.7.patch"
+APPROVAL_PATCH = "ticket-approval.patch"
 LOCKFILE = "upstream-build-lock.json"
 OVERLAYS = {
     "delivery.mjs": "plugin-src/host/weixin-ticket-replies/delivery.mjs",
     "reply-text.mjs": "src/channels/weixin/reply-text.mjs",
+    "ticket-approvals.mjs": "src/channels/weixin/ticket-approvals.mjs",
 }
 
 
@@ -27,15 +30,18 @@ def sha256(path):
 
 
 def build(upstream, output, node_modules=None):
-    if sha256(upstream) != UPSTREAM_SHA256:
-        raise ValueError("Expected the unmodified @xmanrui/dsh-im@5.11.0 registry tarball")
+    digest = sha256(upstream)
+    if digest not in (UPSTREAM_SHA256, RELEASED_BASE_SHA256):
+        raise ValueError("Expected the pinned upstream archive or the verified .7 archive from this repository's v1.0.0 release")
 
     with tempfile.TemporaryDirectory(prefix="dsh-im-build-") as tmp:
         work = Path(tmp)
         with tarfile.open(upstream) as archive:
             archive.extractall(work, filter="data")
         package = work / "package"
-        subprocess.run(["patch", "--batch", "-F", "0", "-p1", "-i", str(SOURCE / PATCH)], cwd=package, check=True)
+        patches = (PATCH, APPROVAL_PATCH) if digest == UPSTREAM_SHA256 else (APPROVAL_PATCH,)
+        for patch in patches:
+            subprocess.run(["patch", "--batch", "-F", "0", "-p1", "-i", str(SOURCE / patch)], cwd=package, check=True)
         for filename, target in OVERLAYS.items():
             shutil.copyfile(SOURCE / filename, package / target)
 

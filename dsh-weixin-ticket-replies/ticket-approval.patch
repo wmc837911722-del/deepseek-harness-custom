@@ -1,0 +1,179 @@
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@xmanrui/dsh-im",
+-  "version": "5.11.0+local.weixintickets.7",
++  "version": "5.11.0+local.weixintickets.8",
+   "icon": "./assets/logo-plugin-message-link-gradient.webp",
+   "description": "把微信、飞书、企微、钉钉、QQ、Telegram、WhatsApp、Slack、Discord、Matrix接入DSH。 Connect Telegram, WhatsApp, Slack, Discord, Matrix, WeChat, Feishu, WeCom, DingTalk, and QQ to DSH.",
+   "keywords": [
+--- a/plugin-src/host/modern-harness-api.mjs
++++ b/plugin-src/host/modern-harness-api.mjs
+@@ -207,6 +207,7 @@
+   #gateway;
+   #peer;
+   #deliveryService;
++  #ticketDelivery;
+   #scope;
+   #mux = new Set();
+   #pendingQuestions = new Map();
+@@ -220,6 +221,7 @@
+     this.#gateway = gateway;
+     this.#scope = scope;
+     this.#peer = harnessPeer(ctx);
++    this.#ticketDelivery = () => ctx.get?.('botWeixinTicketDelivery');
+ 
+     this.host = Object.freeze({
+       describe: (request) => rpcResult(request, () => ({ ready: true, transport: 'typert' })),
+@@ -834,14 +836,16 @@
+       };
+       const interaction = {
+         kind: 'approval', interactionId: approvalId, rpcId: pending.rpcId, sessionId,
+-        payload: this.#approvalFrame(pending).payload, toolCall, respond,
++        payload: this.#approvalFrame(pending).payload, toolCall, respond,
+         withdraw: async () => pending.withdraw(),
+       };
+-      Promise.resolve().then(() => {
++      Promise.resolve().then(async () => {
+         if (lifetime.signal.aborted) return false;
+-        return this.#deliveryService.presentSessionSyncApproval(sessionId, interaction, {
+-          signal: lifetime.signal, completion: result,
+-        });
++        const options = { signal: lifetime.signal, completion: result };
++        const ticketOffer = await this.#ticketDelivery()?.presentApproval?.(sessionId, interaction, options);
++        if (ticketOffer != null) return ticketOffer;
++        return !lifetime.signal.aborted
++          && this.#deliveryService.presentSessionSyncApproval(sessionId, interaction, options);
+       }).then((available) => {
+         if (!available) pending.withdraw();
+       }, (error) => {
+--- a/plugin-src/host/channels/weixin/production.mjs
++++ b/plugin-src/host/channels/weixin/production.mjs
+@@ -159,6 +159,8 @@
+     ...connection,
+     weixinDispatchRecipients: (sessionId, rpcId, botId, sender) =>
+       ctx.get?.('botWeixinTicketDelivery')?.dispatchRecipients?.(sessionId, rpcId, botId, sender),
++    answerWeixinTicketApproval: (botId, sender, text) =>
++      ctx.get?.('botWeixinTicketDelivery')?.answerApproval?.({ botId, sender, text }),
+     workspace: defaultWorkspace,
+     ungroupedWorkspace,
+     autostart: false,
+--- a/src/channels/weixin/harness-client.mjs
++++ b/src/channels/weixin/harness-client.mjs
+@@ -10,6 +10,7 @@
+ 
+ export class HarnessClient extends SharedHarnessClient {
+   #dispatchLookup;
++  #ticketApproval;
+ 
+   constructor(options) {
+     super({
+@@ -18,6 +19,11 @@
+       logPrefix: 'dsh-weixin',
+     });
+     this.#dispatchLookup = options.weixinDispatchRecipients;
++    this.#ticketApproval = options.answerWeixinTicketApproval;
++  }
++
++  answerWeixinTicketApproval(botId, sender, text) {
++    return this.#ticketApproval?.(botId, sender, text);
+   }
+ 
+   weixinDispatchRecipients(sessionId, rpcId, botId, sender) {
+--- a/src/channels/weixin/weixin-bridge.mjs
++++ b/src/channels/weixin/weixin-bridge.mjs
+@@ -20,6 +20,7 @@
+   validHarnessQuestion,
+ } from '../shared/harness-question.mjs';
+ import { HarnessApprovalQueue } from '../shared/harness-approval.mjs';
++import { ticketApprovalCommand } from './ticket-approvals.mjs';
+ import {
+   BatchInputManager,
+   batchInputBusyMessage,
+@@ -447,6 +448,29 @@
+       messageTimeMs: message.create_time_ms ?? weixinMessageTimestampMs(messageId),
+     }).catch((error) => this.#logger.warn?.('[dsh-weixin] failed to persist conversation context:', error));
+     const runId = nonEmptyString(message?.run_id) ?? undefined;
++    if (ticketApprovalCommand(commandText)) {
++      const directText = sender === this.#ownerUserId && message.message_type === 1
++        && message.item_list?.length === 1 && isNativeWeixinText(message)
++        && !message.group_id && !message.chatroom_id && !extractWeixinReplyReference(message);
++      let task;
++      task = Promise.resolve().then(async () => {
++        if (this.#signal?.aborted || this.#state.hasSeen(messageId)) return;
++        await this.#state.markSeen(messageId);
++        if (this.#signal?.aborted) return;
++        const answer = directText
++          ? await this.#harness.answerWeixinTicketApproval?.(this.#botId, sender, commandText)
++          : null;
++        await this.#sendOutOfBand(key, sender,
++          answer ?? '请用发起任务的微信账号，在原私聊中直接发送审批指令。', contextToken, runId);
++      }).catch(() => {
++        this.#logger.warn?.('[dsh-weixin] could not process an approval reply');
++      }).finally(() => {
++        this.#acceptedMessageIds.delete(messageId);
++        this.#approvalTasks.delete(task);
++      });
++      this.#approvalTasks.add(task);
++      return task;
++    }
+     const pending = this.#pendingInteractions.get(key);
+     const batchCommand = isBatchInputCommand(commandText);
+     const batchStatus = this.#batchInputs.status(key);
+--- a/plugin-src/host/weixin-ticket-replies/install.mjs
++++ b/plugin-src/host/weixin-ticket-replies/install.mjs
+@@ -1,9 +1,11 @@
+ import { homedir } from 'node:os';
++import { readFileSync } from 'node:fs';
+ import { join } from 'node:path';
+ import { captureTickets, createMediaOrigins } from './capture.mjs';
+ import { openLedger } from './ledger.mjs';
+ import { createDelivery, readBotReports } from './delivery.mjs';
+ import { weixinAnswerText } from './reply-text.mjs';
++import { createTicketApprovals, ticketApprovalSource, ticketApprovalText } from '../../../src/channels/weixin/ticket-approvals.mjs';
+ 
+ export function installTicketReplies(ctx, { dshHome, currentOwner, send }) {
+   const home = dshHome || process.env.DSH_HOME || join(homedir(), '.dsh');
+@@ -13,13 +15,40 @@
+     const recovered = ledger.recoverInterrupted();
+     if (recovered) logger.warn?.(`Weixin ticket replies: ${recovered} interrupted deliveries require verification`);
+     const lifecycle = new AbortController();
+-    const delivery = createDelivery({ ledger, signal: lifecycle.signal, ...readBotReports(join(home, 'cache', 'bots')), currentOwner, send });
++    const botsDirectory = join(home, 'cache', 'bots');
++    const reports = readBotReports(botsDirectory);
++    const ticketFile = join(botsDirectory, 'tickets.json');
++    const delivery = createDelivery({ ledger, signal: lifecycle.signal, ...reports, currentOwner, send });
++    const approvals = createTicketApprovals({ getBinding: ledger.getBinding, currentOwner, send, signal: lifecycle.signal });
+     const origins = createMediaOrigins(ledger.peekOrigin, ledger.getBinding);
+     ctx.provide?.('botMediaOrigins', Object.freeze({ forMessage: origins.forMessage, forTicket: origins.forTicket }));
+     ctx.provide?.('botWeixinTicketDelivery', Object.freeze({
+       hasDispatch: ledger.hasDispatch,
+       dispatchRecipients: ledger.dispatchRecipients,
+       hasReplyText: text => Boolean(weixinAnswerText(text)),
++      answerApproval: approvals.answer,
++      async presentApproval(sessionId, interaction, { signal } = {}) {
++        if (!sessionId.startsWith('ticket-') || signal?.aborted || lifecycle.signal.aborted) return null;
++        const source = ticketApprovalSource(await reports.readTickets(), sessionId);
++        if (!source) return null;
++        const { payload, toolCall } = interaction;
++        const text = ticketApprovalText(payload, toolCall);
++        if (!text) return false;
++        return approvals.offer({
++          ...source, text, signal, withdraw: interaction.withdraw,
++          validate: () => {
++            const { tickets } = JSON.parse(readFileSync(ticketFile, 'utf8'));
++            if (!Array.isArray(tickets)) return false;
++            const current = ticketApprovalSource(tickets, sessionId);
++            return current?.ticketId === source.ticketId && current.sessionId === source.sessionId
++              && current.boundAt === source.boundAt && current.scope === source.scope;
++          },
++          settle: async outcome => {
++            await interaction.respond({ ok: true, value: { sessionId, approvalId: payload.approvalId, outcome } });
++            return true;
++          },
++        });
++      },
+       state(ticketId, sessionId, messageId, reportedAt) {
+         if (ledger.getBinding(ticketId)?.sessionId !== sessionId) return null;
+         const row = ledger.getDelivery(messageId);
