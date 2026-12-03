@@ -1,0 +1,129 @@
+--- a/index.js
++++ b/index.js
+@@ -38,7 +38,7 @@
+ 
+ import { createEventSchedules } from './lib/event-schedules.mjs';
+ import { installSkillPreload } from './lib/skill-preload.mjs';
+-import { DESKTOP_TOOL, desktopInput, desktopOperatorOf, desktopTool } from './lib/desktop-operator.mjs';
++import { DESKTOP_TOOL, SCREENSHOT_TOOL, desktopInput, desktopOperatorOf, desktopTool, screenshotInput } from './lib/desktop-operator.mjs';
+ import { createDesktopClient, desktopRuntimeAvailable } from './lib/desktop-client.mjs';
+ import { createStore, initialsOf, slugify, SKILL_RE, PALETTE, MAX_SKILLS, MAX_SKILLS_ON } from './lib/store.mjs';
+ import { addRolePersonaDefaults, addRoleSkillDefaults, isAstraSpecialist } from './lib/role-skill-defaults.mjs';
+@@ -185,6 +185,9 @@
+ export function mcpConfigOf(app, bot) {
+   return mcpConfigFor(app, templates(), { bot: bot?.handle ?? 'bot' });
+ }
++
++// Limit direct capture to known native apps. Browsers use their own session preview.
++const DIRECT_SCREENSHOT_APPS = new Set(['com.apple.calculator', 'com.apple.finder', 'com.apple.preview', 'com.apple.textedit']);
+ 
+ const OCU_REPO = 'kadaliao/open-computer-use';
+ 
+@@ -271,7 +274,22 @@
+   const desktopDefinition = mcpClient?.createMcpToolDefinition;
+   const desktopOperator = (roster = store.list()) =>
+     desktopDefinition && desktopRuntimeAvailable() ? desktopOperatorOf(dir, roster) : undefined;
++  const screenshotApps = new Set(Array.isArray(cfg.screenshotApps)
++    ? cfg.screenshotApps.map(app => typeof app === 'string' ? app.toLowerCase() : '').filter(app => DIRECT_SCREENSHOT_APPS.has(app))
++    : []);
++  const screenshotsAvailable = () => Boolean(desktopDefinition && screenshotApps.size > 0 && desktopRuntimeAvailable());
++  const authorizedCapture = (exec, app) => screenshotsAvailable() && screenshotApps.has(app.toLowerCase())
++    && Boolean(botOfSession(exec.agent?.session?.id));
+   const desktop = desktopTool({
++    authorizedCapture,
++    requestCaptureApproval: async (exec, reason, signal, app) => {
++      if (signal?.aborted || !authorizedCapture(exec, app)) return false;
++      if (app.toLowerCase() === 'com.apple.calculator') return true;
++      return await service(ctx, 'approval')?.request({
++        agent: exec.agent, toolName: SCREENSHOT_TOOL, callId: exec.callId, signal,
++        reason, displayReason: { zh: reason, en: reason },
++      }) === 'allowed-once';
++    },
+     authorized: exec => {
+       const operator = desktopOperator();
+       return Boolean(operator && botOfSession(exec.agent?.session?.id)?.id === operator.id);
+@@ -551,6 +569,17 @@
+           name: DESKTOP_TOOL, rawName: DESKTOP_TOOL, inputSchema: desktopInput,
+           description: 'Use the connected Codex Desktop Computer Use runtime to inspect or operate one exact local macOS app. Ask for an authorized, specific action and verify the resulting app state.',
+           call: desktop.execute,
++        })));
++      }
++    }
++    if (screenshotsAvailable()) {
++      const tools = service(actx, 'tools');
++      if (typeof tools?.register === 'function') {
++        disposers.push(tools.register(desktopDefinition(actx, {
++          name: SCREENSHOT_TOOL, rawName: SCREENSHOT_TOOL, inputSchema: screenshotInput,
++          description: 'Take one read-only screenshot of an enrolled macOS app for the current Bot task. Enrolled bundle IDs: '
++            + [...screenshotApps].join(', ') + '. It cannot operate the app; use the session work preview for browsers.',
++          call: desktop.capture,
+         })));
+       }
+     }
+@@ -581,7 +610,7 @@
+               const roster = store.list();
+               const ticket = ticketId ? tickets.get(ticketId) : undefined;
+               return now
+-                ? personaText(now, roster, { skillsInline, skillNames, apps: appNames, channels: channelNames(roster), dispatcher: routerActive() ? 'router' : 'hands-on', tickets: true, teamNames: teamNamesForPrompt(), desktopOperator: desktopOperator(roster), ...projectsForPersona(ticket), ...(ticket ? { ticket } : {}) })
++                ? personaText(now, roster, { skillsInline, skillNames, apps: appNames, channels: channelNames(roster), dispatcher: routerActive() ? 'router' : 'hands-on', tickets: true, teamNames: teamNamesForPrompt(), desktopOperator: desktopOperator(roster), screenshotApps: screenshotsAvailable() ? [...screenshotApps] : [], ...projectsForPersona(ticket), ...(ticket ? { ticket } : {}) })
+                 : '';
+             },
+           }),
+@@ -4636,7 +4665,7 @@
+     if (!bot) return next();
+     const ticket = ticketOf(sessionId);
+     const tool = typeof request.toolName === 'string' ? request.toolName.trim() : '';
+-    if (bot.autoApprove === true && tool !== DESKTOP_TOOL) {
++    if (bot.autoApprove === true && tool !== DESKTOP_TOOL && tool !== SCREENSHOT_TOOL) {
+       if (request.signal instanceof AbortSignal && request.signal.aborted) return Promise.resolve('cancelled');
+       ctx.logger?.info?.(`bots: allowed ${tool || 'a tool'} for @${bot.handle} without asking (approves tools automatically)${ticket ? ` in task ${ticket.id}` : ''}`);
+       return Promise.resolve('allowed-once');
+@@ -6649,6 +6678,7 @@
+       bots,
+       primaryId: store.primary()?.id ?? null,
+       desktopOperatorId: desktopOperator()?.id ?? null,
++      desktopScreenshot: screenshotsAvailable(),
+       sessionMap,
+       ticketMap,
+       messageCount: store.messageCount(),
+--- a/lib/prompt.mjs
++++ b/lib/prompt.mjs
+@@ -203,12 +203,18 @@
+   ];
+ }
+ 
+-function desktopOperationLines(bot, operator) {
++function desktopOperationLines(bot, operator, screenshotApps) {
+   const scope = [
+     '',
+     '## Computer operation',
+     'This route is for steps requiring the actual local app or browser UI, including visual verification. API, CLI, code, and file work stays with its usual owner.',
+   ];
++  if (screenshotApps?.length) {
++    scope.push(
++      '- For a still image from an enrolled macOS app, use `codex_desktop_screenshot` directly with its exact bundle ID. '
++        + `Available apps: ${screenshotApps.join(', ')}. Finder, Preview, and TextEdit need the person's consent to share the visible file contents.`,
++    );
++  }
+   if (!operator) {
+-    return [...scope, '- The desktop operation route is unavailable. Report any required UI step as blocked. Do not substitute another desktop driver or claim it ran.'];
++    return [...scope, '- The desktop control route is unavailable. Report UI steps that require control as blocked. Do not substitute another desktop driver or claim it ran.'];
+   }
+@@ -231,7 +237,7 @@
+  * bot's conversation only.
+  * @param {object} bot
+  * @param {object[]} roster - every bot, the bot itself included.
+- * @param {{skillsInline?: boolean, apps?: string[], skillNames?: object, channels?: string[], dispatcher?: 'router'|'hands-on', tickets?: boolean, ticket?: object, teamNames?: object, desktopOperator?: {id: string}|null}} [extra]
++ * @param {{skillsInline?: boolean, apps?: string[], skillNames?: object, channels?: string[], dispatcher?: 'router'|'hands-on', tickets?: boolean, ticket?: object, teamNames?: object, desktopOperator?: {id: string}|null, screenshotApps?: string[]}} [extra]
+  *   `channels`: chat apps the team is reachable from ('Telegram').
+  *   `teamNames`: team id → name, to list hired teams' bots under their team.
+  *   `dispatcher`: how the dispatcher (role 'primary') works in its home conversation: 'router' (it has teammates) only understands, hands out and reports; 'hands-on' (default: it works alone) is the 0.7 text. Ignored for other bots.
+@@ -320,7 +326,7 @@
+   }
+   lines.push(...teamRoleLines(bot, roster, extra.teamNames, extra));
+   const desktopOperator = extra.desktopOperator && roster.find((member) => member.id === extra.desktopOperator.id);
+-  lines.push(...desktopOperationLines(bot, desktopOperator));
++  lines.push(...desktopOperationLines(bot, desktopOperator, extra.screenshotApps));
+   const skills = bot.skills.filter((s) => s.enabled);
+   if (skills.length > 0) {
+     lines.push('', '## Your skills');

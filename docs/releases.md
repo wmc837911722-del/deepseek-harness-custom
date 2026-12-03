@@ -6,6 +6,10 @@
 
 Codex CLI 适配器的独立更新见 [Codex CLI v0.4.1](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/codex-cli-v0.4.1)。下载该发布页的 `dsh-plugin-codex-cli-0.4.1.tgz` 与校验文件，按下方的安装方式替换。
 
+Bots 的独立更新见 [Bots v1.0.1](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/v1.0.1)。在自己的 Harness 配置覆写 `id: bots`，并保留 `config` 里的现有字段。加入 `defaultAutoApprove: true` 后，新建 Bot 默认开启「自动批准工具调用」。可在各 Bot 的「审批」设置中单独关闭。关闭自动批准的 Bot 创建下属时，下属也从关闭状态开始。
+
+可在同一份 `config` 中加入 `screenshotApps: [com.apple.calculator, com.apple.finder, com.apple.preview, com.apple.textedit]`，为所有 Bot 开启所列原生应用的只读截图。截图时，系统可能在后台打开目标应用。计算器可直接截图。访达、预览和文本编辑可能显示本地文件，分享画面给模型前会请求确认。屏幕录制权限由 macOS 管理。点按和输入仍由指定负责人审批，浏览器画面可在会话的「工作现场」查看。
+
 ## 安装包清单
 
 | 插件 | `v1.0.0` 发布页附件 |

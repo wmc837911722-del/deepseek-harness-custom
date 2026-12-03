@@ -4,7 +4,12 @@ import { join } from 'node:path';
 import { departmentHead } from './teams.mjs';
 
 export const DESKTOP_TOOL = 'codex_desktop_use';
+export const SCREENSHOT_TOOL = 'codex_desktop_screenshot';
 const bundle = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
+const privateMessagingApp = /wechat|weixin/i;
+const maxScreenshotBytes = 16 * 1024 * 1024;
+const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
+const pngEnd = Buffer.from('0000000049454e44ae426082', 'hex');
 const actions = {
   observe: '查看当前窗口和截图',
   click: '点按',
@@ -36,6 +41,12 @@ export function desktopOperatorOf(directory, roster) {
 
 const string = (description) => ({ type: 'string', description });
 const integer = (description) => ({ type: 'integer', minimum: 0, maximum: 20000, description });
+export const screenshotInput = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['app'],
+  properties: { app: string('Exact macOS bundle ID of an app permitted for screenshots.') },
+};
 export const desktopInput = {
   type: 'object',
   additionalProperties: false,
@@ -108,10 +119,91 @@ function fingerprint(content, type, field) {
   return createHash('sha256').update(JSON.stringify(values)).digest('hex');
 }
 
-export function desktopTool({ authorized, requestApproval, createClient }) {
+function screenshotResult(content) {
+  const images = Array.isArray(content) ? content.filter(item => item?.type === 'image') : [];
+  const { data, mimeType } = images.length === 1 ? images[0] : {};
+  if (!['image/png', 'image/jpeg'].includes(mimeType) || typeof data !== 'string' ||
+      data.length > Math.ceil(maxScreenshotBytes / 3) * 4) {
+    throw new Error('Codex 桌面未返回单张可用的 PNG 或 JPEG 截图。');
+  }
+  const bytes = Buffer.from(data, 'base64');
+  const matchesFormat = mimeType === 'image/png'
+    ? bytes.length >= 45 && bytes.subarray(0, 8).equals(pngSignature) &&
+      bytes.readUInt32BE(8) === 13 && bytes.toString('ascii', 12, 16) === 'IHDR' &&
+      bytes.readUInt32BE(16) > 0 && bytes.readUInt32BE(20) > 0 && bytes.subarray(-12).equals(pngEnd)
+    : bytes.length > 5 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff &&
+      bytes.at(-2) === 0xff && bytes.at(-1) === 0xd9;
+  if (bytes.length > maxScreenshotBytes || !matchesFormat || bytes.toString('base64') !== data) {
+    throw new Error('Codex 桌面返回的截图格式无效。');
+  }
+  return { content: [{ type: 'image', mimeType, data }] };
+}
+
+export function desktopTool({ authorized, requestApproval, createClient, authorizedCapture, requestCaptureApproval }) {
   let busy = false;
   const observations = new Map();
   return {
+    async capture(args, exec) {
+      const app = args?.app;
+      if (typeof app !== 'string' || !Object.hasOwn(args, 'app') || Object.keys(args).length !== 1 ||
+          app.length > 180 || !bundle.test(app)) {
+        throw new Error('截图只接收 app 参数，请提供准确的 macOS bundle ID。');
+      }
+      if (privateMessagingApp.test(app) || app.toLowerCase() === 'com.tencent.mm') {
+        throw new Error('个人微信不支持截图。');
+      }
+      const sessionId = exec.agent?.session?.id;
+      const requireCapture = () => {
+        exec.signal?.throwIfAborted();
+        if (!sessionId || exec.agent?.session?.id !== sessionId || authorizedCapture?.(exec, app) !== true) {
+          throw new Error('当前会话未获得该应用的截图授权。');
+        }
+      };
+      requireCapture();
+      if (busy) throw new Error('Codex 桌面正在处理另一项操作。请等待原操作结束。');
+      busy = true;
+      let client;
+      let nativeAsked = false;
+      let unexpectedApproval = false;
+      try {
+        const timeout = AbortSignal.timeout(80000);
+        const signal = exec.signal ? AbortSignal.any([exec.signal, timeout]) : timeout;
+        const allowed = await requestCaptureApproval?.(exec, `允许截取 ${app} 当前窗口，并将画面交给此任务使用的模型？`, signal, app);
+        signal.throwIfAborted();
+        requireCapture();
+        if (allowed !== true) throw new Error('本次截图未获授权。');
+
+        client = createClient({
+          signal: exec.signal,
+          approve: async (form, { signal: nativeSignal } = {}) => {
+            if (unexpectedApproval || nativeAsked || typeof form?._meta?.tool_params?.app !== 'string' ||
+                !isAppApproval(form, app, 'get_app_state')) {
+              unexpectedApproval = true;
+              return 'decline';
+            }
+            nativeAsked = true;
+            nativeSignal?.throwIfAborted();
+            requireCapture();
+            return 'accept';
+          },
+        });
+        const read = async (program, title) => {
+          requireCapture();
+          nativeAsked = false;
+          try {
+            return await client.call(program, title);
+          } finally {
+            requireCapture();
+            if (unexpectedApproval) throw new Error('原生请求与本次截图授权不匹配。');
+          }
+        };
+        await read(`let app = await cua.getApp(${JSON.stringify(app)});`, 'Selecting the app for the authorized screenshot');
+        return screenshotResult(await read(observe, 'Capturing the authorized app window'));
+      } finally {
+        try { await client?.close(); }
+        finally { busy = false; }
+      }
+    },
     async execute(args, exec) {
       const requireOperator = () => {
         exec.signal?.throwIfAborted();

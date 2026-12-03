@@ -1,0 +1,52 @@
+--- a/index.js
++++ b/index.js
+@@ -260,6 +260,7 @@
+     settings.get().teams?.[bot.team]?.name ?? TEAMS.find(team => team.id === bot.team)?.name.zh;
+   const roleSkillDefaults = (bot) => addRoleSkillDefaults(bot, roleTeamName(bot));
+   const store = createStore(dir, {
++    defaultAutoApprove: cfg.defaultAutoApprove === true,
+     defaultsForNewBot: roleSkillDefaults,
+     personaForNewBot: (bot) => addRolePersonaDefaults(bot, roleTeamName(bot)),
+     defaultModelForNewWorker: (bot) => ({
+@@ -5443,7 +5444,7 @@
+             skills: (args.skills ?? []).map((s) => ({ ...s, enabled: true })),
+             ...(team ? { team } : {}), ...(args.lead === true ? { lead: true } : {}),
+           },
+-          { createdBy: by?.id ?? 'user' },
++          { createdBy: by?.id ?? 'user', allowApprovalDefault: !by || by.autoApprove === true },
+         );
+         const pic = await applyPicture(bot, args, caller);
+         return { ok: true, text: `Created ${card(pic.bot)}. Message it with bot_send_message to @${bot.handle}.${pic.note}${offNote(args.skills, bot)}`, bot: face(pic.bot) };
+--- a/lib/store.mjs
++++ b/lib/store.mjs
+@@ -243,9 +243,10 @@
+  * The store under `dir`.
+  * @param {string} dir
+  * @param {{defaultsForNewBot?: (input: object) => object[], personaForNewBot?: (input: object) => string | undefined,
+- *   defaultModelForNewWorker?: (bot: object) => object}} [options] Defaults applied only on first save.
+- */
+-export function createStore(dir, { defaultsForNewBot, personaForNewBot, defaultModelForNewWorker } = {}) {
++ *   defaultModelForNewWorker?: (bot: object) => object, defaultAutoApprove?: boolean}} [options]
++ * Creation defaults apply only on first save. An explicitly supplied approval setting wins.
++ */
++export function createStore(dir, { defaultsForNewBot, personaForNewBot, defaultModelForNewWorker, defaultAutoApprove } = {}) {
+   const file = join(dir, 'bots.json');
+   const log = join(dir, 'messages.jsonl');
+   const collaborationDir = join(dir, 'collaborations');
+@@ -400,11 +401,14 @@
+       return state.bots.find((b) => b.role === 'primary');
+     },
+     /** Create or update; returns the stored bot. Throws a readable error on a bad value. */
+-    save(input, { createdBy } = {}) {
++    save(input, { createdBy, allowApprovalDefault = true } = {}) {
+       reload();
+       const prev = input?.id ? state.bots.find((b) => b.id === input.id) : undefined;
+       if (input?.id && !prev) throw new Error(`no bot with id ${input.id}`);
+-      const draft = prev ? input : { ...input, createdBy: createdBy ?? input?.createdBy };
++      const draft = prev ? input : {
++        ...(defaultAutoApprove === true && allowApprovalDefault === true ? { autoApprove: true } : {}),
++        ...input, createdBy: createdBy ?? input?.createdBy,
++      };
+       // Resolve the implicit dispatcher before choosing a department lead or a role default.
+       if (state.bots.length === 0) draft.role = 'primary';
+       if (!prev && state.bots.length > 0 && personaForNewBot) draft.persona = personaForNewBot(draft);

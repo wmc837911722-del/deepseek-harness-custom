@@ -122,8 +122,12 @@ export async function apply(ctx) {
   const pkg = process.env.DSH_TEST_PACKAGE;
   const { apply: mount } = await import(pathToFileURL(join(pkg, 'index.js')));
   const { desktopRuntimeAvailable } = await import(pathToFileURL(join(pkg, 'lib/desktop-client.mjs')));
-  const { DESKTOP_TOOL } = await import(pathToFileURL(join(pkg, 'lib/desktop-operator.mjs')));
-  const bots = mount(ctx, { enabled: true, workdir: join(root, 'work') }, { prices: false });
+  const { DESKTOP_TOOL, SCREENSHOT_TOOL } = await import(pathToFileURL(join(pkg, 'lib/desktop-operator.mjs')));
+  const bots = mount(ctx, {
+    enabled: true,
+    workdir: join(root, 'work'),
+    screenshotApps: ['com.apple.calculator', 'com.tencent.xinWeChat'],
+  }, { prices: false });
   const model = { id: 'test', provider: 'desktop-native-check', name: 'Test', inputModalities: ['text'] };
   const modelChoice = { provider: model.provider, model: model.id };
   const captured = new Map();
@@ -199,6 +203,8 @@ export async function apply(ctx) {
     const instruction = isOperator ? 'Perform authorized UI steps' : 'Delegate the UI step to @computer-operator';
     assert.ok(request.system.includes(instruction), `effective prompt of ${label} missing ${instruction}`);
     assert.equal(request.tools.includes(DESKTOP_TOOL), isOperator, `model-visible tool of ${label}`);
+    assert.ok(request.tools.includes(SCREENSHOT_TOOL), `read-only capture in ${label}`);
+    assert.ok(request.system.includes('use `codex_desktop_screenshot` directly'), `screenshot instructions in ${label}`);
   }
 
   async function verify() {
@@ -219,6 +225,12 @@ export async function apply(ctx) {
     const primary = await save({ name: 'Fixture Dispatcher', handle: 'fixture-primary', role: 'primary' });
     const prior = await save({ name: 'Existing worker', handle: 'old-worker' });
     const priorHome = await open(prior);
+    assert.equal(bots.state().desktopScreenshot, true);
+    const screenshot = ctx.tools.get(SCREENSHOT_TOOL, priorHome);
+    assert.ok(screenshot, 'each Bot home can take a read-only screenshot');
+    assert.match(screenshot.description, /com\.apple\.calculator/);
+    assert.doesNotMatch(screenshot.description, /tencent/i);
+    assert.equal(ctx.tools.get(SCREENSHOT_TOOL), undefined, 'ordinary conversations do not inherit Bot screenshot tools');
     const operator = await save({ name: '桌面操作负责人', handle: 'computer-operator', autoApprove: true });
     const team = await bots.routes['teams/create'].post({ name: '信息技术部', members: [operator.id], lead: operator.id });
     assert.ok(team.ok);
