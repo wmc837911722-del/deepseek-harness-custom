@@ -1,0 +1,172 @@
+--- a/index.js
++++ b/index.js
+@@ -40,6 +40,7 @@
+ import { installSkillPreload } from './lib/skill-preload.mjs';
+ import { DESKTOP_TOOL, SCREENSHOT_TOOL, desktopInput, desktopOperatorOf, desktopTool, screenshotInput } from './lib/desktop-operator.mjs';
+ import { createDesktopClient, desktopRuntimeAvailable } from './lib/desktop-client.mjs';
++import { createBotPermissionPolicy } from './lib/bot-permissions.mjs';
+ import { createStore, initialsOf, slugify, SKILL_RE, PALETTE, MAX_SKILLS, MAX_SKILLS_ON } from './lib/store.mjs';
+ import { addRolePersonaDefaults, addRoleSkillDefaults, isAstraSpecialist } from './lib/role-skill-defaults.mjs';
+ import { catalog as appCatalog, CATEGORIES, IMAGES_PLUGIN, mcpConfigFor } from './lib/apps.mjs';
+@@ -254,6 +255,8 @@
+  */
+ export function apply(ctx, config, deps = {}) {
+   const cfg = config && typeof config === 'object' ? config : {};
++  const defaultFullAccess = cfg.defaultFullAccess === true;
++  let botPermissionPolicy;
+   const dir = join(homeDir(), 'cache', 'bots');
+   const nowMs = deps.now ?? Date.now;
+   const setTimer = deps.setTimeout ?? setTimeout;
+@@ -407,6 +410,14 @@
+     const t = ticketOf(sessionId);
+     return t ? store.get(t.botId) : undefined;
+   }
++  function permissionBotOfSession(sessionId) {
++    const owner = botOfSession(sessionId);
++    if (owner || !defaultFullAccess || !sessionId) return owner;
++    // An earlier Bot topic is still the Bot's when the user reopens it.
++    return store.list().find(bot => topics.peek(bot.id)?.sessionId === sessionId
++      || topics.history(bot.id).some(topic => topic.sessionId === sessionId));
++  }
++
+   /** Whether `sessionId` is `bot`'s home, or a discussion forked from its conversation (it talks to the person like the home). */
+   const isHomeOf = (bot, sessionId) => Boolean(bot && sessionId) && (bot.sessionId === sessionId || discussions.bySession(sessionId)?.botId === bot.id);
+   /**
+@@ -679,6 +690,7 @@
+     const sessionId = agent?.session?.id;
+     if (!sessionId) return;
+     const bot = botOfSession(sessionId);
++    botPermissionPolicy?.initialize(agent.session);
+     const rec = installed.get(sessionId);
+     if (!bot) {
+       if (rec) uninstall(sessionId);
+@@ -742,6 +754,24 @@
+       if (id && installed.get(id)?.agent === payload?.agent) installed.delete(id);
+     });
+     for (const agent of scope.agents.list?.() ?? []) reconcile(agent);
++  });
++  if (defaultFullAccess) ctx.inject?.(['agents', 'sessions', 'sandboxPolicy', 'approval', 'permissionPresets'], (scope) => {
++    const policy = createBotPermissionPolicy(session =>
++      scope.get('sessions').get(session.id) === session && Boolean(permissionBotOfSession(session.id)));
++    scope.effect(() => {
++      const dispose = policy.install(scope.get('sandboxPolicy'), scope.get('approval'), scope.get('permissionPresets'));
++      try {
++        for (const agent of scope.get('agents').list()) policy.initialize(agent.session);
++      } catch (error) {
++        dispose();
++        throw error;
++      }
++      botPermissionPolicy = policy;
++      return () => {
++        if (botPermissionPolicy === policy) botPermissionPolicy = undefined;
++        dispose();
++      };
++    }, 'bots: session permission defaults');
+   });
+   ctx.effect(
+     () =>
+@@ -4662,7 +4692,7 @@
+    */
+   function approvalRequest(request, next) {
+     const sessionId = request?.agent?.session?.id;
+-    const bot = botOfSession(sessionId);
++    const bot = permissionBotOfSession(sessionId);
+     if (!bot) return next();
+     const ticket = ticketOf(sessionId);
+     const tool = typeof request.toolName === 'string' ? request.toolName.trim() : '';
+@@ -6680,6 +6710,12 @@
+       primaryId: store.primary()?.id ?? null,
+       desktopOperatorId: desktopOperator()?.id ?? null,
+       desktopScreenshot: screenshotsAvailable(),
++      defaultFullAccess: Boolean(botPermissionPolicy),
++      botFileAccess: Object.fromEntries(bots.flatMap(bot => {
++        const session = bot.sessionId ? agents()?.get?.(bot.sessionId)?.session : undefined;
++        const nativeSandbox = service(ctx, 'sandboxPolicy');
++        return session && nativeSandbox ? [[bot.id, nativeSandbox.resolve({ session }).mode]] : [];
++      })),
+       sessionMap,
+       ticketMap,
+       messageCount: store.messageCount(),
+@@ -7340,6 +7376,17 @@
+       },
+     },
+     primary: { post: (body) => ({ ok: store.setPrimary(String(body.id ?? '')) }) },
++    'permissions/workspace': {
++      post: ({ id }) => {
++        const bot = store.get(String(id ?? ''));
++        const agent = bot?.sessionId ? agents()?.get?.(bot.sessionId) : undefined;
++        if (!botPermissionPolicy || !agent) return { ok: false };
++        const presets = service(ctx, 'permissionPresets');
++        if (!presets?.names.includes('workspace-write') || presets.resolve('workspace-write').sandbox !== 'workspace-write') return { ok: false };
++        presets.set(agent.session, 'workspace-write');
++        return { ok: service(ctx, 'sandboxPolicy')?.resolve({ session: agent.session }).mode === 'workspace-write' };
++      },
++    },
+     open: {
+       post: async (body) => {
+         const bot = store.get(String(body.id ?? ''));
+--- a/client.js
++++ b/client.js
+@@ -6765,6 +6765,9 @@
+       plugins: () => Icon.puzzle(15),
+     };
+     function ProfileTab({ t, bot, toast, catalog }) {
++      const fileAccess = store.state?.botFileAccess?.[bot.id];
++      const accessLabel = fileAccess === 'read-only' ? 'botFileAccessReadOnly'
++        : fileAccess === 'workspace-write' ? 'botFileAccessWorkspace' : 'botFileAccessFull';
+       // The dispatcher's mode is a team setting; the panel re-renders this tab once it loads.
+       useEffect(() => {
+         void loadOnce('settings', 'settings');
+@@ -7041,6 +7044,26 @@
+             h(
+               Section,
+               { title: t('autoApprove'), hint: t('autoApproveHint', { name: botLabel }) },
++              store.state?.defaultFullAccess ? h(
++                'div',
++                { 'data-dsh-bots-file-access': true, style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 10, fontSize: SMALL } },
++                h('span', { style: { color: C.muted } }, t(fileAccess ? 'botFileAccess' : 'botFileAccessDefault')),
++                h('span', { style: { fontWeight: 600 } }, t(accessLabel)),
++                fileAccess === 'danger-full-access' ? h(
++                  Btn,
++                  {
++                    kind: 'default',
++                    size: 'sm',
++                    style: { marginLeft: 'auto' },
++                    onClick: async () => {
++                      const result = await postJson('permissions/workspace', { id: bot.id });
++                      if (result?.ok) void refreshState();
++                      else toast(t('saveFailed'), 'error');
++                    },
++                  },
++                  t('botFileAccessLimit'),
++                ) : null,
++              ) : null,
+               h(
+                 'div',
+                 { 'data-dsh-bots-auto-approve': draft.autoApprove, style: { display: 'flex', gap: 10, alignItems: 'flex-start', padding: '10px 14px', border: `1px solid ${draft.autoApprove ? tint(C.warn, 40) : C.border1}`, borderRadius: 12, background: draft.autoApprove ? tint(C.warn, 8) : C.layer1 } },
+@@ -12039,6 +12062,12 @@
+         leadsTeamOff: 'Make this bot the lead of {team}: the dispatcher then hands the team\'s work to it, and it brings in its teammates. Without a lead, the dispatcher gives each member its own part.',
+         leadsTeamOther: '{name} leads {team} now. Turn this on to make this bot the lead instead.',
+         autoApprove: 'Approvals',
++        botFileAccess: 'File and shell access',
++        botFileAccessDefault: 'Default file and shell access',
++        botFileAccessReadOnly: 'Read-only',
++        botFileAccessWorkspace: 'Workspace write',
++        botFileAccessFull: 'Full access',
++        botFileAccessLimit: 'Use workspace write',
+         autoApproveHint: 'When a tool of {name} needs your approval (writing outside the workspace, a command outside the sandbox).',
+         autoApproveSwitch: 'Approve tools automatically',
+         autoApproveOff: 'Off: each such tool call waits for you to allow it, in the conversation or here. Turn it on for trusted automation (scheduled tasks, batches of work) that must run while nobody is around.',
+@@ -13313,6 +13342,12 @@
+         leadsTeamOff: '设为{team}的负责人：调度者会把团队的活交给它，由它分给队友。没有负责人时，调度者直接给每个成员派活。',
+         leadsTeamOther: '现在由 {name} 负责{team}。打开后改由这个 bot 负责。',
+         autoApprove: '审批',
++        botFileAccess: '文件与 Shell 权限',
++        botFileAccessDefault: '默认文件与 Shell 权限',
++        botFileAccessReadOnly: '只读',
++        botFileAccessWorkspace: '工作区内修改',
++        botFileAccessFull: '完全访问',
++        botFileAccessLimit: '改为工作区内修改',
+         autoApproveHint: '{name} 的工具需要你批准时（在工作区外写文件、在沙箱外运行命令）怎么办。',
+         autoApproveSwitch: '自动批准工具调用',
+         autoApproveOff: '已关闭：这类工具调用都要等你在会话里或这里允许。只在可信的自动化场景（定时任务、批量任务）需要无人值守运行时打开。',

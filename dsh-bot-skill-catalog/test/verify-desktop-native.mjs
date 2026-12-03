@@ -22,7 +22,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 // to run the signed Codex runtime consent check. The fixture rejects the request.
 const self = fileURLToPath(import.meta.url)
 export const name = 'test-desktop-native'
-export const inject = ['agents', 'tools', 'llm']
+export const inject = ['agents', 'tools', 'llm', 'sandboxPolicy', 'permissionPresets', 'approval']
 
 function launch(packageDir) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-desktop-native-'))
@@ -121,20 +121,37 @@ export async function apply(ctx) {
   const root = dirname(process.env.DSH_HOME);
   const pkg = process.env.DSH_TEST_PACKAGE;
   const { apply: mount } = await import(pathToFileURL(join(pkg, 'index.js')));
+  const { createStore } = await import(pathToFileURL(join(pkg, 'lib/store.mjs')));
   const { desktopRuntimeAvailable } = await import(pathToFileURL(join(pkg, 'lib/desktop-client.mjs')));
   const { DESKTOP_TOOL, SCREENSHOT_TOOL } = await import(pathToFileURL(join(pkg, 'lib/desktop-operator.mjs')));
-  const bots = mount(ctx, {
-    enabled: true,
-    workdir: join(root, 'work'),
-    screenshotApps: ['com.apple.calculator', 'com.tencent.xinWeChat'],
-  }, { prices: false });
   const model = { id: 'test', provider: 'desktop-native-check', name: 'Test', inputModalities: ['text'] };
   const modelChoice = { provider: model.provider, model: model.id };
   const captured = new Map();
   const approvalPrompt = 'Native approval fixture';
+  const ordinaryApprovalTool = 'fixture_request_ordinary_approval';
+  const ordinaryApprovalPrompt = 'Request ordinary tool permission in this fixture';
+  const businessPrompt = 'Ask the owner for the fixture business decision';
+  const filePrompt = 'Use the native write tool outside this fixture workspace';
+  const filePath = join(root, 'outside-workspace.txt');
+  const decisionQuestion = { id: 'fixture-choice', question: 'Ship this fixture today?', options: [{ label: 'Wait' }, { label: 'Ship' }] };
+  const businessTool = 'ask_user_question';
   const testDecline = process.env.DSH_OPERATOR_TEST_DECLINE === '1';
   let started = false;
   let emittedApproval = false;
+  const interactionCalls = new Set();
+  ctx.tools.register({
+    name: ordinaryApprovalTool,
+    description: 'Exercise the native approval service without performing any action.',
+    parameters: {},
+    output: {
+      schema: { type: 'string' },
+      render: (_args, outcome) => [{ type: 'text', text: outcome }],
+    },
+    execute: async (_args, exec) => ctx.approval.request({
+      agent: exec.agent, callId: exec.callId, signal: exec.signal, toolName: ordinaryApprovalTool,
+      reason: 'Offline fixture without side effects',
+    }),
+  });
   ctx.on('approval/request', (request, next) => {
     if (request.toolName !== DESKTOP_TOOL) return next();
     return new Promise(resolve => {
@@ -159,8 +176,21 @@ export async function apply(ctx) {
       return;
     }
     const tools = opts.tools.map(tool => tool.name);
+    const messages = JSON.stringify(opts.messages);
     captured.set(opts.sessionId, { system: JSON.stringify([opts.systemPrompt, opts.system, opts.messages]), tools });
-    if (testDecline && !emittedApproval && tools.includes(DESKTOP_TOOL) && JSON.stringify(opts.messages).includes(approvalPrompt)) {
+    const interactions = [
+      [ordinaryApprovalPrompt, ordinaryApprovalTool, {}],
+      [businessPrompt, businessTool, { questions: [decisionQuestion] }],
+      [filePrompt, 'write', { file_path: filePath, content: 'native Bot write fixture' }],
+    ];
+    for (const [prompt, tool, args] of interactions) {
+      if (interactionCalls.has(tool) || !messages.includes(prompt)) continue;
+      assert.ok(tools.includes(tool), `${tool} must be available to the fixture agent`);
+      interactionCalls.add(tool);
+      yield* emit({ name: tool, args });
+      return;
+    }
+    if (testDecline && !emittedApproval && tools.includes(DESKTOP_TOOL) && messages.includes(approvalPrompt)) {
       emittedApproval = true;
       yield* emit({ name: DESKTOP_TOOL, args: { app: 'com.apple.finder', action: 'observe' } });
       return;
@@ -207,8 +237,58 @@ export async function apply(ctx) {
     assert.ok(request.system.includes('use `codex_desktop_screenshot` directly'), `screenshot instructions in ${label}`);
   }
 
+  function getPermissions(agent) {
+    const { session } = agent;
+    return {
+      sandbox: ctx.sandboxPolicy.resolve({ session }).mode,
+      inheritedSandbox: ctx.sandboxPolicy.overrideOf(session),
+      preset: ctx.permissionPresets.current(session),
+      approval: ctx.approval.overrideOf(session),
+    };
+  }
+
+  function checkBotPermissions(agent, label) {
+    const { session } = agent;
+    const { sandbox, inheritedSandbox, preset, approval } = getPermissions(agent);
+    assert.equal(sandbox, 'danger-full-access', `effective native shell and file permission of ${label}`);
+    assert.equal(inheritedSandbox, 'workspace-write', `the raw sandbox inherited by native child agents of ${label}`);
+    assert.notEqual(preset, 'danger-full-access', `the stock delegatable full-access preset is not selected by ${label}`);
+    assert.equal(approval, 'ask', `the approval service remains available to ${label}`);
+    assert.equal(ctx.sandboxPolicy.resolve({ session, mode: 'read-only' }).mode, 'read-only',
+      `an explicit per-call restriction still applies to ${label}`);
+    assert.ok(session.snapshotEvents().every(event => event.type !== 'sandbox/mode' || event.data.mode !== 'danger-full-access'),
+      `a Bot-scoped permission never becomes a forkable sandbox event in ${label}`);
+  }
+
   async function verify() {
     assert.equal(desktopRuntimeAvailable(), true, 'bundled native client must be present in this fixture host');
+    const controller = ctx.get('sessionController');
+    const ordinary = await controller.create({ cwd: join(root, 'work') });
+    const ordinaryAgent = ctx.agents.get(ordinary.sessionId);
+    const ordinaryPermissions = getPermissions(ordinaryAgent);
+    const ordinaryCatalog = ctx.permissionPresets.catalog();
+    assert.equal(ordinaryPermissions.sandbox, 'workspace-write', 'ordinary sessions keep the workspace sandbox');
+    assert.equal(ordinaryPermissions.preset, 'workspace-write', 'the stock default remains the default');
+
+    const previousHome = await controller.create({ cwd: join(root, 'work') });
+    const previousAgent = ctx.agents.get(previousHome.sessionId);
+    ctx.approval.setPolicy(previousAgent, 'never');
+    const previousPermissions = getPermissions(previousAgent);
+    assert.deepEqual(previousPermissions, {
+      sandbox: 'workspace-write', inheritedSandbox: 'workspace-write', preset: 'custom', approval: 'never',
+    });
+    const oldStore = createStore(join(process.env.DSH_HOME, 'cache/bots'));
+    const primary = oldStore.save({ name: 'Fixture Dispatcher', handle: 'fixture-primary', role: 'primary', model: modelChoice });
+    const prior = oldStore.save({ name: 'Existing worker', handle: 'old-worker', model: modelChoice });
+    oldStore.patch(prior.id, { sessionId: previousHome.sessionId });
+
+    const bots = mount(ctx, {
+      enabled: true,
+      workdir: join(root, 'work'),
+      screenshotApps: ['com.apple.calculator', 'com.tencent.xinWeChat'],
+      defaultAutoApprove: true,
+      defaultFullAccess: true,
+    }, { prices: false });
     const save = async bot => {
       const result = await bots.request('POST', '/save', { bot: { model: modelChoice, ...bot } });
       assert.ok(result.ok, result.reason);
@@ -222,16 +302,17 @@ export async function apply(ctx) {
       return agent;
     };
 
-    const primary = await save({ name: 'Fixture Dispatcher', handle: 'fixture-primary', role: 'primary' });
-    const prior = await save({ name: 'Existing worker', handle: 'old-worker' });
     const priorHome = await open(prior);
+    assert.equal(priorHome.session.id, previousHome.sessionId, 'the existing Bot retains its original session');
+    checkBotPermissions(priorHome, 'existing Bot home');
     assert.equal(bots.state().desktopScreenshot, true);
     const screenshot = ctx.tools.get(SCREENSHOT_TOOL, priorHome);
     assert.ok(screenshot, 'each Bot home can take a read-only screenshot');
     assert.match(screenshot.description, /com\.apple\.calculator/);
     assert.doesNotMatch(screenshot.description, /tencent/i);
     assert.equal(ctx.tools.get(SCREENSHOT_TOOL), undefined, 'ordinary conversations do not inherit Bot screenshot tools');
-    const operator = await save({ name: '桌面操作负责人', handle: 'computer-operator', autoApprove: true });
+    const operator = await save({ name: '桌面操作负责人', handle: 'computer-operator' });
+    assert.equal(operator.autoApprove, true, 'a Bot created after opt-in auto-approves ordinary tool requests by default');
     const team = await bots.routes['teams/create'].post({ name: '信息技术部', members: [operator.id], lead: operator.id });
     assert.ok(team.ok);
     bots.store.save({ id: operator.id, model: modelChoice });
@@ -244,6 +325,9 @@ export async function apply(ctx) {
     assert.equal(operatorHome.session.id, unboundHome.session.id, 'binding retains the already-open home');
     const fresh = await save({ name: '桌面操作负责人', handle: 'lookalike-worker' });
     const freshHome = await open(fresh);
+    checkBotPermissions(freshHome, 'new Bot home');
+    assert.ok((await bots.routes.send.post({ to: fresh.id, text: filePrompt })).ok);
+    await until(() => assert.equal(readFileSync(filePath, 'utf8'), 'native Bot write fixture'));
     assert.ok(ctx.tools.get(DESKTOP_TOOL, operatorHome), 'the dedicated home tool is scoped and callable');
     for (const agent of [priorHome, freshHome, primaryHome]) {
       assert.equal(ctx.tools.get(DESKTOP_TOOL, agent), undefined, 'the desktop tool is unavailable to any other home');
@@ -268,12 +352,61 @@ export async function apply(ctx) {
         return ticketAgent;
       });
       const isOperator = recipient.id === operator.id;
+      checkBotPermissions(agent, `ticket assigned to ${recipient.handle}`);
       assert.equal(Boolean(ctx.tools.get(DESKTOP_TOOL, agent)), isOperator, `tool registry of ticket ${recipient.handle}`);
       checkRequest(await requestFor(agent), isOperator, task);
     }
 
+    const sourceEvents = priorHome.session.snapshotEvents();
+    const approvalBaseline = sourceEvents.findLast(event => event.type === 'approval/policy' && event.data.policy === 'never');
+    assert.ok(approvalBaseline, 'the existing Bot retains its original approval policy in the native log');
+    const permissionSelection = sourceEvents.findLast(event => event.type === 'permission/preset');
+    assert.ok(permissionSelection, 'the original native permission timeline remains available');
+    for (const atSeq of new Set([sourceEvents.at(-1).seq, approvalBaseline.seq, permissionSelection.seq])) {
+      const fork = await controller.fork({ sessionId: priorHome.session.id, atSeq });
+      assert.deepEqual(getPermissions(ctx.agents.get(fork.sessionId)), previousPermissions,
+        'an ordinary native fork from a Bot does not inherit its full-access default');
+    }
+    assert.deepEqual(getPermissions(ordinaryAgent), ordinaryPermissions, 'Bot activity leaves ordinary sessions untouched');
+    assert.deepEqual(ctx.permissionPresets.catalog(), ordinaryCatalog, 'enabling the Bot default adds no global permission option');
+
+    freshHome.session.append('sandbox/mode', { mode: 'read-only' });
+    const restricted = await open(fresh);
+    assert.equal(restricted.session.id, freshHome.session.id);
+    assert.equal(getPermissions(restricted).sandbox, 'read-only', 'reopening preserves a manual Bot downgrade');
+    assert.equal(getPermissions(primaryHome).preset, 'custom', 'the effective display distinguishes the Bot default from its raw native preset');
+    assert.deepEqual(bots.routes['permissions/workspace'].post({ id: primary.id }), { ok: true });
+    assert.deepEqual(getPermissions(primaryHome), ordinaryPermissions, 'selecting the raw native preset still records a manual downgrade');
+
+    const getEvents = () => operatorHome.session.snapshotEvents();
+    const ordinaryApproval = await bots.routes.send.post({ to: operator.id, text: ordinaryApprovalPrompt });
+    assert.ok(ordinaryApproval.ok);
+    await until(() => {
+      const asked = getEvents().findLast(event => event.type === 'approval/asked' && event.data.toolName === ordinaryApprovalTool);
+      assert.ok(asked, 'ordinary permission reaches native approval');
+      const decision = getEvents().findLast(event => event.type === 'approval/decided' && event.data.id === asked.data.id);
+      assert.equal(decision?.data.outcome, 'allowed-once', 'the Bot grants ordinary approvals automatically');
+    });
+    assert.equal(bots.state().asks.some(row => row.approval?.tool === ordinaryApprovalTool), false);
+
+    const business = await bots.routes.send.post({ to: operator.id, text: businessPrompt });
+    assert.ok(business.ok);
+    const pendingDecision = await until(() => {
+      const row = bots.state().asks.find(ask => ask.botId === operator.id && ask.questions?.some(item => item.id === decisionQuestion.id));
+      assert.ok(row, 'the business decision appears in the Bot panel while waiting for the owner');
+      return row;
+    });
+    assert.equal(pendingDecision.approval, undefined, 'business decisions never go through the ordinary approval handler');
+    const answers = [{ id: decisionQuestion.id, selected: ['Wait'] }];
+    const answer = await bots.request('POST', `/asks/${pendingDecision.id}/answer`, { answers });
+    assert.equal(answer.ok, true, answer.reason);
+    await until(() => {
+      const result = getEvents().findLast(event => event.type === 'tool/result' && !event.data.message.isError);
+      assert.ok(result?.data.message.content.some(block => block.type === 'text' && block.text.includes(JSON.stringify({ answers }))),
+        'the pending tool returns the observed business answer');
+    });
+
     if (testDecline) {
-      const getEvents = () => operatorHome.session.snapshotEvents();
       const result = await bots.routes.send.post({ to: operator.id, text: approvalPrompt });
       assert.ok(result.ok, result.reason);
       const ask = await until(() => {
@@ -300,7 +433,9 @@ export async function apply(ctx) {
     rmSync(binding);
     await save({ id: fresh.id, bio: 'Trigger the normal roster reconciliation' });
     assert.equal(ctx.tools.get(DESKTOP_TOOL, operatorHome), undefined, 'revocation removes the scoped tool during normal reconciliation');
-    const report = 'PASS native desktop tool scope and binding changes. Existing and new workers receive the handoff prompt.';
+    assert.equal(getPermissions(freshHome).sandbox, 'read-only', 'roster reconciliation preserves a manual Bot downgrade');
+    assert.deepEqual(getPermissions(primaryHome), ordinaryPermissions, 'roster reconciliation preserves the explicit native preset');
+    const report = 'PASS Bot-only native permissions, manual downgrade, automatic tool approval, business questions, and desktop scope.';
     const approvalReport = testDecline
       ? ' Signed Codex Desktop observation was declined in the native approval journal.' : '';
     writeFileSync(join(root, 'passed'), report + approvalReport);
