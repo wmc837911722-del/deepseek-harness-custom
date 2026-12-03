@@ -2,6 +2,10 @@
 
 使用已安装的 DeepSeek Harness Desktop。这个仓库的 [Releases](https://github.com/wmc837911722-del/deepseek-harness-custom/releases) 提供下面的定制安装包和配套工具。
 
+## 单插件更新
+
+Codex CLI 适配器的独立更新见 [Codex CLI v0.3.4](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/codex-cli-v0.3.4)。下载该发布页的 `dsh-plugin-codex-cli-0.3.4.tgz` 与校验文件，按下方的安装方式替换。
+
 ## 安装包清单
 
 | 插件 | `v1.0.0` 发布页附件 |

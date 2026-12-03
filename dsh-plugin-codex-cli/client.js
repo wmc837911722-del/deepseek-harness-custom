@@ -5,6 +5,9 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const slot = 'conversation.input.model.options'
+    const composerSlot = 'conversation.input.right'
+    const standardRoute = 'codex-cli'
+    const fastRoute = 'codex-cli-fast'
     const adjustKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp', 'Home', 'End', 'PageUp', 'PageDown'])
 
     function icon(path) {
@@ -12,7 +15,107 @@ window.__ModuleLoader__.load({
         strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: path }))
     }
 
-    function EffortCard({ directory, model, levels, current, locked, reportFailure, t, resetLabel }) {
+    function isCodex(selection) {
+      return selection?.provider === standardRoute || selection?.provider === fastRoute
+    }
+
+    function otherSpeed({ current, groups }) {
+      if (!isCodex(current) || current.model === 'default') return null
+      const provider = current.provider === fastRoute ? standardRoute : fastRoute
+      const model = groups.find(group => group.id === provider)?.models.find(row => row.id === current.model)
+      if (!model) return null
+      const effort = current.reasoningEffort
+      if (effort !== undefined && !model.reasoning?.efforts.some(level => level.id === effort)) return null
+      return { provider, model: model.id, ...(effort === undefined ? {} : { reasoningEffort: effort }) }
+    }
+
+    function useModelSnapshot(directory) {
+      return React.useSyncExternalStore(
+        callback => directory.store.subscribe(callback), () => directory.store.getSnapshot())
+    }
+
+    function modelSeat(wrapper) {
+      return wrapper?.parentElement?.querySelector('button[aria-haspopup="menu"][style*="--dsh-model-anchor"]')
+    }
+
+    function FastButton({ directory, snapshot, locked, placement, labels, reportFailure, t }) {
+      const switching = React.useRef(false)
+      const { provider, model } = snapshot.current
+      const pressed = provider === fastRoute
+      const target = otherSpeed(snapshot)
+      const disabled = locked || !!snapshot.pending || target === null
+      const hint = target === null ? labels.unavailable : pressed ? labels.disable : labels.enable
+
+      async function toggle(event) {
+        event.stopPropagation()
+        const latest = directory.store.getSnapshot()
+        if (disabled || switching.current || latest.pending || latest.current?.provider !== provider || latest.current.model !== model) return
+        if (placement === 'composer') {
+          // The adjacent native model seat owns the composer's inert state.
+          const seat = modelSeat(event.currentTarget.parentElement)
+          if (!seat || seat.disabled) return
+        }
+        const selection = otherSpeed(latest)
+        if (!selection) return
+        switching.current = true
+        try {
+          const result = await directory.select(selection)
+          if (!result.ok) reportFailure(result.error.code === 'session/writer-held'
+            ? t('error.sessionInUse') : t('error.action', { message: result.error.message }))
+        } catch (error) {
+          reportFailure(t('error.action', { message: String(error?.message ?? error) }))
+        } finally {
+          switching.current = false
+        }
+      }
+
+      return h('button', {
+        type: 'button', className: `dsc-fast-button dsc-fast-${placement}`, title: hint, disabled,
+        'aria-label': labels.name, 'aria-pressed': pressed, 'data-dsc-fast-toggle': placement,
+        onClick: toggle,
+        onMouseDown(event) {
+          if (placement === 'composer' && event.button === 0) event.preventDefault()
+        },
+        onKeyDown(event) {
+          if (event.key === 'Enter' || event.key === ' ') event.stopPropagation()
+        },
+      }, icon('m13.5 2-10 12H11l-1 8 11-13h-8.5l1-7Z'))
+    }
+
+    function ComposerFast({ directory, useSession, labels, t }) {
+      const snapshot = useModelSnapshot(directory)
+      const locked = useSession(session => Boolean(session.removed || session.subagent)) !== false
+      const visible = isCodex(snapshot.current)
+      const wrapper = React.useRef(null)
+      const [seatLocked, setSeatLocked] = React.useState(false)
+      const [error, setError] = React.useState('')
+      React.useLayoutEffect(() => {
+        const row = wrapper.current?.parentElement
+        if (!visible || !row) return
+        const update = () => {
+          const seat = modelSeat(wrapper.current)
+          setSeatLocked(!seat || seat.disabled)
+        }
+        update()
+        const observer = new MutationObserver(update)
+        observer.observe(row, { subtree: true, childList: true, attributes: true,
+          attributeFilter: ['disabled'] })
+        return () => observer.disconnect()
+      }, [directory, visible])
+      React.useEffect(() => {
+        if (!error) return
+        const timeout = setTimeout(() => setError(''), 5000)
+        return () => clearTimeout(timeout)
+      }, [error])
+      if (!visible) return null
+      return h('div', { className: 'dsc-fast-wrap', ref: wrapper },
+        h('style', null, fastStyle),
+        h(FastButton, { directory, snapshot, locked: locked || seatLocked, placement: 'composer', labels, reportFailure: setError, t }),
+        error ? h('span', { className: 'dsc-fast-error', role: 'alert' }, error) : null)
+    }
+
+    function EffortCard({ directory, model, levels, snapshot, locked, reportFailure, t, resetLabel, labels }) {
+      const current = snapshot.current
       const [preview, setPreview] = React.useState(null)
       const gesture = React.useRef(null)
       const saving = React.useRef(false)
@@ -80,8 +183,8 @@ window.__ModuleLoader__.load({
       const level = levels[index]
       const disabled = levels.length < 2
       return h('div', { className: 'dsc-effort' },
-        h('style', null, cardStyle),
-        h('span', { className: 'dsc-bolt', 'aria-hidden': true }, icon('m13.5 2-10 12H11l-1 8 11-13h-8.5l1-7Z')),
+        h('style', null, cardStyle + fastStyle),
+        h(FastButton, { directory, snapshot, locked, placement: 'popover', labels, reportFailure, t }),
         h('span', { className: 'dsc-level', title: level.description }, level.name),
         h('button', { className: 'dsc-reset', type: 'button', title: resetLabel, 'aria-label': resetLabel,
           'aria-disabled': locked || current.reasoningEffort === undefined,
@@ -124,28 +227,83 @@ window.__ModuleLoader__.load({
           })))
     }
 
-    function SliderOption({ directory, locked, reportFailure, t, resetLabel }) {
-      const snapshot = React.useSyncExternalStore(
-        callback => directory.store.subscribe(callback), () => directory.store.getSnapshot())
+    function SliderOption({ directory, locked, reportFailure, t, resetLabel, labels }) {
+      const snapshot = useModelSnapshot(directory)
       const current = snapshot.current
-      if (current?.provider !== 'codex-cli' && current?.provider !== 'codex-cli-fast') return null
+      if (!isCodex(current)) return null
       const model = snapshot.groups.find(group => group.id === current.provider)?.models.find(row => row.id === current.model)
       if (!model?.reasoning?.efforts.length) return null
       const levels = model.reasoning.defaultEffort === undefined
         ? [{ id: undefined, name: t('effort.providerDefault') }, ...model.reasoning.efforts]
         : model.reasoning.efforts
-      return h(EffortCard, { key: model.id, directory, model, levels, current, t, locked: locked || !!snapshot.pending, reportFailure, resetLabel })
+      return h(EffortCard, { key: model.id, directory, model, levels, snapshot, t, locked: locked || !!snapshot.pending, reportFailure, resetLabel, labels })
     }
 
     function apply(ctx) {
+      const localizedFastLabels = () => ({
+        name: ctx.locale.resolveText({ en: 'Fast mode', zh: '快速模式' }),
+        enable: ctx.locale.resolveText({ en: 'Turn on Fast mode for this model', zh: '为当前模型开启快速模式' }),
+        disable: ctx.locale.resolveText({ en: 'Turn off Fast mode for this model', zh: '为当前模型关闭快速模式' }),
+        unavailable: ctx.locale.resolveText({ en: 'Fast mode is unavailable for this model or effort', zh: '当前模型或档位无法切换快速模式' }),
+      })
+      ctx.slots.inject(composerSlot, () => ctx.slots.register({
+        name: composerSlot, id: 'codex-cli-fast-toggle', order: 10, locale: 'model',
+        inject: sessionId => ({ directory: ctx.modelDirectories.directoryFor(sessionId), labels: localizedFastLabels() }),
+      }, ComposerFast))
       ctx.slots.inject(slot, () => ctx.slots.register({
         name: slot, id: 'codex-cli-effort', order: -1, locale: 'model',
-        inject: sessionId => ({ directory: ctx.modelDirectories.directoryFor(sessionId),
+        inject: sessionId => ({ directory: ctx.modelDirectories.directoryFor(sessionId), labels: localizedFastLabels(),
           resetLabel: ctx.locale.resolveText({ en: 'Reset to model default', zh: '恢复模型默认档位',
             ja: 'モデルの既定値に戻す', es: 'Restablecer el nivel del modelo', fr: 'Rétablir le niveau par défaut',
             de: 'Modellstandard wiederherstellen', ru: 'Восстановить уровень модели', pt: 'Restaurar nível padrão do modelo' }) }),
       }, SliderOption))
     }
+
+    const fastStyle = `
+.dsc-fast-wrap { position: relative; display: inline-flex; flex: none; }
+.dsc-fast-button {
+  display: inline-grid;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, CanvasText);
+  cursor: pointer;
+}
+.dsc-fast-popover { position: absolute; top: 7px; left: 6px; }
+.dsc-fast-button svg { display: block; width: 14px; height: 14px; }
+.dsc-fast-button:hover:enabled { background: var(--dsw-alias-interactive-bg-hover, #81819716); }
+.dsc-fast-button[aria-pressed="true"] {
+  color: light-dark(#6632b2, #d3b8ff);
+  border-color: currentColor;
+  background: light-dark(#f4edff, #3e3152);
+}
+.dsc-fast-button[aria-pressed="true"] svg { fill: currentColor; }
+.dsc-fast-button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.dsc-fast-button:disabled { opacity: .48; cursor: default; }
+.dsc-fast-error {
+  position: absolute;
+  z-index: 2;
+  bottom: calc(100% + 8px);
+  right: 0;
+  width: max-content;
+  max-width: min(240px, 60vw);
+  padding: 6px 8px;
+  border: 1px solid var(--dsw-alias-border-l1, GrayText);
+  border-radius: 7px;
+  background: var(--dsw-alias-bg-layer-2, Canvas);
+  color: var(--dsw-alias-label-primary, CanvasText);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+@media (forced-colors: active) {
+  .dsc-fast-button[aria-pressed="true"] { color: Highlight; border-color: Highlight; }
+}
+`
 
     const cardStyle = `
 /* The popover retains its host anchor, native model button and extra plugin rows. */
@@ -218,16 +376,7 @@ window.__ModuleLoader__.load({
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.dsc-bolt {
-  position: absolute;
-  top: 14px;
-  left: 12px;
-  width: 14px;
-  height: 14px;
-  opacity: .7;
-  pointer-events: none;
-}
-.dsc-bolt svg, .dsc-reset svg { display: block; width: 14px; height: 14px; }
+.dsc-reset svg { display: block; width: 14px; height: 14px; }
 .dsc-reset {
   position: absolute;
   top: 6px;
