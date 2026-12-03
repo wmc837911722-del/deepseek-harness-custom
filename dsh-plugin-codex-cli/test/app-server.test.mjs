@@ -21,6 +21,7 @@ let prepared = false
 let interrupted = []
 let denied = []
 let goal
+let initialIdleTargetStarted = false
 createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params: p, error } = JSON.parse(line)
   const ok = result => send({ id, result })
@@ -56,6 +57,9 @@ createInterface({ input: process.stdin }).on('line', line => {
         cwd: p.cwd, modelProvider: 'openai', ...policy })
     }
     case 'thread/read':
+      if (mode === 'idle-unconfirmed' && p.threadId === 'target') {
+        note('turn/completed', { threadId: p.threadId, turn: turn('intended', 'interrupted') })
+      }
       return ok({ thread: { ...thread(p.threadId), turns: p.includeTurns ? [turn('previous', 'completed')] : [] } })
     case 'thread/archive':
       return p.threadId ? ok({}) : bad()
@@ -90,7 +94,11 @@ createInterface({ input: process.stdin }).on('line', line => {
       send({ id: 'unsafe', method: 'item/commandExecution/requestApproval', params: { threadId, turnId } })
       if (mode === 'silent') return
       ok({ turn: turn(turnId, 'inProgress') })
-      if (mode === 'abort') return
+      if (mode === 'idle-unconfirmed' && threadId === 'target' && !initialIdleTargetStarted) {
+        initialIdleTargetStarted = true
+        return
+      }
+      if (mode === 'abort' || (mode.startsWith('idle-') && mode !== 'idle-unconfirmed')) return
       note('item/agentMessage/delta', { threadId, turnId, delta: 'after ack' })
       note('item/completed', { threadId, turnId, item: { type: 'agentMessage', text: p.input.map(block => block.type).join(',') } })
       note('turn/completed', { threadId, turn: turn(turnId, 'completed') })
@@ -98,6 +106,18 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     case 'turn/interrupt':
       interrupted.push(p)
+      if (mode.startsWith('idle-')) {
+        if (mode !== 'idle-no-ack') ok({})
+        note('turn/completed', { threadId: p.threadId, turn: turn('other-turn', 'interrupted') })
+        if (mode === 'idle-unconfirmed') return
+        if (mode === 'idle-completed') {
+          note('item/completed', { threadId: p.threadId, turnId: p.turnId, item: { type: 'agentMessage', text: 'late result' } })
+          return note('turn/completed', { threadId: p.threadId, turn: turn(p.turnId, 'completed') })
+        }
+        return setTimeout(() => {
+          note('turn/completed', { threadId: p.threadId, turn: turn(p.turnId, 'interrupted') })
+        }, mode === 'idle-cancel' ? 250 : 25)
+      }
       note('turn/completed', { threadId: p.threadId, turn: turn(p.turnId, 'interrupted') })
       return ok({})
     case 'thread/compact/start': {
@@ -118,10 +138,10 @@ createInterface({ input: process.stdin }).on('line', line => {
 })
 `
 
-async function setup(t, mode = 'stream', timeout = 2_000) {
+async function setup(t, mode = 'stream', timeout = 2_000, turnIdleMs = 1_000) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-app-server-test-'))
   const server = createCodexAppServer({
-    executable: process.execPath, home: join(dir, 'home'), cwd: dir, requestTimeoutMs: timeout, turnIdleMs: 1_000,
+    executable: process.execPath, home: join(dir, 'home'), cwd: dir, requestTimeoutMs: timeout, turnIdleMs,
     loadCatalog: async () => [{ slug: 'fixture', shell_type: 'shell', tool_mode: 'code_mode', experimental_supported_tools: [] }],
     startCli: (_exe, args, cwd, env, signal, options) =>
       startCli(process.execPath, ['-e', fixtureSource, mode, JSON.stringify(args)], cwd, env, signal, options),
@@ -259,6 +279,82 @@ test('bounds missing RPC ACKs, disconnecting an unknown mutating turn', async t 
   await delay(10)
   assert.equal(server.closed, true)
   await assert.rejects(server.rateLimits(), { code: 'TIMEOUT' })
+})
+
+test('distinguishes idle recovery only after the exact started turn is confirmed interrupted', async t => {
+  const { server } = await setup(t, 'idle-confirmed', 400, 60)
+  const rows = []
+  const terminal = []
+  server.subscribe(row => { if (row.method === 'turn/completed') terminal.push(row.params) })
+  const collectTurn = async () => {
+    for await (const row of server.streamTurn({ threadId: 'target', input: [{ type: 'text', text: 'user' }] })) rows.push(row)
+  }
+  await assert.rejects(collectTurn(), {
+    code: 'CODEX_TURN_IDLE_INTERRUPTED', threadId: 'target', turnId: 'intended',
+  })
+  assert.equal(rows[0].params.turn.id, 'intended')
+  assert.deepEqual(terminal.map(({ turn }) => [turn.id, turn.status]), [['intended', 'interrupted']])
+  assert.equal(server.closed, false)
+  assert.deepEqual((await server.rateLimits()).interrupted, [{ threadId: 'target', turnId: 'intended' }])
+})
+
+test('an unconfirmed interruption blocks only its own thread until its exact terminal event arrives', async t => {
+  const { server } = await setup(t, 'idle-unconfirmed', 250, 60)
+  const input = [{ type: 'text', text: 'user' }]
+  await assert.rejects(collect(server.streamTurn({ threadId: 'target', input })), { code: 'TIMEOUT' })
+  assert.equal(server.closed, false)
+  const unrelated = await collect(server.streamTurn({ threadId: 'independent', input }))
+  assert.equal(unrelated.at(-1).params.turn.status, 'completed')
+  await assert.rejects(collect(server.streamTurn({ threadId: 'target', input })), { code: 'BUSY' })
+  await assert.rejects(server.resumeThread({ threadId: 'target' }), { code: 'BUSY' })
+  await assert.rejects(server.setGoal({ threadId: 'target', objective: 'test', status: 'active' }), { code: 'BUSY' })
+  assert.deepEqual((await server.rateLimits()).interrupted, [{ threadId: 'target', turnId: 'intended' }])
+  await server.readThread({ threadId: 'target' })
+  const resumed = await collect(server.streamTurn({ threadId: 'target', input }))
+  assert.equal(resumed.at(-1).params.turn.status, 'completed')
+})
+
+test('the exact terminal event is authoritative even when the interrupt RPC lacks an ACK', async t => {
+  const { server } = await setup(t, 'idle-no-ack', 400, 60)
+  await assert.rejects(collect(server.streamTurn({ threadId: 'target', input: [{ type: 'text', text: 'user' }] })), {
+    code: 'CODEX_TURN_IDLE_INTERRUPTED', threadId: 'target', turnId: 'intended',
+  })
+  assert.equal(server.closed, false)
+})
+
+test('keeps a result that completes during the idle interrupt grace period', async t => {
+  const { server } = await setup(t, 'idle-completed', 400, 60)
+  const rows = await collect(server.streamTurn({ threadId: 'target', input: [{ type: 'text', text: 'user' }] }))
+  assert.equal(rows.find(row => row.method === 'item/completed').params.item.text, 'late result')
+  assert.equal(rows.at(-1).params.turn.status, 'completed')
+  assert.deepEqual((await server.rateLimits()).interrupted, [{ threadId: 'target', turnId: 'intended' }])
+})
+
+test('keeps an on-time matching terminal already buffered when the consumer resumes after the deadline', async t => {
+  const grace = 250
+  const { server } = await setup(t, 'idle-completed', grace, 60)
+  const stream = server.streamTurn({ threadId: 'target', input: [{ type: 'text', text: 'user' }] })
+  assert.equal((await stream.next()).value.method, 'turn/started')
+  assert.equal((await stream.next()).value.params.delta, 'before ack')
+  assert.equal((await stream.next()).value.params.item.text, 'late result')
+  await delay(grace + 25)
+  assert.equal((await stream.next()).value.params.turn.status, 'completed')
+  assert.equal((await stream.next()).done, true)
+})
+
+test('explicit cancellation during idle recovery takes precedence over terminal evidence', async t => {
+  const { server } = await setup(t, 'idle-cancel', 600, 60)
+  const abort = new AbortController()
+  const running = collect(server.streamTurn({
+    threadId: 'target', input: [{ type: 'text', text: 'user' }], signal: abort.signal,
+  }))
+  const rejected = assert.rejects(running, { name: 'AbortError' })
+  const deadline = Date.now() + 1_500
+  while (!(await server.rateLimits()).interrupted.length && Date.now() < deadline) await delay(10)
+  assert.ok(Date.now() < deadline, 'fixture saw the single idle interrupt')
+  abort.abort()
+  await rejected
+  assert.deepEqual((await server.rateLimits()).interrupted, [{ threadId: 'target', turnId: 'intended' }])
 })
 
 test('cancels an individual caller promptly while a different caller completes startup', async t => {

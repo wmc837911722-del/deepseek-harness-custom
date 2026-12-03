@@ -8,6 +8,7 @@ const MAX_QUEUE = 16 * 1024 * 1024
 const MAX_IMAGE = 16 * 1024 * 1024
 const MAX_PENDING = 128
 const MAX_INJECTED_TEXT = 512 * 1024
+const IDLE_INTERRUPT_GRACE_MS = 5_000
 const nativeTurnEvents = new Set([
   'turn/started', 'turn/completed', 'item/started', 'item/completed',
   'item/agentMessage/delta', 'item/reasoning/summaryTextDelta', 'item/reasoning/textDelta',
@@ -87,10 +88,12 @@ export function createCodexAppServer({
   const lifetime = new AbortController()
   const pending = new Map()
   const operations = new Map()
+  const unsettledTurns = new Map()
   const goalThreads = new Set()
   const goalTurns = new Map()
   const pendingGoals = new Map()
   const subscribers = new Set()
+  const turnIdle = failure('TIMEOUT', 'Timed out waiting for the Codex turn to finish.')
   let connecting, process, root, workspace, terminal
   let nextID = 0
 
@@ -101,6 +104,7 @@ export function createCodexAppServer({
     if (process) closeCliPipes(process.child)
     for (const request of pending.values()) request.settle(error)
     for (const operation of operations.values()) operation.wake()
+    unsettledTurns.clear()
     goalTurns.clear()
     goalThreads.clear()
     pendingGoals.clear()
@@ -115,7 +119,7 @@ export function createCodexAppServer({
     })
   }
 
-  function rawRequest(method, params, { signal, mutating = false } = {}) {
+  function rawRequest(method, params, { signal, mutating = false, timeoutMs = requestTimeoutMs } = {}) {
     signal?.throwIfAborted()
     if (terminal) throw terminal
     if (pending.size >= MAX_PENDING) throw failure('BUSY', 'The Codex app-server has too many active requests.')
@@ -123,7 +127,7 @@ export function createCodexAppServer({
       const id = ++nextID
       const options = { method, settle }
       const abort = () => lose(signal.reason)
-      const timer = setTimeout(() => lose(failure('TIMEOUT', `Timed out waiting for Codex ${method}.`)), requestTimeoutMs)
+      const timer = setTimeout(() => lose(failure('TIMEOUT', `Timed out waiting for Codex ${method}.`)), timeoutMs)
       pending.set(id, options)
       signal?.addEventListener('abort', abort, { once: true })
       function settle(error, data) {
@@ -166,7 +170,7 @@ export function createCodexAppServer({
     if (method === 'turn/started') {
       const previous = goalTurns.get(threadId)
       if (previous === turnId) return
-      if (!goalThreads.has(threadId) || previous) {
+      if (!goalThreads.has(threadId) || previous || unsettledTurns.has(threadId)) {
         void interrupt(threadId, turnId)
         return
       }
@@ -208,6 +212,10 @@ export function createCodexAppServer({
     if (!threadEvent) {
       if (!nativeTurnEvents.has(method) || !validId(turnIdOf(event))) return
       if (method === 'turn/completed' && !terminalStatus(params.turn?.status)) return
+      if (unsettledTurns.get(params.threadId) === turnIdOf(event)) {
+        if (method === 'turn/completed') unsettledTurns.delete(params.threadId)
+        return
+      }
     }
     const operation = threadEvent ? undefined : operations.get(params.threadId)
     const goal = pendingGoals.get(params.threadId)
@@ -337,6 +345,7 @@ export function createCodexAppServer({
     if (cwd && await realpath(cwd).catch(() => undefined) !== workspace) {
       throw failure('INVALID_REQUEST', 'Codex thread cwd must be the application-owned work directory.')
     }
+    if (threadId !== undefined) requireSettledTurn(threadId)
     const result = await rawRequest(method, {
       cwd: workspace, model, modelProvider: 'openai', serviceTier, baseInstructions, developerInstructions,
       approvalPolicy: 'never', sandbox: 'read-only',
@@ -355,7 +364,9 @@ export function createCodexAppServer({
   }
 
   function begin(threadId, signal) {
-    if (operations.has(threadId) || goalTurns.has(threadId) || pendingGoals.has(threadId) || operations.size >= MAX_PENDING) {
+    requireSettledTurn(threadId)
+    if (operations.has(threadId) || goalTurns.has(threadId) || pendingGoals.has(threadId) ||
+        operations.size + unsettledTurns.size >= MAX_PENDING) {
       throw failure('BUSY', 'The Codex thread cannot start another operation right now.')
     }
     let bytes = 0, wake = () => {}, ended
@@ -366,34 +377,38 @@ export function createCodexAppServer({
         bytes += size
         if (bytes > MAX_QUEUE || queue.length >= MAX_PENDING * 16) {
           ended = failure('INVALID_RESPONSE', 'The Codex turn exceeded the event buffer limit.')
-        } else queue.push({ event, size })
+        } else queue.push({ event, size, receivedAt: performance.now() })
         wake()
       },
       wake() { wake() },
-      async next() {
-        if (!queue.length && !ended && !terminal && !signal?.aborted) {
+      async next(deadline = performance.now() + turnIdleMs) {
+        const remaining = deadline - performance.now()
+        if (!queue.length && !ended && !terminal && !signal?.aborted && remaining > 0) {
           await new Promise(resolve => {
-            const timeout = setTimeout(() => {
-              ended = failure('TIMEOUT', 'Timed out waiting for the Codex turn to finish.')
-              wake()
-            }, turnIdleMs)
-            wake = () => {
+            const timeout = setTimeout(() => onWake(), Math.ceil(remaining))
+            const onWake = () => {
               clearTimeout(timeout)
-              signal?.removeEventListener('abort', wake)
+              signal?.removeEventListener('abort', onWake)
               wake = () => {}
               resolve()
             }
-            signal?.addEventListener('abort', wake, { once: true })
+            wake = onWake
+            signal?.addEventListener('abort', onWake, { once: true })
           })
         }
         signal?.throwIfAborted()
         if (ended) throw ended
         if (!queue.length && terminal) throw terminal
+        if (!queue.length || queue[0].receivedAt > deadline) throw turnIdle
         const { event, size } = queue.shift()
         bytes -= size
         return event
       },
-      release(ownedTurn) {
+      release(ownedTurn, requireTerminal = false) {
+        if (requireTerminal && !terminal && !queue.some(({ event }) =>
+          event.method === 'turn/completed' && turnIdOf(event) === ownedTurn)) {
+          unsettledTurns.set(threadId, ownedTurn)
+        }
         operations.delete(threadId)
         for (const { event } of queue) {
           if (turnIdOf(event) !== ownedTurn) background(event)
@@ -404,6 +419,10 @@ export function createCodexAppServer({
     return operation
   }
 
+  function requireSettledTurn(threadId) {
+    if (unsettledTurns.has(threadId)) throw failure('BUSY', 'Codex has not confirmed that the previous turn ended.')
+  }
+
   async function* streamTurn({ threadId, input, model, effort, serviceTier, outputSchema, imageRoot, beforeDispatch, signal } = {}) {
     requireId(threadId)
     await connect(signal)
@@ -411,7 +430,7 @@ export function createCodexAppServer({
     const entries = await normalizeInput(input, stagedRoot, signal)
     signal?.throwIfAborted()
     const operation = begin(threadId, signal)
-    let turnId, completed = false
+    let turnId, completed = false, recovery
     try {
       const params = {
         threadId, input: entries, model, effort, serviceTierForTurn: serviceTier ?? 'default', outputSchema,
@@ -431,8 +450,21 @@ export function createCodexAppServer({
       const started = { method: 'turn/started', params: { threadId, turn: result.turn } }
       publish(started)
       yield started
+      let deadline = performance.now() + turnIdleMs
       while (!completed) {
-        const event = await operation.next()
+        let event
+        try {
+          event = await operation.next(deadline)
+        } catch (error) {
+          signal?.throwIfAborted()
+          if (error !== turnIdle || recovery || terminal) throw error
+          recovery = new AbortController()
+          const grace = Math.min(requestTimeoutMs, IDLE_INTERRUPT_GRACE_MS)
+          deadline = performance.now() + grace
+          // Only the matching terminal notification confirms that the turn has stopped.
+          void requestIdleInterrupt(threadId, turnId, recovery.signal, grace)
+          continue
+        }
         if (turnIdOf(event) !== turnId) {
           background(event)
           continue
@@ -440,11 +472,23 @@ export function createCodexAppServer({
         if (event.method === 'turn/started') continue
         completed = event.method === 'turn/completed'
         publish(event)
+        if (recovery && completed && event.params.turn.status === 'interrupted') {
+          signal?.throwIfAborted()
+          throw Object.assign(failure('CODEX_TURN_IDLE_INTERRUPTED', turnIdle.message), { threadId, turnId })
+        }
         yield event
+        if (!recovery) deadline = performance.now() + turnIdleMs
       }
     } finally {
-      if (!completed) await interrupt(threadId, turnId)
-      operation.release(turnId)
+      recovery?.abort()
+      if (!completed && !recovery) await interrupt(threadId, turnId)
+      operation.release(turnId, Boolean(recovery && !completed))
+    }
+  }
+
+  async function requestIdleInterrupt(threadId, turnId, signal, timeoutMs) {
+    try { await rawRequest('turn/interrupt', { threadId, turnId }, { signal, timeoutMs }) } catch {
+      // The turn remains unavailable until its terminal notification arrives.
     }
   }
 
@@ -485,7 +529,10 @@ export function createCodexAppServer({
   async function allowGoalContinuation({ threadId, allowed } = {}) {
     requireId(threadId)
     if (typeof allowed !== 'boolean') throw failure('INVALID_REQUEST', 'Goal continuation policy must be explicit.')
-    if (allowed) goalThreads.add(threadId)
+    if (allowed) {
+      requireSettledTurn(threadId)
+      goalThreads.add(threadId)
+    }
     else {
       goalThreads.delete(threadId)
       const goal = pendingGoals.get(threadId)
@@ -502,6 +549,7 @@ export function createCodexAppServer({
     const wantsContinuation = allowContinuation && (status === 'active' || status === undefined)
     if (status && status !== 'active') await allowGoalContinuation({ threadId, allowed: false })
     await connect(signal)
+    if (!status || status === 'active') requireSettledTurn(threadId)
     if (pendingGoals.has(threadId)) throw failure('BUSY', 'A Codex goal update is pending for this thread.')
     const goal = wantsContinuation && !goalThreads.has(threadId) ? { events: [], bytes: 0 } : undefined
     if (goal) pendingGoals.set(threadId, goal)

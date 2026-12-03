@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createSessionBridge } from '../session-bridge.mjs'
-import { streamCodex } from '../transport.mjs'
+import { failure, streamCodex } from '../transport.mjs'
 
 const normal = { provider: 'codex-cli', model: 'model-a', reasoningEffort: 'high' }
 const fast = { ...normal, provider: 'codex-cli-fast' }
@@ -153,6 +153,62 @@ test('detects an ambiguous native request and refuses to send it twice after reo
   assert.equal(next.started.length, 0)
   const delivered = await sample(next.bridge, normal, [...messages, user('deliberate-next')])
   assert.deepEqual(delivered.inputs, ['deliberate-next'])
+})
+
+function* nativeReply(text, toolCalls = []) {
+  yield { method: 'item/completed', params: { item: { type: 'agentMessage', text: JSON.stringify({ text, toolCalls }) } } }
+  yield { method: 'turn/completed', params: { turn: { status: 'completed' } } }
+}
+
+function runNative(bridge, messages) {
+  return bridge.withTurn({ sessionId: 'host-1', selection: fast, messages }, native =>
+    Array.fromAsync(streamCodex({
+      model: fast.model, messages: native.messages,
+      tools: [{ name: 'read_workspace', parameters: { type: 'object' } }],
+    }, { executable: '/nonexistent/codex', modelEntry: { slug: fast.model, service_tiers: [{ id: 'priority' }] }, fast: true, native })))
+}
+
+for (const cause of ['empty reply', 'missing reply', 'confirmed idle interruption']) {
+  test(`continues after ${cause} without resending the original native input or yielding discarded work`, async () => {
+    let calls = 0
+    const { bridge, rows, dispatched } = fixture(new Map(), function* (request) {
+      if (++calls === 1) {
+        if (cause === 'empty reply') yield* nativeReply('')
+        else if (cause === 'missing reply') yield { method: 'turn/completed', params: { turn: { status: 'completed' } } }
+        else throw Object.assign(failure('CODEX_TURN_IDLE_INTERRUPTED', 'idle limit'), { threadId: request.threadId, turnId: 'turn-1' })
+      } else {
+        yield* nativeReply('', [{ name: 'read_workspace', arguments: '{}' }])
+      }
+    })
+    const first = await sample(bridge, fast, [user('previous-batch')])
+    const events = await runNative(bridge, [user('previous-batch'), tool('latest-tool-result')])
+    assert.equal(events.filter(event => event.type === 'tool-call-delta').length, 1)
+    assert.equal(dispatched.length, 2)
+    assert.deepEqual(dispatched.map(request => request.threadId), [first.threadId, first.threadId])
+    assert.deepEqual(dispatched.map(request => request.serviceTier), ['priority', 'priority'])
+    assert.match(dispatched[0].input[0].text, /latest-tool-result/)
+    const retry = JSON.parse(dispatched[1].input[0].text)
+    assert.deepEqual(retry.conversation, [])
+    assert.equal(typeof retry.retryPreviousModelStep, 'string')
+    assert.equal(rows.get('host-1').cursor, 'latest-tool-result')
+    assert.equal(rows.get('host-1').pending, undefined)
+    await bridge.close()
+  })
+}
+
+test('stops after a single continuation and preserves the exhausted empty-response cause', async () => {
+  const { bridge, dispatched } = fixture(new Map(), function* () { yield* nativeReply('') })
+  await assert.rejects(runNative(bridge, [user('input')]), { code: 'INVALID_RESPONSE', message: /空回复/ })
+  assert.equal(dispatched.length, 2)
+  await bridge.close()
+})
+
+test('does not start a continuation on a timeout if the original native turn remains unconfirmed', async () => {
+  const { bridge, dispatched, rows } = fixture(new Map(), function* () { throw failure('TIMEOUT', 'unknown turn state') })
+  await assert.rejects(runNative(bridge, [user('input')]), { code: 'TIMEOUT' })
+  assert.equal(dispatched.length, 1)
+  assert.equal(rows.get('host-1').pending, 'input')
+  await bridge.close()
 })
 
 test('a bound model step submits the accepted schema and preserves Harness tool execution ownership', async () => {

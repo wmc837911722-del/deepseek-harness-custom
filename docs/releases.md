@@ -4,7 +4,7 @@
 
 ## 单插件更新
 
-Codex CLI 适配器 `0.4.2` 会在新会话、续接和工具调用后的每一步向模型传入当前 Harness 系统提示，让 Bot 能按岗位判断并转派。按下方方式替换安装包 `dsh-plugin-codex-cli-0.4.2.tgz`，校验文件随发布包提供。[Codex CLI v0.4.2](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/codex-cli-v0.4.2)
+Codex CLI 适配器 `0.4.3` 会在模型返回空回复或确认原生轮次已因超时中断后续答一次，并保留工具参数字符串中的实际换行。每次请求继续携带 Harness 系统提示。按下方方式替换 `dsh-plugin-codex-cli-0.4.3.tgz`，校验文件随发布包提供。 [Codex CLI v0.4.3](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/codex-cli-v0.4.3)
 
 IM 的独立更新见 [IM 定制版 5.11.0+local.weixintickets.8](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/im-v5.11.0-local.8)。微信派给 Bot 的任务在出现支持的工具审批时，原私聊会收到操作说明和一次性编号。可直接回复「批准 #编号」或「拒绝 #编号」。审批与电脑端共用同一次请求。需要查看完整命令、输入内容或其他敏感细节的操作仍由电脑端审批。
 

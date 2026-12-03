@@ -156,7 +156,12 @@ test('argument repair replaces the whole draft, protects its content and counts 
 
 test('repeated malformed, null, scalar or array arguments exhaust the repair and deliver no blocks', async t => {
   const overEncoded = JSON.stringify(JSON.stringify(JSON.stringify({ pattern: 'x' })))
-  for (const args of [String.raw`{"pattern":"\d"}`, '{"pattern":', 'null', '3', '[]', [], null, overEncoded]) {
+  const malformed = [
+    String.raw`{"pattern":"\d"}`, '{"pattern":', '{"pattern":"first\n"ambiguous""}',
+    '{"pattern\n":"value"}', '{"pattern":"value\\\n"}', '{"pattern":\u0000 "value"}',
+    'null', '3', '[]', [], null, overEncoded,
+  ]
+  for (const args of malformed) {
     const bad = { text: '', toolCalls: [{ name: 'grep', arguments: args }] }
     const cfg = await scriptedTurns(t, [malformedBatch, bad])
     const emitted = []
@@ -184,6 +189,27 @@ test('native and once-double-encoded argument objects reach Harness as JSON with
   const calls = events.filter(event => event.type === 'tool-call-delta')
   assert.deepEqual(calls.map(event => JSON.parse(event.argumentsDelta)), [args, args])
   assert.equal((await cfg.requests()).length, 1)
+})
+
+test('literal control characters in JSON string values reach Harness losslessly without a correction', async t => {
+  const text = 'First "quoted" line with a \\path\r\n\tNext line\u0000.\n'.repeat(500)
+  const encoded = JSON.stringify(text)
+  const literal = encoded.replaceAll('\\r', '\r').replaceAll('\\n', '\n').replaceAll('\\t', '\t').replaceAll('\\u0000', '\u0000')
+  const input = '{\n  "nested": [' + literal + '], "largeInteger": 9007199254740993, "pattern": "a\\\\d"\n}'
+  const batch = { text: '', toolCalls: [
+    { name: 'write', arguments: input },
+    { name: 'write', arguments: JSON.stringify(input) },
+  ] }
+  const cfg = await scriptedTurns(t, [batch, correctedBatch])
+  const events = await collect(repairOptions, cfg)
+  const calls = events.filter(event => event.type === 'tool-call-delta')
+  assert.equal((await cfg.requests()).length, 1)
+  assert.equal(calls.length, 2)
+  for (const call of calls) {
+    assert.equal(call.name, 'write')
+    assert.deepEqual(JSON.parse(call.argumentsDelta).nested, [text])
+    assert.match(call.argumentsDelta, /"largeInteger": 9007199254740993, "pattern": "a\\\\d"/)
+  }
 })
 
 test('a disallowed tool in the draft or correction never triggers another repair', async t => {
