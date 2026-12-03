@@ -244,7 +244,218 @@ window.__ModuleLoader__.load({
       return h(EffortCard, { key: model.id, directory, model, levels, snapshot, t, locked: locked || !!snapshot.pending, reportFailure, resetLabel, labels })
     }
 
+    const modelPane = '[role="group"][style*="--dsh-model-anchor"]'
+    const modelTrigger = 'button[aria-expanded="true"][aria-controls][style*="--dsh-model-anchor"]'
+    const modelRow = 'button[role="menuitemradio"]'
+    const modelKey = '[data-provider-id][data-model-id]'
+    const fastOnlyGroup = `[data-menu-group]:has(${modelRow} [data-provider-id="${fastRoute}"])`
+      + `:not(:has(${modelRow} ${modelKey}:not([data-provider-id="${fastRoute}"])))`
+    const searchInput = 'input[role="searchbox"]'
+
+    function filterFastModelGroup(doc) {
+      const style = doc.createElement('style')
+      style.textContent = `${modelPane} [role="menu"] > ${fastOnlyGroup}{display:none!important}`
+      doc.head.append(style)
+
+      function visibleRows(list) {
+        return [...list.querySelectorAll(modelRow)].filter(row => !row.disabled && row.querySelector(modelKey) && !row.closest(fastOnlyGroup))
+      }
+
+      function restoreModelFocus(pane) {
+        const list = pane?.querySelector(':scope > [role="menu"]')
+        if (!list?.querySelector(`:scope > ${fastOnlyGroup}`)) return
+        const rows = visibleRows(list)
+        const search = pane.querySelector(searchInput)
+        const hidden = list.querySelector(`${fastOnlyGroup} ${modelRow}[aria-checked="true"]`)
+        const model = hidden?.querySelector(modelKey)?.getAttribute('data-model-id')
+        const first = rows.find(row => model && row.querySelector(modelKey).getAttribute('data-model-id') === model) ?? rows[0]
+        const activeId = search?.getAttribute('aria-activedescendant')
+        if (activeId && !rows.some(row => row.id === activeId)) {
+          if (first?.id) search.setAttribute('aria-activedescendant', first.id)
+          else search.removeAttribute('aria-activedescendant')
+        }
+        if (doc.activeElement === doc.body || doc.activeElement?.closest?.(fastOnlyGroup)) {
+          const trigger = [...doc.querySelectorAll(modelTrigger)].find(button => button.getAttribute('aria-controls') === pane.id)
+          ;(search ?? first ?? trigger)?.focus({ preventScroll: true })
+        }
+      }
+
+      function guardModelKeys(event) {
+        if (event.isComposing) return
+        const { key, target } = event
+        if (key === 'Tab' && event.shiftKey) return
+        const direction = key === 'ArrowDown' ? 1 : key === 'ArrowUp' ? -1 : 0
+        if (!direction && key !== 'Enter' && key !== 'Tab') return
+        const trigger = target?.closest?.(modelTrigger)
+        const pane = trigger ? doc.getElementById(trigger.getAttribute('aria-controls')) : target?.closest?.(modelPane)
+        if (!pane?.matches(modelPane)) return
+        const list = pane.querySelector(':scope > [role="menu"]')
+        if (!list?.querySelector(`:scope > ${fastOnlyGroup}`)) return
+        const search = pane.querySelector(searchInput)
+        const inSearch = target === search
+        const enterFromTrigger = key === 'Tab' && trigger && !search
+        if (!direction && !inSearch && !enterFromTrigger) return
+
+        const visible = visibleRows(list)
+        const activeId = search?.getAttribute?.('aria-activedescendant')
+        const current = visible.find(row => row === doc.activeElement) ??
+          visible.find(row => activeId && row.id === activeId) ??
+          visible.find(row => row.hasAttribute('data-highlighted')) ??
+          visible.find(row => row.getAttribute('aria-checked') === 'true')
+        const currentIndex = visible.indexOf(current)
+        event.stopPropagation()
+        if (visible.length === 0 && key === 'Tab') return
+        event.preventDefault()
+        if (direction && visible.length > 0) {
+          const next = currentIndex < 0 ? (direction > 0 ? 0 : visible.length - 1)
+            : (currentIndex + direction + visible.length) % visible.length
+          // Native onFocus updates its highlighted index and active descendant.
+          visible[next].focus()
+          search?.focus({ preventScroll: true })
+        } else {
+          const choice = current ?? visible[0]
+          if (enterFromTrigger) choice?.focus()
+          else choice?.click()
+        }
+      }
+
+      // Capture before the portaled menu's React handler can activate its unfiltered index.
+      doc.addEventListener('keydown', guardModelKeys, true)
+      const Observer = doc.defaultView?.MutationObserver
+      const observer = Observer && new Observer(changes => {
+        const panes = new Set()
+        for (const { target, addedNodes } of changes) {
+          const current = target.closest?.(modelPane)
+          if (current) panes.add(current)
+          else for (const added of addedNodes) {
+            const pane = added.closest?.(modelPane) ?? added.querySelector?.(modelPane)
+            if (pane) panes.add(pane)
+          }
+        }
+        for (const pane of panes) restoreModelFocus(pane)
+      })
+      observer?.observe(doc.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-activedescendant'] })
+      return () => {
+        observer?.disconnect()
+        doc.removeEventListener('keydown', guardModelKeys, true)
+        style.remove()
+      }
+    }
+
+    const usageUrl = 'https://chatgpt.com/codex/settings/usage'
+    const commandTitles = {
+      fast: { en: 'Fast', zh: '快速' },
+      reasoning: { en: 'Reasoning', zh: '推理' },
+      usage: { en: 'Usage and billing', zh: '使用情况和计费' },
+    }
+    const commandCopy = {
+      fast: { en: 'Toggle Fast mode for this Codex conversation', zh: '切换当前 Codex 会话的快速模式' },
+      reasoning: { en: 'Choose the current model’s reasoning level', zh: '选择当前模型的推理档位' },
+      usage: { en: 'Open the official Codex usage dashboard', zh: '打开 Codex 官方用量页' },
+      fastUnavailable: { en: 'Fast mode is unavailable for this model or reasoning level.', zh: '当前模型或推理档位无法切换快速模式。' },
+      providerDefault: { en: 'Provider default', zh: '服务商默认' },
+      modelChanged: { en: 'The model selection changed. Open /reasoning again.', zh: '模型已更改，请重新打开 /reasoning。' },
+      sessionInUse: { en: 'This conversation is in use elsewhere.', zh: '此会话正由其他窗口使用。' },
+      fastOn: { en: 'Fast mode is on for this conversation.', zh: '已为当前会话开启快速模式。' },
+      fastOff: { en: 'Fast mode is off for this conversation.', zh: '已为当前会话关闭快速模式。' },
+    }
+
+    function commandDirectory(scope, { sessionId }) {
+      const sessions = scope.sessions
+      const binding = sessions.binding(sessionId)
+      if (!binding || binding.session.getSnapshot().removed || sessions.subagentAddress(sessionId) !== undefined) return null
+      return scope.modelDirectories.directoryFor(sessionId)
+    }
+
+    function reasoningCommandOptions(snapshot, defaultLabel) {
+      const current = snapshot?.current
+      if (!current) return []
+      const model = snapshot.groups.find(group => group.id === current.provider)?.models.find(row => row.id === current.model)
+      if (!model?.reasoning?.efforts.length) return []
+      const { efforts, defaultEffort } = model.reasoning
+      const levels = defaultEffort === undefined ? [{ id: undefined, name: defaultLabel }, ...efforts] : efforts
+      const selected = current.reasoningEffort ?? defaultEffort
+      return levels.map(level => ({
+        option: {
+          id: JSON.stringify([current.provider, model.id, level.id ?? null]),
+          label: level.name,
+          ...(level.description ? { detail: level.description } : {}),
+          active: level.id === selected,
+        },
+        selection: { provider: current.provider, model: model.id,
+          ...(level.id === undefined ? {} : { reasoningEffort: level.id }) },
+      }))
+    }
+
+    function registerSlashCommands(scope) {
+      const commands = scope.get('commandUi')
+      const copy = key => scope.locale.resolveText(commandCopy[key])
+      const available = session => isCodex(commandDirectory(scope, session)?.store.getSnapshot().current)
+      const notify = (sessionId, level, text) => {
+        const context = scope.sessions.scope(sessionId)
+        context?.get('conversation')?.input.for(context).notify(level, text)
+      }
+      const select = async (directory, selection) => {
+        const result = await directory.select(selection)
+        if (!result.ok) throw new Error(result.error.code === 'session/writer-held'
+          ? copy('sessionInUse') : result.error.message)
+      }
+      const register = (name, ui, allowed = available) => scope.effect(() => commands.register({
+        name, label: () => scope.locale.resolveText(commandTitles[name]), description: () => copy(name), available: allowed, ui,
+      }), `codex-cli: /${name} contribution`)
+
+      register('fast', {
+        kind: 'action',
+        async run(session) {
+          const directory = commandDirectory(scope, session)
+          const snapshot = directory?.store.getSnapshot()
+          if (!isCodex(snapshot?.current) || snapshot.pending) return
+          const target = otherSpeed(snapshot)
+          if (!target) {
+            notify(session.sessionId, 'error', copy('fastUnavailable'))
+            return
+          }
+          try {
+            await select(directory, target)
+            notify(session.sessionId, 'info', copy(target.provider === fastRoute ? 'fastOn' : 'fastOff'))
+          } catch (error) {
+            notify(session.sessionId, 'error', String(error?.message ?? error))
+          }
+        },
+      })
+
+      register('reasoning', {
+        kind: 'popupSelect',
+        async options(session, signal) {
+          const directory = commandDirectory(scope, session)
+          if (!directory?.store.getSnapshot().current) return []
+          await directory.load()
+          signal.throwIfAborted()
+          if (commandDirectory(scope, session) !== directory) return []
+          return reasoningCommandOptions(directory.store.getSnapshot(), copy('providerDefault')).map(row => row.option)
+        },
+        async onSelect(option, session) {
+          const directory = commandDirectory(scope, session)
+          const snapshot = directory?.store.getSnapshot()
+          if (!snapshot?.current || snapshot.pending) throw new Error(copy('modelChanged'))
+          const row = reasoningCommandOptions(snapshot, copy('providerDefault')).find(row => row.option.id === option.id)
+          if (!row) throw new Error(copy('modelChanged'))
+          if (snapshot.current.reasoningEffort === row.selection.reasoningEffort) return
+          await select(directory, row.selection)
+        },
+      }, session => reasoningCommandOptions(commandDirectory(scope, session)?.store.getSnapshot(), copy('providerDefault')).length > 0)
+
+      register('usage', {
+        kind: 'action',
+        run(session) {
+          if (available(session)) window.open(usageUrl, '_blank', 'noopener,noreferrer')
+        },
+      })
+    }
+
     function apply(ctx) {
+      if (typeof document !== 'undefined') ctx.effect(() => filterFastModelGroup(document), 'codex-cli: distinct model groups')
+      ctx.inject?.(['commandUi', 'sessions', 'modelDirectories'], registerSlashCommands)
       const localizedFastLabels = () => ({
         name: ctx.locale.resolveText({ en: 'Fast mode', zh: '快速模式' }),
         enable: ctx.locale.resolveText({ en: 'Turn on Fast mode for this model', zh: '为当前模型开启快速模式' }),

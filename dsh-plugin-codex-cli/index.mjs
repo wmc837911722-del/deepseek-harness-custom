@@ -1,7 +1,11 @@
 import { turnTimingSink } from './timing.mjs'
+import { createCodexAppServer } from './app-server.mjs'
 import { readModelPicker } from './picker.mjs'
+import { createSessionBridge, isCodexSelection } from './session-bridge.mjs'
+import { bindingStore, connectProfileServer } from './session-storage.mjs'
 import { installSkillEvidence } from './skill-evidence.mjs'
-import { failure, fastServiceTier, loadRawCatalog, streamCodex } from './transport.mjs'
+import { installSlashHost } from './slash-host.mjs'
+import { failure, fastServiceTier, loadRawCatalog, nativeGoalInstructions, streamCodex } from './transport.mjs'
 
 const provider = 'codex-cli'
 const fastProvider = 'codex-cli-fast'
@@ -39,6 +43,40 @@ function modelInfo(route, row, modelEntry, id = row.model) {
 
 function requestImageTarget(image) {
   return { width: image.width, height: image.height, maxBytes: image.bytes }
+}
+
+// The current header is already stamped before the adapter is called. An
+// existing unbound Codex chat continues to use its original Harness transcript
+// until a user explicitly binds it with /goal or switches away and back.
+function sessionOrigin(session) {
+  if (!session?.snapshotEvents) return { legacy: false }
+  const events = session.snapshotEvents()
+  const lastHeader = events.findLastIndex(event => event.type === 'request/header')
+  const previousHeader = events.slice(0, Math.max(0, lastHeader)).findLastIndex(event => event.type === 'request/header')
+  let current = events[previousHeader]?.data?.header?.config
+  let boundary = previousHeader
+  let switched = false
+  for (let index = previousHeader + 1; index < events.length; index++) {
+    const event = events[index]
+    const selected = event.type === 'model/selection' ? event.data
+      : event.type === 'request/header' ? event.data.header.config : undefined
+    if (!selected) continue
+    if (current && !isCodexSelection(current) && isCodexSelection(selected)) {
+      switched = true
+      // A header can follow the first user message of the new route.
+      if (event.type === 'model/selection') boundary = index
+    }
+    current = selected
+  }
+  if (previousHeader >= 0 && isCodexSelection(events[previousHeader].data.header.config) && !switched) return { legacy: true }
+  if (boundary < 0) return { legacy: false }
+  const eligible = new Set()
+  for (const event of events.slice(boundary + 1)) {
+    const inputs = event.type === 'user/message' ? [event.data]
+      : event.type === 'agent/inbox/spliced' ? event.data.inserted : []
+    for (const item of inputs) if (item?.id) eligible.add(item.id)
+  }
+  return { legacy: false, eligible }
 }
 
 export function apply(ctx, config = {}) {
@@ -105,6 +143,37 @@ export function apply(ctx, config = {}) {
   }
 
   const recordTiming = turnTimingSink(ctx)
+  const storage = bindingStore(ctx)
+  const activeAgent = sessionId => ctx.get?.('agents')?.get(sessionId)
+  const bridge = createSessionBridge({
+    ...storage,
+    connect: () => connectProfileServer(ctx, createCodexAppServer, { executable, turnIdleMs, loadCatalog: (_path, signal) => rawCatalog(signal) }),
+    resolveSelection: id => activeAgent(id)?.model.current(), goalInstructions: nativeGoalInstructions,
+  })
+  const archiveWork = new Map()
+  function finishArchive({ sessionId }) {
+    if (archiveWork.has(sessionId)) return archiveWork.get(sessionId)
+    const operation = bridge.archive({ sessionId }).finally(() => archiveWork.delete(sessionId))
+    archiveWork.set(sessionId, operation)
+    return operation
+  }
+  installSlashHost(ctx, { ...bridge, archive: finishArchive })
+  ctx.on?.('workspace/session-activity', async ({ sessionId }, next) => {
+    const active = await next()
+    return bridge.hasActivity(sessionId) && !active.some(item => item.kind === 'turn') ? [{ kind: 'turn' }, ...active] : active
+  })
+  ctx.on?.('workspace/session-stop', ({ sessionId }) => bridge.stopActivity(sessionId))
+  ctx.on?.('workspace/session-archived', request => {
+    void bridge.stopActivity(request.sessionId).catch(() => {})
+    void finishArchive(request).catch(() => ctx.logger?.warn?.('codex-cli: Native archive follow-up failed.'))
+  })
+  ctx.on?.('workspace/session-unarchiving', ({ sessionId }) => archiveWork.get(sessionId)?.catch(() => {}))
+  ctx.on?.('session/event', (session, event) => {
+    const selection = event.type === 'model/selection' ? event.data
+      : event.type === 'request/header' ? event.data.header.config : undefined
+    if (selection) bridge.selectionChanged(session.id, selection)
+  })
+  ctx.effect?.(() => async () => { await bridge.close(); await Promise.allSettled(archiveWork.values()); await storage.close() })
 
   function register(route, name, fast = false) {
     async function models(signal) {
@@ -133,15 +202,31 @@ export function apply(ctx, config = {}) {
       if (!modelEntry) throw failure('UNKNOWN_MODEL', 'The current Codex CLI catalog does not list model ' + row.model + '.')
       return {
         model: info,
-        stream: options => streamCodex({
-          ...options,
-          model: row.model,
-          reasoningEffort: options.reasoningEffort ?? info.reasoning?.defaultEffort,
-        }, {
-          onTurnTiming: metrics => recordTiming(metrics, options.sessionId, fast),
-          executable, modelEntry, fast, turnIdleMs, inputModalities: info.inputModalities, readImage, imageHandle,
-          botSkillNames: options.sessionId ? ctx.get?.('botSkillCatalog')?.namesFor(options.sessionId) : undefined,
-        }),
+        async *stream(options) {
+          const run = { ...options, model: row.model, reasoningEffort: options.reasoningEffort ?? info.reasoning?.defaultEffort }
+          const limits = {
+            onTurnTiming: metrics => recordTiming(metrics, options.sessionId, fast),
+            executable, modelEntry, fast, turnIdleMs, inputModalities: info.inputModalities, readImage, imageHandle,
+            botSkillNames: options.sessionId ? ctx.get?.('botSkillCatalog')?.namesFor(options.sessionId) : undefined,
+          }
+          const agent = options.sessionId && activeAgent(options.sessionId)
+          if (!agent) {
+            yield* streamCodex(run, limits)
+            return
+          }
+          const saved = await storage.get(options.sessionId)
+          const origin = saved ? {} : sessionOrigin(agent.session)
+          if (origin.legacy) {
+            yield* streamCodex(run, limits)
+            return
+          }
+          const events = await bridge.withTurn({ sessionId: options.sessionId,
+            selection: { provider: route, model: row.model }, messages: options.messages, signal: options.signal,
+            eligible: origin.eligible },
+          native => Array.fromAsync(streamCodex({ ...run, messages: native.messages }, { ...limits, native })))
+          options.signal?.throwIfAborted()
+          yield* events
+        },
       }
     }
 
