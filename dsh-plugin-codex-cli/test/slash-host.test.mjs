@@ -82,15 +82,22 @@ test('goal and compact keep the native definitions and invoke stock handlers on 
 })
 
 test('the same goal and compact commands route to the current Codex session at invocation', async () => {
-  const f = fixture({ goal: () => ({ kind: 'success', text: 'Codex goal' }), compact: () => undefined })
+  const f = fixture({ goal: ({ rawInput }) => {
+    if (rawInput === 'unsupported') return undefined
+    if (rawInput === 'provider-error') throw new Error('private service detail')
+    return { kind: 'success', text: 'Codex goal' }
+  }, compact: () => undefined })
   const agent = f.addAgent('new', deepseek)
   const command = f.find(agent, 'goal')
   agent.selection = fast
   const inv = f.invocation(agent, 'pause')
   assert.equal((await command.handler(inv)).text, 'Codex goal')
   assert.deepEqual(f.calls[0], ['codex-goal', { sessionId: 'new', selection: fast, rawInput: 'pause', attachments: [], signal: inv.signal }])
-  assert.match((await f.call('compact', agent)).text, /No compactable Codex history/i)
+  assert.equal((await f.call('compact', agent)).text, '当前没有可压缩的 Codex 对话记录。')
+  assert.equal((await f.call('compact', agent, 'extra')).text, '「/压缩」无需参数。')
   assert.deepEqual(f.calls.map(([name]) => name), ['codex-goal', 'codex-compact'])
+  assert.equal((await f.call('goal', agent, 'unsupported')).text, '当前会话暂时无法使用 Codex 目标。')
+  assert.equal((await f.call('goal', agent, 'provider-error')).text, 'Codex「/目标」命令未能完成。')
   agent.selection = deepseek
   assert.equal((await command.handler(inv)).text, 'Native goal')
 })
@@ -104,9 +111,10 @@ test('Codex status is only listed for Codex and an old status handler cannot run
   await Promise.resolve()
   const status = f.find(agent, 'status')
   assert.equal((await status.handler(f.invocation(agent))).text, 'Codex status')
+  assert.equal((await status.handler(f.invocation(agent, 'extra'))).text, '「/状态」无需参数。')
   const providerCalls = f.calls.length
   agent.selection = deepseek
-  assert.equal((await status.handler(f.invocation(agent))).kind, 'error')
+  assert.equal((await status.handler(f.invocation(agent))).text, '当前会话已切换到非 Codex 模型。')
   assert.equal(f.calls.length, providerCalls)
   f.emit('session/event', agent.session, { type: 'model/selection' })
   await Promise.resolve()
@@ -118,14 +126,14 @@ test('archive never stops active work or touches Codex before the exact Harness 
   const agent = f.addAgent('archive-me', fast)
   const error = Object.assign(new Error('busy'), { name: 'WorkspaceActiveSessionError' })
   f.setArchiveError(error)
-  assert.equal((await f.call('archive', agent)).kind, 'error')
+  assert.equal((await f.call('archive', agent)).text, '当前会话仍在执行任务。请等任务结束后再归档。')
   assert.deepEqual(f.calls, [['native-archive', 'archive-me', undefined]])
   f.setArchiveError(undefined)
-  assert.equal((await f.call('archive', agent)).kind, 'success')
+  assert.equal((await f.call('archive', agent)).text, '当前 Harness 会话已归档。')
   assert.deepEqual(f.calls.map(([name]) => name), ['native-archive', 'native-archive', 'codex-archive'])
   assert.equal(f.calls[2][1].sessionId, 'archive-me')
   assert.equal(f.calls[2][1].selection.provider, 'codex-cli-fast')
-  assert.equal((await f.call('archive', agent, 'other-session')).kind, 'error')
+  assert.equal((await f.call('archive', agent, 'other-session')).text, '「/归档」无需参数。')
   assert.equal(f.calls.length, 3)
 })
 
@@ -134,8 +142,7 @@ test('archive reports an optional Codex failure separately and never sends a Dee
   assert.equal((await f.call('archive', f.existing)).kind, 'success')
   const agent = f.addAgent('codex-session', fast)
   const result = await f.call('archive', agent)
-  assert.match(result.text, /Harness session was archived/i)
-  assert.match(result.text, /Codex.*could not/i)
+  assert.equal(result.text, 'Harness 会话已归档。关联的 Codex 会话归档失败。')
   assert.doesNotMatch(result.text, /private service detail/)
 })
 

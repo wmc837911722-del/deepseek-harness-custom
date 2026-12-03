@@ -1,10 +1,11 @@
 const compactId = '@deepseek-ai/dsh-command-compact'
 const goalId = '@deepseek-ai/dsh-command-goal'
 const commandOrigin = '@local/dsh-plugin-codex-cli'
+const commandTitles = { compact: '压缩', goal: '目标', status: '状态' }
 const codexUnavailable = {
-  compact: { kind: 'success', text: 'No compactable Codex history yet.' },
-  goal: { kind: 'error', text: 'Codex goal is unavailable for this conversation.' },
-  status: { kind: 'error', text: 'Codex status is unavailable for this conversation.' },
+  compact: { kind: 'success', text: '当前没有可压缩的 Codex 对话记录。' },
+  goal: { kind: 'error', text: '当前会话暂时无法使用 Codex 目标。' },
+  status: { kind: 'error', text: '当前会话暂时无法读取 Codex 状态。' },
 }
 
 function isCodex(selection) {
@@ -20,7 +21,7 @@ async function runCodex(name, operation, invocation, selection) {
     return await operation?.(payloadOf(invocation, selection)) ?? codexUnavailable[name]
   } catch {
     invocation.signal.throwIfAborted()
-    return { kind: 'error', text: `Codex /${name} could not complete.` }
+    return { kind: 'error', text: `Codex「/${commandTitles[name]}」命令未能完成。` }
   }
 }
 
@@ -30,9 +31,8 @@ function wrapNative(definition, operation) {
     ...definition,
     handler(invocation) {
       const selection = invocation.agent.model.current()
-      if (!isCodex(selection) || (name === 'compact' && invocation.rawInput.trim())) {
-        return definition.handler(invocation)
-      }
+      if (!isCodex(selection)) return definition.handler(invocation)
+      if (name === 'compact' && invocation.rawInput.trim()) return { kind: 'error', text: '「/压缩」无需参数。' }
       return runCodex(name, operation, invocation, selection)
     },
   }
@@ -63,8 +63,8 @@ function installAgentCommands(scope, operations) {
       name: 'status', definitionId: `${commandOrigin}/status`, description: '查看 Codex 会话 ID、上下文用量和速率限制',
       handler(invocation) {
         const selection = invocation.agent.model.current()
-        if (!isCodex(selection)) return { kind: 'error', text: 'This conversation is no longer using Codex.' }
-        if (invocation.rawInput.trim()) return { kind: 'error', text: 'Usage: /status (no arguments)' }
+        if (!isCodex(selection)) return { kind: 'error', text: '当前会话已切换到非 Codex 模型。' }
+        if (invocation.rawInput.trim()) return { kind: 'error', text: '「/状态」无需参数。' }
         return runCodex('status', operations.status, invocation, selection)
       },
     })
@@ -111,7 +111,7 @@ function installArchive(scope, operation) {
   scope.commands.register({
     name: 'archive', definitionId: `${commandOrigin}/archive`, description: '归档当前会话',
     async handler(invocation) {
-      if (invocation.rawInput.trim()) return { kind: 'error', text: 'Usage: /archive (no arguments)' }
+      if (invocation.rawInput.trim()) return { kind: 'error', text: '「/归档」无需参数。' }
       const selection = invocation.agent.model.current()
       const payload = payloadOf(invocation, selection)
       invocation.signal.throwIfAborted()
@@ -121,21 +121,21 @@ function installArchive(scope, operation) {
         await scope.workspaceRegistry.archiveSession(payload.sessionId)
       } catch (error) {
         const text = error?.name === 'WorkspaceActiveSessionError'
-          ? 'This conversation is still working. Finish its active work before archiving.'
-          : 'Harness could not archive this conversation.'
+          ? '当前会话仍在执行任务。请等任务结束后再归档。'
+          : '无法归档当前 Harness 会话。'
         return { kind: 'error', text }
       }
       if (isCodex(selection) && operation) {
         try {
           const result = await operation({ ...payload, signal: undefined })
-          if (result?.kind !== 'error') return { kind: 'success', text: 'Harness session archived.' }
+          if (result?.kind !== 'error') return { kind: 'success', text: '当前 Harness 会话已归档。' }
         } catch {
           // Harness has committed. Report the partial outcome without echoing
           // an external account or service error into the transcript.
         }
-        return { kind: 'error', text: 'The Harness session was archived, but its Codex thread could not be archived.' }
+        return { kind: 'error', text: 'Harness 会话已归档。关联的 Codex 会话归档失败。' }
       }
-      return { kind: 'success', text: 'Harness session archived.' }
+      return { kind: 'success', text: '当前 Harness 会话已归档。' }
     },
   })
 }

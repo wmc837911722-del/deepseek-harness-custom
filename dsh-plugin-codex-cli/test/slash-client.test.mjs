@@ -25,6 +25,7 @@ function fixture() {
   const commands = new Map()
   const selections = []
   const notices = []
+  const sources = new Map(), requests = [], panels = [], popups = []
   const state = {
     current: { provider: route, model: model.id, reasoningEffort: 'low' },
     groups: [{ id: route, models: [model, sibling] }, { id: fast, models: [model] }],
@@ -33,8 +34,9 @@ function fixture() {
   let alive = true
   let addressed = false
   let reply = { ok: true }
-  const context = { get: () => ({ input: { for: () => ({ notify: (...args) => notices.push(args) }) } }) }
-  const binding = { ctx: context, session: { getSnapshot: () => ({ removed: !alive }) } }
+  const context = { bail: () => true, get: () => ({ input: { for: () => ({ notify: (...args) => notices.push(args) }) } }) }
+  const binding = { ctx: context, session: { getSnapshot: () => ({ removed: !alive, openState: 'open' }) } }
+  const catalog = ['archive', 'status', 'bots', 'export'].map(name => ({ name, definitionId: `@local/dsh-plugin-codex-cli/${name}` }))
   const directory = {
     store: { getSnapshot: () => state },
     async load() { return state },
@@ -55,8 +57,16 @@ function fixture() {
       binding: id => id === session.sessionId ? binding : undefined,
       scope: id => id === session.sessionId && alive ? context : undefined,
       subagentAddress: () => addressed ? {} : undefined,
+      using: async (_id, _options, read) => read({ binding }),
     },
+    inputTriggers: { registerSource(source) { sources.set(source.name, source); return () => sources.delete(source.name) } },
+    remote: { commands: {
+      async list() { return { ok: true, value: catalog } },
+      async execute(...args) { requests.push(args); return { ok: true, value: {} } },
+    } },
+    layout: { selectPanel(panel) { panels.push(panel) } },
     commandUi: {
+      popupFor: () => ({ open: (...args) => popups.push(args) }),
       register(contribution) {
         commands.set(contribution.name, contribution)
         return () => commands.delete(contribution.name)
@@ -67,12 +77,48 @@ function fixture() {
     effect(start) { return start() },
   }
   plugin.apply(ctx)
-  return { commands, state, selections, opened, notices,
+  return { commands, state, selections, opened, notices, sources, requests, catalog, panels, popups,
     setAlive: value => { alive = value },
     setAddressed: value => { addressed = value },
     setReply: value => { reply = value },
   }
 }
+
+test('Chinese command search keeps the native catalog and execution scopes', async () => {
+  const { sources, state, requests, catalog, panels, popups } = fixture()
+  const source = sources.get('codex-chinese-commands')
+  const envelope = { attachments: 0 }
+  assert.equal((await source.candidates(session, { query: '', signal })).length, 0)
+  assert.equal((await source.candidates(session, { query: '下载', signal })).length, 0)
+  assert.deepEqual(Array.from(await source.candidates(session, { query: '归', signal }), row => row.name), ['归档'])
+  const status = await source.matchEnter(session, '/状态', signal, envelope)
+  assert.equal(status.claim.token, '/状态 ')
+  assert.equal((await status.claim.submit('')).kind, 'success')
+  assert.deepEqual(requests[0].slice(0, 2), [session.sessionId, '/status'])
+  assert.equal((await status.claim.submit('', undefined, [{}])).kind, 'error')
+  await assert.rejects(source.matchEnter(session, '/归档', signal, { attachments: 1 }), /移除附件/)
+  assert.equal(await source.matchEnter(session, '/机器人', signal, envelope), 'handled')
+  assert.deepEqual(panels, ['bots'])
+  assert.equal(await source.matchEnter(session, '/推理', signal, envelope), 'handled')
+  assert.equal(popups[0][0], 'reasoning')
+  state.current = { provider: 'deepseek-account', model: model.id }
+  await assert.rejects(source.matchEnter(session, '/状态', signal, envelope), /无法使用/)
+  assert.equal((await status.claim.submit('')).kind, 'error')
+  const archive = await source.matchEnter(session, '/归档', signal, envelope)
+  catalog.find(row => row.name === 'archive').definitionId = 'foreign-command'
+  await assert.rejects(source.matchEnter(session, '/归档', signal, envelope), /无法使用/)
+  assert.equal((await archive.claim.submit('')).kind, 'error')
+  assert.equal(requests.length, 1)
+})
+
+test('selecting a Chinese search result runs the native command once', async () => {
+  const { sources, requests } = fixture()
+  const aliases = sources.get('codex-chinese-commands')
+  const [candidate] = await aliases.candidates(session, { query: '状', signal })
+  assert.equal(aliases.onPick({ candidate, session, span: { start: 0, end: 2 } }), 'handled')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(requests.map(args => args[1]), ['/status'])
+})
 
 test('registers only the three client-owned native slash actions for eligible Codex sessions', () => {
   const { commands, state, setAddressed } = fixture()

@@ -360,6 +360,170 @@ window.__ModuleLoader__.load({
       fastOff: { en: 'Fast mode is off for this conversation.', zh: '已为当前会话关闭快速模式。' },
     }
 
+    const chineseCommands = {
+      file: ['文件'], goal: ['目标'], plan: ['计划'], feedback: ['反馈'], compact: ['压缩'],
+      permission: ['权限'], model: ['模型'], export: ['下载日志'],
+      archive: ['归档', '归档当前会话'],
+      bots: ['机器人', '打开机器人面板，查看会话、技能、应用和定时任务'],
+      status: ['状态', '查看 Codex 会话 ID、上下文用量和速率限制'],
+      fast: ['快速'], reasoning: ['推理'], usage: ['使用情况和计费'],
+    }
+    const hostChineseAliases = new Set(['archive', 'bots', 'status'])
+
+    function localizeCommandMenu(doc, ctx) {
+      const selector = '[data-trigger-menu] button[id^="dsh-slash-option-command-"]'
+      const style = doc.createElement('style')
+      style.textContent = `${selector}[data-dsc-zh-command] [class*="itemAlias"]{display:none}`
+      doc.head.append(style)
+      const originals = new WeakMap()
+      const chinese = () => ctx.locale.resolveText({ en: 'en', zh: 'zh' }) === 'zh'
+
+      function translate(row, enabled = chinese()) {
+        const label = row.querySelector('[class*="itemName"]')
+        if (!label) return
+        const alias = row.querySelector('[class*="itemAlias"]')?.textContent
+        const description = row.querySelector('[class*="itemDescription"]')
+        const raw = alias || label.textContent
+        const key = Object.hasOwn(chineseCommands, raw) ? raw
+          : Object.keys(chineseCommands).find(name => chineseCommands[name][0] === raw)
+        const copy = chineseCommands[key]
+        const previous = originals.get(row)
+        if (!enabled || !copy) {
+          if (previous && label.textContent === previous.copy[0]) label.textContent = previous.label
+          if (previous?.copy[1] && description?.textContent === previous.copy[1]) description.textContent = previous.description
+          row.removeAttribute('data-dsc-zh-command')
+          originals.delete(row)
+          return
+        }
+        if (!previous || previous.key !== key) originals.set(row, { key, copy, label: label.textContent, description: description?.textContent })
+        if (label.textContent !== copy[0]) label.textContent = copy[0]
+        if (copy[1] && description && description.textContent !== copy[1]) description.textContent = copy[1]
+        row.setAttribute('data-dsc-zh-command', '')
+      }
+
+      const refresh = () => doc.querySelectorAll(selector).forEach(row => translate(row))
+      const observer = new doc.defaultView.MutationObserver(changes => {
+        const rows = new Set()
+        for (const change of changes) {
+          const target = change.target.nodeType === 1 ? change.target : change.target.parentElement
+          const row = target?.closest(selector)
+          if (row) rows.add(row)
+          else for (const added of change.addedNodes) {
+            if (added.matches?.(selector)) rows.add(added)
+            else added.querySelectorAll?.(selector).forEach(item => rows.add(item))
+          }
+        }
+        rows.forEach(row => translate(row))
+      })
+      observer.observe(doc.body, { childList: true, characterData: true, subtree: true })
+      const off = ctx.on?.('locale/change', refresh)
+      refresh()
+      return () => {
+        observer.disconnect()
+        off?.()
+        doc.querySelectorAll(selector).forEach(row => translate(row, false))
+        style.remove()
+      }
+    }
+
+    function registerChineseAliases(scope, commands, actions) {
+      const resolve = value => Object.keys(chineseCommands).find(key =>
+        chineseCommands[key][0] === value && (hostChineseAliases.has(key) || actions.has(key)))
+      const contextOf = session => {
+        const context = scope.sessions.scope(session.sessionId)
+        return context && commandDirectory(scope, session) ? context : undefined
+      }
+      const isAvailable = (session, key) => {
+        if (!contextOf(session)) return false
+        if (actions.has(key)) return actions.get(key).allowed(session)
+        if (key === 'status') return isCodex(commandDirectory(scope, session)?.store.getSnapshot().current)
+        if (key === 'bots') return typeof scope.get('layout')?.selectPanel === 'function'
+        return true
+      }
+      async function hostCatalog(session) {
+        return scope.sessions.using(session.sessionId, { source: 'commandCatalog' }, async reference => {
+          if (reference.binding.session.getSnapshot().openState !== 'open') return []
+          const result = await scope.remote.commands.list(session.sessionId)
+          if (!result.ok) throw new Error('无法读取当前会话的指令。')
+          return result.value
+        })
+      }
+      function allowedHost(definition, key) {
+        if (definition.name !== key) return false
+        return !['archive', 'status'].includes(key) || definition.definitionId === `@local/dsh-plugin-codex-cli/${key}`
+      }
+      function runClient(key, session, segment) {
+        const context = contextOf(session)
+        if (!context || !isAvailable(session, key)) throw new Error(`当前会话无法使用「${chineseCommands[key][0]}」。`)
+        const ui = actions.get(key)?.ui
+        if (ui?.kind === 'popupSelect') commands.popupFor(context).open(key, ui, session, segment)
+        else {
+          const guard = segment.via === 'menu' ? { kind: 'span', span: segment.span } : { kind: 'bare-token', token: segment.token }
+          if (context.bail(context, 'slash/input-consume-token', { guard }) === true) {
+            if (key === 'bots') scope.get('layout').selectPanel('bots')
+            else void ui?.run(session)
+          }
+        }
+        return 'handled'
+      }
+      async function executeHost(key, session) {
+        const title = chineseCommands[key][0]
+        const unavailable = { kind: 'error', text: `当前会话无法使用「${title}」。` }
+        if (!isAvailable(session, key)) return unavailable
+        const catalog = await hostCatalog(session)
+        if (!catalog.some(row => allowedHost(row, key)) || !isAvailable(session, key)) return unavailable
+        const result = await scope.remote.commands.execute(session.sessionId, `/${key}`, [])
+        return result.ok && result.value !== undefined ? { kind: 'success' }
+          : { kind: 'error', text: `执行「${title}」失败，请重试。` }
+      }
+      function hostClaim(key, session) {
+        const title = chineseCommands[key][0]
+        return { name: key, token: `/${title} `, async submit(args, _context, attachments) {
+          if (args.trim() || attachments?.length) return { kind: 'error', text: `请单独输入 /${title}。` }
+          return executeHost(key, session)
+        } }
+      }
+      scope.effect(() => scope.inputTriggers.registerSource({
+        trigger: '/', name: 'codex-chinese-commands', showGroupTitle: false,
+        async candidates(session, { query, signal }) {
+          if (!query || !contextOf(session)) return []
+          const keys = [...hostChineseAliases].filter(key => chineseCommands[key][0].startsWith(query) && isAvailable(session, key))
+          if (!keys.length) return []
+          const catalog = await hostCatalog(session)
+          signal.throwIfAborted()
+          return keys.filter(key => catalog.some(row => allowedHost(row, key))).map(key => ({
+            name: chineseCommands[key][0], description: chineseCommands[key][1],
+          }))
+        },
+        onPick({ candidate, session, span }) {
+          const key = resolve(candidate.name)
+          if (!key || !isAvailable(session, key)) return
+          if (key === 'bots') return runClient(key, session, { via: 'menu', span })
+          const context = contextOf(session)
+          if (context?.bail(context, 'slash/input-consume-token', { guard: { kind: 'span', span } }) !== true) return
+          const notify = text => contextOf(session)?.get('conversation')?.input.for(context).notify('error', text)
+          void executeHost(key, session).then(result => {
+            if (result.kind === 'error') notify(result.text)
+          }, () => notify(`执行「${chineseCommands[key][0]}」失败，请重试。`))
+          return 'handled'
+        },
+        async matchEnter(session, line, signal, envelope) {
+          const token = line.trim()
+          if (!token.startsWith('/')) return undefined
+          const key = resolve(token.slice(1))
+          if (!key) return undefined
+          if (!isAvailable(session, key)) throw new Error(`当前会话无法使用「${chineseCommands[key][0]}」。`)
+          const action = actions.get(key)?.ui
+          if (envelope?.attachments && key !== 'bots' && action?.kind !== 'action') throw new Error(`请移除附件后再用 /${chineseCommands[key][0]}。`)
+          if (action) return runClient(key, session, { via: 'enter', token })
+          const catalog = await hostCatalog(session)
+          signal.throwIfAborted()
+          if (!catalog.some(row => allowedHost(row, key))) throw new Error(`当前会话无法使用「${chineseCommands[key][0]}」。`)
+          return key === 'bots' ? runClient(key, session, { via: 'enter', token }) : { claim: hostClaim(key, session) }
+        },
+      }), 'codex-cli: Chinese command aliases')
+    }
+
     function commandDirectory(scope, { sessionId }) {
       const sessions = scope.sessions
       const binding = sessions.binding(sessionId)
@@ -389,6 +553,7 @@ window.__ModuleLoader__.load({
 
     function registerSlashCommands(scope) {
       const commands = scope.get('commandUi')
+      const actions = new Map()
       const copy = key => scope.locale.resolveText(commandCopy[key])
       const available = session => isCodex(commandDirectory(scope, session)?.store.getSnapshot().current)
       const notify = (sessionId, level, text) => {
@@ -400,9 +565,12 @@ window.__ModuleLoader__.load({
         if (!result.ok) throw new Error(result.error.code === 'session/writer-held'
           ? copy('sessionInUse') : result.error.message)
       }
-      const register = (name, ui, allowed = available) => scope.effect(() => commands.register({
-        name, label: () => scope.locale.resolveText(commandTitles[name]), description: () => copy(name), available: allowed, ui,
-      }), `codex-cli: /${name} contribution`)
+      const register = (name, ui, allowed = available) => {
+        actions.set(name, { ui, allowed })
+        return scope.effect(() => commands.register({
+          name, label: () => scope.locale.resolveText(commandTitles[name]), description: () => copy(name), available: allowed, ui,
+        }), `codex-cli: /${name} contribution`)
+      }
 
       register('fast', {
         kind: 'action',
@@ -451,10 +619,14 @@ window.__ModuleLoader__.load({
           if (available(session)) window.open(usageUrl, '_blank', 'noopener,noreferrer')
         },
       })
+      scope.inject?.(['inputTriggers', 'remote', 'remote.commands'], aliasScope => registerChineseAliases(aliasScope, commands, actions))
     }
 
     function apply(ctx) {
-      if (typeof document !== 'undefined') ctx.effect(() => filterFastModelGroup(document), 'codex-cli: distinct model groups')
+      if (typeof document !== 'undefined') {
+        ctx.effect(() => filterFastModelGroup(document), 'codex-cli: distinct model groups')
+        if (document.defaultView?.MutationObserver) ctx.effect(() => localizeCommandMenu(document, ctx), 'codex-cli: Chinese command labels')
+      }
       ctx.inject?.(['commandUi', 'sessions', 'modelDirectories'], registerSlashCommands)
       const localizedFastLabels = () => ({
         name: ctx.locale.resolveText({ en: 'Fast mode', zh: '快速模式' }),
