@@ -43,7 +43,7 @@ def build(upstream, output):
             "work-preview.patch", "event-routines.patch", "bot-collaboration.patch", "live-work-preview.patch",
             "rail-destinations.patch", "destination-controls.patch", "apps-destination.patch",
             "shared-mac-work.patch", "needs-filter-layout.patch", "release-source.patch",
-            "auto-approval-default.patch", "desktop-screenshot.patch", "bot-permissions.patch",
+            "auto-approval-default.patch", "desktop-screenshot.patch", "bot-permissions.patch", "department-dispatch.patch",
         ):
             subprocess.run(
                 ["patch", "--batch", "--no-backup-if-mismatch", "-p1", "-i", str(source / patch)],
@@ -51,7 +51,7 @@ def build(upstream, output):
             )
         shutil.copyfile(source / WRAPPER, package / WRAPPER)
         shutil.copyfile(source / "role-skill-defaults.mjs", package / "lib/role-skill-defaults.mjs")
-        for filename in ("desktop-operator.mjs", "desktop-client.mjs", "bot-permissions.mjs"):
+        for filename in ("desktop-operator.mjs", "desktop-client.mjs", "bot-permissions.mjs", "department-dispatch.mjs"):
             shutil.copyfile(source / filename, package / "lib" / filename)
         manifest = package / "package.json"
         data = json.loads(manifest.read_text())
@@ -86,7 +86,7 @@ def build(upstream, output):
             files = {m.name for m in original if m.isfile()}
             additions = {"package/" + WRAPPER, "package/lib/role-skill-defaults.mjs", "package/lib/skill-preload.mjs",
                          "package/lib/desktop-operator.mjs", "package/lib/desktop-client.mjs", "package/lib/event-schedules.mjs",
-                         "package/lib/bot-permissions.mjs"}
+                         "package/lib/bot-permissions.mjs", "package/lib/department-dispatch.mjs"}
             if {m.name for m in final if m.isfile()} != files | additions:
                 raise ValueError("Packaged file list differs from the expected file list")
             changed = {"package/index.js", "package/client.js", "package/package.json", "package/cordis.patch.yml",
