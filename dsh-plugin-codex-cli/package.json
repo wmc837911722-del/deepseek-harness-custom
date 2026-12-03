@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-codex-cli",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "private": true,
   "description": "Use the signed-in local Codex CLI as a DeepSeek Harness model provider.",
   "type": "module",

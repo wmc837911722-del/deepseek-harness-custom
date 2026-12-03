@@ -93,7 +93,11 @@ test('unsupported, locked, pending and stale controls cannot switch a different 
   assert.equal(bolt().props.disabled, true)
   state.current.reasoningEffort = 'high'
   state.pending = { provider: fast, model: model.id }
-  assert.equal(bolt().props.disabled, true)
+  assert.equal(bolt().props.disabled, false)
+  assert.equal(bolt().props['aria-disabled'], true)
+  assert.equal(bolt(popover, { locked: true }).props.disabled, false)
+  assert.equal(bolt(popover, { locked: true }).props['aria-busy'], true)
+  await bolt().props.onClick(clickEvent())
   state.pending = null
   assert.equal(bolt(popover, { locked: true }).props.disabled, true)
   assert.equal(bolt('conversation.input.right', { useSession: get => get({ removed: true }) }).props.disabled, true)

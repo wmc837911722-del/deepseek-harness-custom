@@ -43,13 +43,14 @@ window.__ModuleLoader__.load({
       const { provider, model } = snapshot.current
       const pressed = provider === fastRoute
       const target = otherSpeed(snapshot)
-      const disabled = locked || !!snapshot.pending || target === null
+      const pending = !!snapshot.pending
+      const disabled = (locked && !pending) || target === null
       const hint = target === null ? labels.unavailable : pressed ? labels.disable : labels.enable
 
       async function toggle(event) {
         event.stopPropagation()
         const latest = directory.store.getSnapshot()
-        if (disabled || switching.current || latest.pending || latest.current?.provider !== provider || latest.current.model !== model) return
+        if (disabled || locked || pending || switching.current || latest.pending || latest.current?.provider !== provider || latest.current.model !== model) return
         if (placement === 'composer') {
           // The adjacent native model seat owns the composer's inert state.
           const seat = modelSeat(event.currentTarget.parentElement)
@@ -71,7 +72,8 @@ window.__ModuleLoader__.load({
 
       return h('button', {
         type: 'button', className: `dsc-fast-button dsc-fast-${placement}`, title: hint, disabled,
-        'aria-label': labels.name, 'aria-pressed': pressed, 'data-dsc-fast-toggle': placement,
+        'aria-label': labels.name, 'aria-pressed': pressed, 'aria-disabled': pending || undefined, 'aria-busy': pending || undefined,
+        'data-dsc-fast-toggle': placement,
         onClick: toggle,
         onMouseDown(event) {
           if (placement === 'composer' && event.button === 0) event.preventDefault()
@@ -276,7 +278,7 @@ window.__ModuleLoader__.load({
 }
 .dsc-fast-popover { position: absolute; top: 7px; left: 6px; }
 .dsc-fast-button svg { display: block; width: 14px; height: 14px; }
-.dsc-fast-button:hover:enabled { background: var(--dsw-alias-interactive-bg-hover, #81819716); }
+.dsc-fast-button:hover:enabled:not([aria-disabled="true"]) { background: var(--dsw-alias-interactive-bg-hover, #81819716); }
 .dsc-fast-button[aria-pressed="true"] {
   color: light-dark(#6632b2, #d3b8ff);
   border-color: currentColor;
@@ -285,6 +287,7 @@ window.__ModuleLoader__.load({
 .dsc-fast-button[aria-pressed="true"] svg { fill: currentColor; }
 .dsc-fast-button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .dsc-fast-button:disabled { opacity: .48; cursor: default; }
+.dsc-fast-button[aria-busy="true"] { cursor: progress; }
 .dsc-fast-error {
   position: absolute;
   z-index: 2;
