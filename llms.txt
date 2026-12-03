@@ -1,0 +1,15 @@
+# DeepSeek Harness custom plugins
+
+> Independent custom plugins and source patches for DeepSeek Harness Desktop on macOS. Includes a Codex CLI model provider and Bots extensions for task progress, results, collaboration, completion-triggered routines, and local work preview.
+
+The upstream desktop application and provider credentials are configured separately. Build instructions and known feature limits are documented in the repository.
+
+## Project documentation
+
+- [Bots releases and install packages](https://github.com/wmc837911722-del/deepseek-harness-custom/releases)
+- [IM upstream build guide](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/main/dsh-weixin-ticket-replies/BUILD_FROM_UPSTREAM.md)
+- [中文项目说明与构建步骤](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/main/README.md)
+- [English overview and FAQ](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/main/README.en.md)
+- [Codex CLI provider setup and behavior](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/main/dsh-plugin-codex-cli/README.md)
+- [Bots build and tests](https://github.com/wmc837911722-del/deepseek-harness-custom/tree/main/dsh-bot-skill-catalog)
+- [Desktop profile example](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/main/profiles/desktop.example.patch.yml)

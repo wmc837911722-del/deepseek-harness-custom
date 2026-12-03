@@ -1,0 +1,3 @@
+- insert:
+    - id: llm-codex-cli
+      name: dsh-plugin-codex-cli

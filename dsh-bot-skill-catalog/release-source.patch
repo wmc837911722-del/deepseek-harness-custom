@@ -1,0 +1,59 @@
+--- a/client.js
++++ b/client.js
+@@ -14594,6 +14594,7 @@
+           failedRemoved: 'Not updated, and {version} could not be put back. Install it again from Plugins.',
+           unknown: 'No answer from Harness; check Plugins to see which version is installed.',
+           aboutVersion: 'Version {version}',
++          aboutRelease: 'View version {version} on GitHub',
+           aboutSource: 'Source code on GitHub',
+         },
+         zh: {
+@@ -14618,6 +14619,7 @@
+           failedRemoved: '没有更新，{version} 也没能装回。请到「插件」里重新安装。',
+           unknown: 'Harness 没有回音，请到「插件」里看看装的是哪个版本。',
+           aboutVersion: '版本 {version}',
++          aboutRelease: '在 GitHub 查看版本 {version}',
+           aboutSource: '在 GitHub 上查看源码',
+         },
+       };
+@@ -15142,6 +15144,8 @@
+       function About(props) {
+         const style = props?.style ?? null;
+         const size = typeof props?.size === 'number' ? props.size : 14;
++        const versionStyle = { fontVariantNumeric: 'tabular-nums', userSelect: 'text' };
++        const release = options.release;
+         return h(
+           'span',
+           {
+@@ -15150,7 +15154,9 @@
+           },
+           VERSION === ''
+             ? null
+-            : h('span', { 'data-kadaliao-version': VERSION, title: say('aboutVersion', { version: VERSION }), style: { fontVariantNumeric: 'tabular-nums', userSelect: 'text' } }, `v${VERSION}`),
++            : release
++              ? h('a', { href: release, target: '_blank', rel: 'noopener noreferrer', 'data-kadaliao-version': VERSION, title: say('aboutRelease', { version: VERSION }), style: { ...versionStyle, color: 'inherit', textDecoration: 'none' }, onClick: (event) => event?.stopPropagation?.() }, `v${VERSION}`)
++              : h('span', { 'data-kadaliao-version': VERSION, title: say('aboutVersion', { version: VERSION }), style: versionStyle }, `v${VERSION}`),
+           h(
+             'a',
+             {
+@@ -15170,6 +15176,8 @@
+ 
+       // --- joining ---------------------------------------------------------------------------------
+ 
++      // A repository release is managed at its own source, outside the stock npm updater.
++      if (options.release) return { About, opens: (View) => View };
+       const api = { opens, opened, check, update, later, skip, close, shown, readStore, choose, outcomeOf, headline, local, handoff, About, version: VERSION, repo: REPO };
+       if (typeof ctx.effect === 'function') {
+         ctx.effect(() => {
+@@ -15245,7 +15253,10 @@
+       apply(ctx) {
+         ctx.effect(() => ctx.locale.register(NS, DICTIONARY), 'bots: dictionaries');
+         // This plugin's update reminder, checked when its own view opens (see the block above).
+-        const updates = kadaliaoUpdates(ctx, { React, name: '@kadaliao/dsh-bots', version: BOTS_VERSION, reopen: () => openPanel() });
++        const updates = kadaliaoUpdates(ctx, {
++          React, name: '@kadaliao/dsh-bots', version: BOTS_VERSION, repo: BOTS_REPOSITORY,
++          release: `${BOTS_REPOSITORY}/releases/tag/v${BOTS_VERSION}`,
++        });
+         About = updates.About;
+         let bound = null;
+         const tr = (key, params) => {

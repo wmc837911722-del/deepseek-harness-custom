@@ -1,0 +1,112 @@
+--- a/src/channels/shared/harness-client.mjs
++++ b/src/channels/shared/harness-client.mjs
+@@ -2106,14 +2106,18 @@
+     diagnostic.promptRpcId = promptRpcId;
+     options.onPromptIdentity?.(sessionId, promptRpcId);
+     const releasePromptInputOrigin = registerImInputOrigin(this.#interactionRegistry, promptRpcId);
++    const preferFinalAnswer = options.preferFinalAnswer;
++    const finalAnswerOnly = options.finalAnswerOnly === true || replyContent.narration === false;
+     const tracker = new HarnessReplyTracker({
+       promptRpcId,
+       afterSeq: baselineSeq,
+       reasoning,
+       // Hiding the assistant's process prose also means the delivered answer
+       // must not carry it: keep only the text after the last tool call.
+-      finalAnswerOnly: options.finalAnswerOnly === true || replyContent.narration === false,
++      finalAnswerOnly: finalAnswerOnly || typeof preferFinalAnswer === 'function',
+     });
++    const confirmedFinalAnswer = () => typeof preferFinalAnswer === 'function'
++      && preferFinalAnswer({ sessionId, promptRpcId }) === true;
+     let checkedBlockedSeq = baselineSeq;
+     let lastProgressAt = Date.now();
+     let lastPollSeq = tracker.lastSeq;
+@@ -2396,7 +2400,9 @@
+             const artifactCount = ownership?.stopRequested
+               ? 0
+               : await deliverArtifacts();
+-            const answer = ownership?.stopRequested ? tracker.answer : tracker.finalAnswer;
++            const confirmed = confirmedFinalAnswer();
++            const useFinal = confirmed || (!ownership?.stopRequested && finalAnswerOnly);
++            const answer = useFinal ? tracker.finalAnswer : tracker.answer;
+             if (answer) return answer;
+             if (artifactCount > 0) return '';
+             if (ownership?.stopRequested) throw turnStoppedError();
+@@ -2466,9 +2472,8 @@
+         // Once cancellation was accepted, transport/poll failures and timeouts
+         // describe the convergence of that stop, not an unrelated ask failure.
+         if (!ownership?.stopRequested) throw error;
+-        if (tracker.answer) {
+-          return tracker.answer;
+-        }
++        const partial = confirmedFinalAnswer() ? tracker.finalAnswer : tracker.answer;
++        if (partial) return partial;
+         if (error?.code === 'turn-stopped') throw error;
+         throw turnStoppedError();
+       }
+--- a/src/channels/shared/deferred-delivery-coordinator.mjs
++++ b/src/channels/shared/deferred-delivery-coordinator.mjs
+@@ -27,6 +27,7 @@
+   harness, state, deliver, signal, logger = console,
+   retryDelayMs = 1_000, pollDelayMs = 30_000, watch = true,
+   finalAnswerOnly = false,
++  preferFinalAnswer,
+ } = {}) {
+   const enabled = ['deferredEntries', 'putDeferred', 'patchDeferred', 'removeDeferred']
+     .every((name) => typeof state?.[name] === 'function');
+@@ -110,7 +111,8 @@
+           turn: targetTurn,
+           // A turn registered by a bot that hides process prose keeps that
+           // choice when it is delivered from the background.
+-          finalAnswerOnly: entry.finalAnswerOnly === true || finalAnswerOnly,
++          finalAnswerOnly: entry.finalAnswerOnly === true || finalAnswerOnly
++            || (typeof preferFinalAnswer === 'function' && preferFinalAnswer(entry) === true),
+         });
+       const hasStart = ordered.some((event) => event.type === 'turn/start' && event.data?.turn === targetTurn);
+       if (!history.hasMore || hasStart) return { ...outcome, turn: targetTurn };
+--- a/src/channels/weixin/weixin-bridge.mjs
++++ b/src/channels/weixin/weixin-bridge.mjs
+@@ -381,6 +381,8 @@
+     this.#signal = signal;
+     this.#deferred = createDeferredDeliveryCoordinator({ harness, state, signal, logger,
+       deliver: (entry, outcome) => this.#deliverDeferredOutcome(entry, outcome),
++      preferFinalAnswer: (entry) =>
++        this.#dispatchRecipients(entry.target?.toUserId, entry.sessionId, entry.promptRpcId).length > 0,
+     });
+     this.#approvals = new HarnessApprovalQueue({ label: 'weixin', logger });
+   }
+@@ -714,13 +716,19 @@
+     return task;
+   }
+ 
++  #dispatchRecipients(sender, sessionId, rpcId) {
++    if (sender !== this.#ownerUserId || !sessionId || !rpcId) return [];
++    try {
++      return this.#harness.weixinDispatchRecipients?.(sessionId, rpcId, this.#botId, sender) ?? [];
++    } catch {
++      this.#logger.warn?.('[dsh-weixin] dispatch receipt lookup unavailable');
++      return [];
++    }
++  }
++
+   #visibleAnswer(answer, sender, sessionId, rpcId, hasArtifacts = false) {
+     const text = weixinAnswerText(answer);
+-    let recipients = [];
+-    if (sender === this.#ownerUserId && sessionId && rpcId) {
+-      try { recipients = this.#harness.weixinDispatchRecipients?.(sessionId, rpcId, this.#botId, sender) ?? []; }
+-      catch { this.#logger.warn?.('[dsh-weixin] dispatch receipt lookup unavailable'); }
+-    }
++    const recipients = this.#dispatchRecipients(sender, sessionId, rpcId);
+     if (text && !dispatchReceiptOnly(text, recipients)) return text;
+     if (text && !recipients.length && !hasArtifacts) return t('我还没有查到这条微信对应的派单记录。你可以回复“查进度”，让我核对这条请求。');
+     if (hasArtifacts) return t('结果文件已生成。');
+@@ -979,6 +987,10 @@
+             timeoutMs: this.#replyTimeoutMs,
+             signal: this.#signal,
+             inputOrigin: this.#inputOrigin(sender),
++            // A committed ticket already has a receipt. Select only the work
++            // answer after the tool boundary, even if the model narrates a handoff.
++            preferFinalAnswer: ({ sessionId, promptRpcId }) =>
++              this.#dispatchRecipients(sender, sessionId, promptRpcId).length > 0,
+             onPromptIdentity: (sessionId, rpcId) => {
+               answerSessionId = sessionId;
+               answerRpcId = rpcId;

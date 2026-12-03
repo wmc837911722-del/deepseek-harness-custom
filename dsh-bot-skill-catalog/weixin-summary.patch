@@ -1,0 +1,207 @@
+--- a/index.js
++++ b/index.js
+@@ -3203,7 +3203,7 @@
+         const directPanel = { thread: record.origin.threadKey, rowId: `msg-handoff-${record.id}-${index}-${report.at}`, report };
+         notice = status === 'done'
+           ? { key: `receipt:${record.id}:${report.at}`, directPanel }
+-          : { key: `action:${record.id}:${status}:${index}:${report.at}`, text: `[Action required] The original channel delivers only a finished result. Resolve this worker's request before that can happen.\n\n${reportRelayText(record, report, cardCtx())}`, directPanel };
++          : { key: `action:${record.id}:${status}:${index}:${report.at}`, text: `[Action required] The original channel handles the worker's question or blocker. Continue any coordination you can resolve yourself. Do not send the same notice again.\n\n${reportRelayText(record, report, cardCtx())}`, directPanel };
+       }
+       return notice;
+     } });
+@@ -3661,6 +3661,7 @@
+       }
+     }
+     await recoverRequesterNotices();
++    await recoverWeixinSummaries();
+     await watch(now);
+     tickets.flush();
+     tickets.prune();
+@@ -3676,6 +3677,7 @@
+   const startup = () => (startupDone ??= recoverTickets()
+     .catch((error) => ctx.logger?.warn?.(`bots: task recovery: ${error?.message ?? error}`))
+     .then(() => recoverRequesterNotices())
++    .then(() => recoverWeixinSummaries())
+     .then(() => migrateTeams())
+     .catch((error) => ctx.logger?.warn?.(`bots: team migration: ${error?.message ?? error}`))
+     .then(() => pump())
+@@ -4002,12 +4004,120 @@
+     trigger.delete(sessionId);
+     answered.delete(sessionId);
+     turnState.delete(sessionId);
++    summaryTurns.delete(sessionId);
+     turnMedia.delete(sessionId);
+     activity.clear(sessionId);
+     heldNotes.delete(sessionId);
+   }
+   /** Kinds of user message that start (or join) a task. */
+   const TASK_KINDS = new Set(['user', 'schedule', 'agent-message']);
++  // Only a fresh turn consisting entirely of durable reports from this home
++  // can turn the manager's publicly posted answer into an IM delivery.
++  const summaryTurns = new Map();
++  function noteSummaryInput(sessionId, bot, message, state = summaryTurns.get(sessionId)) {
++    if (!state || state.mixed) return;
++    const source = message?.source;
++    if (source?.kind === 'runtime-context' || source?.kind === 'time-context' || source?.kind === 'skill-catalog' ||
++        (source?.kind === 'model-selection' && source.form === 'notice') ||
++        (source?.kind === 'skill-invocation' && source.form === 'instructions')) return;
++    const match = /^bots:report:(t[a-z0-9]{8}):(0|[1-9]\d*):([1-9]\d*)$/.exec(message?.id);
++    const t = match && tickets.get(match[1]);
++    const index = match && Number(match[2]);
++    const at = match && Number(match[3]);
++    const report = t?.reports?.[index];
++    let scope;
++    try { if (t) scope = service(ctx, 'botMediaOrigins')?.forTicket?.(t.id); } catch { /* unavailable */ }
++    if (source?.kind !== 'agent-message' || source.principal || source.form !== 'relay' || !t?.sessionId || source.senderSessionId !== t.sessionId ||
++        t.relay !== true || t.parentId || t.requester?.kind !== 'session' || t.requester.ticketId ||
++        t.requester.sessionId !== sessionId || t.requester.botId !== bot.id || t.origin?.via ||
++        t.origin?.threadKey !== panelThreadKey(sessionId) || (t.showIn && t.showIn !== t.origin.threadKey) ||
++        !report || report.at !== at || !['done','question','blocked'].includes(report.status) || !t.mediaScope?.startsWith('weixin:') ||
++        t.mediaScope !== scope) {
++      state.mixed = true;
++      return;
++    }
++    state.reports.set(message.id, { ticketId: t.id, index, at });
++  }
++  function publicSummary(sessionId, thread, text, ticketId, explicit = false) {
++    const state = summaryTurns.get(sessionId);
++    if (!state || state.mixed || !state.reports.size || thread !== panelThreadKey(sessionId) || !text || isNoReply(text)) return {};
++    const reports = Array.from(state.reports.values());
++    if (ticketId && !reports.some(r => r.ticketId === ticketId)) return {};
++    return { weixinSummaryPending: { start: state.start, explicit, sessionId, reports, ...(text.length > 8000 ? { fullText: text } : {}) } };
++  }
++  function rememberSummary(sessionId, row) {
++    const state = summaryTurns.get(sessionId);
++    if (state && row.weixinSummaryPending) state.rows.push(row);
++  }
++  function commitSummary(state) {
++    if (!state || state.mixed || !state.rows.length || !tickets.flush()) return;
++    const eligible = state.rows.filter(row => {
++      const pending = row.weixinSummaryPending;
++      return pending.reports.length === state.reports.size && pending.reports.every(r =>
++        state.reports.has('bots:report:' + r.ticketId + ':' + r.index + ':' + r.at)) &&
++        service(ctx, 'botWeixinTicketDelivery')?.hasReplyText?.(pending.fullText ?? row.text) !== false;
++    });
++    const chosen = eligible.findLast(row => row.weixinSummaryPending.explicit) ?? eligible.at(-1);
++    if (!chosen || store.message(chosen.id)?.weixinSummary) return;
++    const { start, explicit, ...evidence } = chosen.weixinSummaryPending;
++    try {
++      if (store.patchMessage(chosen.id, { weixinSummary: evidence }, { requireSaved: true })) ctx.emit?.('bots/weixin-summary-ready');
++    } catch (error) {
++      ctx.logger?.warn?.('bots: published Weixin summary awaits journal recovery');
++    }
++  }
++  function finishSummary(sessionId, reason) {
++    const state = summaryTurns.get(sessionId);
++    summaryTurns.delete(sessionId);
++    if (reason?.kind === 'completed') commitSummary(state);
++  }
++  // A process may stop after the public row was written but before turn/end
++  // finalized it. Replay exactly that completed turn; an unfinished or mixed
++  // turn cannot authorize sending anything.
++  async function recoverWeixinSummaries() {
++    const boss = store.list().find(b => b.role === 'primary');
++    if (!boss) return;
++    const groups = new Map();
++    for (const row of store.messages({ bot: boss.id, limit: 2000, roots: false })) {
++      const p = row.weixinSummaryPending;
++      if (!p || !Number.isSafeInteger(p.start) || !p.sessionId || row.via || row.hidden || row.notSent || row.movedTo) continue;
++      const key = JSON.stringify([p.sessionId, p.start]);
++      if (!groups.has(key)) groups.set(key, []);
++      groups.get(key).push(row);
++    }
++    for (const rows of groups.values()) {
++      const { sessionId, start } = rows[0].weixinSummaryPending;
++      if (rows.some(row => row.weixinSummary) || (summaryTurns.get(sessionId)?.start === start)) continue;
++      const state = { start, rows, mixed: false, reports: new Map() };
++      let handle;
++      try {
++        const persistence = service(ctx, 'sessionPersistence');
++        if (!persistence?.open) continue;
++        handle = await persistence.open(sessionId, 'read');
++        let offset = Math.max(0, start - 1), expected = start;
++        for (;;) {
++          const { events } = await handle.read(offset, 128);
++          if (!Array.isArray(events) || !events.length) break;
++          let ended = false;
++          for (const event of events) {
++            if (event.seq < start) continue;
++            if (event.seq !== expected++ || (event.seq === start ? event.type !== 'turn/start' : event.type === 'turn/start')) { ended = true; break; }
++            if (event.type === 'user/message') noteSummaryInput(sessionId, boss, event.data, state);
++            if (event.type === 'turn/end') {
++              if (event.data?.reason?.kind === 'completed') commitSummary(state);
++              ended = true;
++              break;
++            }
++          }
++          if (ended || events.length < 128) break;
++          offset += events.length;
++        }
++      } catch {
++        ctx.logger?.warn?.('bots: Weixin summary journal unavailable; will retry');
++      } finally { try { await handle?.close?.(); } catch {} }
++    }
++  }
++
+   /** The tickets a relay is about, from its message id (`bots:report:<id>:…`) or its sender (a ticket Session). */
+   function relayTickets(message) {
+     const id = String(message?.id ?? '');
+@@ -4043,6 +4153,11 @@
+       bot = botOfSession(session?.id);
+       if (!bot || !event) return;
+       ticket = ticketOf(session.id);
++      if (!ticket && bot.role === 'primary') {
++        if (event.type === 'turn/start') summaryTurns.set(session.id, { start: event.seq, rows: [], mixed: false, reports: new Map() });
++        else if (event.type === 'turn/end') finishSummary(session.id, event.data?.reason);
++        else if (event.type === 'user/message') noteSummaryInput(session.id, bot, event.data);
++      }
+       if (event.type === 'user/message') noteDelivered(session.id, event.data?.id);
+       if (event.type === 'assistant/message') {
+         handoffCalls.delete(session);
+@@ -4237,7 +4352,9 @@
+           const topic = isPanelThread(thread) ? panelTopicOf(thread) : '';
+           // Marked as sent nowhere while a chat of the turn still waits for its answer.
+           const choices = plan.mode === 'choose' && unanswered.length ? plan.origins.filter((o) => o.kind !== 'panel').map((o) => o.threadKey) : [];
+-          const logged = store.log({ from: bot.id, to: 'user', chat: bot.id, text, kind: 'reply', ...(sent && sent.kind !== 'panel' ? { via: sent.kind } : {}), ...(thread ? { thread } : {}), ...(topic ? { topic } : {}), ...(choices.length ? { notSent: true, choices } : {}) });
++          const summary = !choices.length && (!sent || sent.kind === 'panel') ? publicSummary(session.id, thread, text) : {};
++          const logged = store.log({ from: bot.id, to: 'user', chat: bot.id, text, kind: 'reply', ...(sent && sent.kind !== 'panel' ? { via: sent.kind } : {}), ...(thread ? { thread } : {}), ...(topic ? { topic } : {}), ...(choices.length ? { notSent: true, choices } : {}), ...summary }, { requireSaved: !!summary.weixinSummaryPending });
++          rememberSummary(session.id, logged);
+           if (home) {
+             discussions.anchor(messageRef(logged.id), at);
+             if (sent && sent.kind !== 'panel') discussions.anchor(sent.threadKey, at);
+@@ -5511,7 +5628,10 @@
+         if (target.kind === 'panel') {
+           const topic = panelTopicOf(target.threadKey);
+           const chat = (topic && store.message(topic)?.chat) || bot.id;
+-          store.log({ from: bot.id, to: 'user', chat, text: body, kind: 'reply', thread: topic ? target.threadKey : panelThreadKey(sessionId), ...(topic ? { topic } : {}) });
++          const visibleThread = topic ? target.threadKey : panelThreadKey(sessionId);
++          const summary = publicSummary(sessionId, visibleThread, body, ticketId, true);
++          const logged = store.log({ from: bot.id, to: 'user', chat, text: body, kind: 'reply', thread: visibleThread, ...(topic ? { topic } : {}), ...summary }, { requireSaved: !!summary.weixinSummaryPending });
++          rememberSummary(sessionId, logged);
+           answeredHere();
+           return { ok: true, text: topic ? `Shown in the panel, in thread ${topic}.` : 'That thread is the panel: the reply is shown there.', thread: target.threadKey };
+         }
+--- a/lib/store.mjs
++++ b/lib/store.mjs
+@@ -450,7 +450,7 @@
+      * Change fields of a logged message (`movedTo` when it was filed under another topic, …):
+      * an appended line, merged when the log is read. Returns the message as it is now, or null.
+      */
+-    patchMessage(id, fields = {}) {
++    patchMessage(id, fields = {}, { requireSaved = false } = {}) {
+       const all = readLog();
+       const m = all.find((x) => x.id === id);
+       if (!m) return null;
+@@ -460,7 +460,11 @@
+         mkdirSync(dir, { recursive: true });
+         appendFileSync(log, JSON.stringify({ id, patch: true, ...rest }) + '\n', 'utf8');
+         logSeen = mtime(log);
+-      } catch {
++      } catch (error) {
++        if (requireSaved) {
++          messages = null;
++          throw error;
++        }
+         // The timeline is a convenience.
+       }
+       return { ...m };

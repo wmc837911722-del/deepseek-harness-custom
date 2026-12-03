@@ -1,0 +1,588 @@
+--- a/client.js
++++ b/client.js
+@@ -1180,6 +1180,78 @@
+ }
+ @media (forced-colors:active){.dshb-destination select.dshb-input{appearance:auto;background-image:none}}
+ @media (prefers-reduced-motion:reduce){.dshb-destination :is(.dshb-btn,.dshb-chip,.dshb-input){transition:none}}
++
++.dshb-apps-destination{container: dshb-apps / inline-size}
++.dshb-apps-content{display:flex;flex-direction:column;gap:24px;width:100%;max-width:1080px;margin-inline:auto}
++.dshb-app-section{display:flex;flex-direction:column;min-width:0;gap:10px}
++.dshb-app-section-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 18px}
++.dshb-app-section-head h2{margin:0;color:${C.primary};font-size:16px;font-weight:650;line-height:1.4}
++.dshb-app-section-head p,.dshb-app-note{margin:3px 0 0;color:${C.muted};font-size:${TINY};line-height:1.5}
++.dshb-app-note{margin:0}
++.dshb-app-directory{padding-top:18px;border-top:1px solid ${C.border1}}
++.dshb-app-list{padding:0;margin:0;list-style:none;border:1px solid ${C.border1};border-radius:10px;background:${C.layer1}}
++.dshb-app-list>li+li{border-top:1px solid ${C.border1}}
++.dshb-app-record{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;padding:10px 12px}
++.dshb-app-record-copy{min-width:0}
++.dshb-app-record-heading{display:flex;align-items:center;flex-wrap:wrap;gap:3px 10px}
++.dshb-app-record-heading strong{color:${C.primary};font-weight:650;overflow-wrap:anywhere}
++.dshb-app-record-copy p{margin:2px 0 0;color:${C.muted};font-size:${SMALL};line-height:1.45;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
++.dshb-app-record-copy .dshb-app-issue-copy{white-space:normal;overflow-wrap:anywhere}
++.dshb-app-status{display:inline-flex;align-items:center;gap:5px;color:${C.muted};font-size:${TINY};white-space:nowrap}
++.dshb-app-status::before{content:'';width:6px;height:6px;border-radius:50%;background:${C.faint};flex:none}
++.dshb-app-status[data-status=ok]::before{background:${C.ok}}
++.dshb-app-status[data-status=pending]::before{background:${C.label}}
++.dshb-app-status[data-status=attention]::before{background:${C.warn}}
++.dshb-app-status[data-status=error]::before{background:${C.error}}
++.dshb-app-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:4px 8px;min-width:0}
++.dshb-app-actions .dshb-switch{margin-inline-end:2px;flex:none}
++.dshb-app-actions .dshb-app-remove:hover{color:${C.error};background:${tint(C.error, 10)}}
++.dshb-app-channel-toggle[aria-expanded=true]>svg{transform:rotate(180deg)}
++.dshb-app-channel{display:flex;flex-direction:column;gap:10px;margin:0 12px 10px;padding:10px 12px;border-radius:8px;background:${C.base};border:1px solid ${C.border1};font-size:${SMALL};overflow-wrap:anywhere}
++.dshb-app-channel [data-dsh-bots-github-repo]{min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere}
++.dshb-app-notice{display:flex;align-items:flex-start;gap:7px;padding:8px 10px;border:1px solid ${tint(C.warn, 30)};border-radius:8px;color:${C.primary};background:${tint(C.warn, 8)};font-size:${SMALL}}
++.dshb-app-notice svg{color:${C.warn};flex:none}
++.dshb-app-toolbar,.dshb-app-results,.dshb-app-group{display:flex;flex-direction:column;gap:10px;min-width:0}
++.dshb-app-search{position:relative;width:min(100%,390px)}
++.dshb-app-search>svg{position:absolute;inset-inline-start:10px;top:calc(50% - 7.5px);color:${C.muted};pointer-events:none}
++.dshb-app-search>.dshb-input{width:100%;padding-inline-start:33px;background:${C.layer1}}
++.dshb-app-filters{display:flex;flex-wrap:wrap;gap:3px 4px}
++.dshb-app-filter{min-height:28px;padding:4px 8px;border:1px solid transparent;border-radius:6px;background:transparent;color:${C.muted};font:inherit;font-size:${SMALL};cursor:pointer;line-height:1.3}
++.dshb-app-filter:hover{background:${C.hover};color:${C.primary}}
++.dshb-app-filter[aria-pressed=true]{border-color:${C.border1};background:${C.layer2};color:${C.primary};font-weight:650}
++.dshb-apps-destination :is(.dshb-app-filter,.dshb-switch):focus-visible{outline:2px solid ${C.label};outline-offset:2px}
++.dshb-app-results{gap:20px}
++.dshb-app-group h3{margin:0;color:${C.primary};font-size:13px;font-weight:650;line-height:1.3}
++.dshb-app-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));gap:8px}
++.dshb-app-empty{margin:0;padding:12px;border:1px solid ${C.border1};border-radius:8px;color:${C.muted};background:${C.layer1};font-size:${SMALL};overflow-wrap:anywhere}
++.dshb-apps-destination .dshb-app-section-head .dshb-catalog-import{border:0;background:transparent;padding:0;align-items:center;gap:7px 10px}
++.dshb-apps-destination .dshb-app-section-head .dshb-catalog-import .dshb-catalog-card-copy{flex:1 1 auto;gap:0}
++.dshb-apps-destination .dshb-app-section-head .dshb-catalog-import-icon{display:none}
++.dshb-apps-destination .dshb-app-section-head .dshb-catalog-import .dshb-catalog-card-name{font-size:${SMALL};font-weight:600}
++.dshb-apps-destination .dshb-app-section-head .dshb-catalog-import .dshb-catalog-card-description{font-size:${TINY}}
++@container dshb-apps (max-width:560px){
++  .dshb-app-record{grid-template-columns:auto minmax(0,1fr);row-gap:6px}
++  .dshb-app-actions{grid-column:2;justify-content:flex-start}
++}
++
++.dshb-appcard.dshb-catalog-card,.dshb-card.dshb-catalog-import{min-width:0;padding:12px;border:1px solid ${C.border1};border-radius:10px;background:${C.layer1}}
++.dshb-appcard.dshb-catalog-card{gap:9px}
++.dshb-appcard.dshb-catalog-card:hover{border-color:${C.border1};box-shadow:none}
++.dshb-catalog-card-header,.dshb-catalog-import{display:flex;align-items:flex-start;gap:8px;min-width:0}
++.dshb-catalog-card-capability .dshb-catalog-card-header,.dshb-catalog-import{flex-wrap:wrap}
++.dshb-catalog-card-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
++.dshb-catalog-card-capability .dshb-catalog-card-copy,.dshb-catalog-import .dshb-catalog-card-copy{flex:1 1 min(100%,150px)}
++.dshb-catalog-card-title,.dshb-catalog-card-actions,.dshb-catalog-card-setup-header{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;min-width:0}
++.dshb-catalog-card-name{color:${C.primary};font-size:${FONT};font-weight:650;line-height:1.4;overflow-wrap:anywhere}
++.dshb-catalog-card-runtime{font-size:${TINY};color:${C.muted};overflow-wrap:anywhere}
++.dshb-catalog-card-description,.dshb-catalog-card-setup{color:${C.muted};font-size:${SMALL};line-height:1.5;overflow-wrap:anywhere}
++.dshb-catalog-card-actions{margin-top:auto}
++.dshb-catalog-card-standard .dshb-catalog-card-actions>button,.dshb-catalog-import>button{margin-inline-start:auto}
++.dshb-catalog-card-capability .dshb-catalog-card-actions{align-self:center;margin:0 0 0 auto}
++.dshb-catalog-card-setup{display:flex;flex-direction:column;gap:4px;padding-top:8px;border-top:1px solid ${C.border1}}
++.dshb-catalog-card-setup-title{flex:1 1 min(100%,138px);color:${C.primary};font-weight:600}
++.dshb-catalog-card-actions>.dshb-btn,.dshb-catalog-card-setup-header>.dshb-btn,.dshb-catalog-import>.dshb-btn{height:auto;min-height:27px;max-width:100%;white-space:normal}
++.dshb-catalog-import-icon{width:32px;height:32px;flex:none;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;background:${C.layer2};color:${C.muted}}
+ 
+ @keyframes dshb-blink{0%,100%{opacity:.25}50%{opacity:1}}
+ @keyframes dshb-spin{to{transform:rotate(360deg)}}
+@@ -8120,7 +8192,7 @@
+       const step = kind === 'telegram' ? t('pairStepTelegram', { handle }) : kind === 'discord' ? t('pairStepDiscord', { handle }) : kind === 'slack' ? t('pairStepSlack', { handle }) : kind === 'feishu' ? t('pairStepFeishu', { handle }) : t('pairStep', { handle, app: appName });
+       return h(
+         'div',
+-        { 'data-dsh-bots-channel': app.id, 'data-state': state, style: { display: 'flex', flexDirection: 'column', gap: 10, margin: '0 14px 12px 62px', padding: '10px 12px', borderRadius: 10, background: C.base, border: `1px solid ${C.border1}`, fontSize: SMALL } },
++        { className: 'dshb-app-channel', 'data-dsh-bots-channel': app.id, 'data-state': state },
+         h(
+           'div',
+           { 'data-dsh-bots-channel-status': state, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }, title: str(v.detail) || undefined },
+@@ -8155,7 +8227,7 @@
+                 : paired.map((p, i) =>
+                     h(
+                       'div',
+-                      { key: p.id, 'data-dsh-bots-paired': p.id, style: { display: 'flex', alignItems: 'center', gap: 8 } },
++                      { key: p.id, 'data-dsh-bots-paired': p.id, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                       h('span', { style: { color: C.muted, display: 'inline-flex' } }, Icon.user(13)),
+                       h('span', { style: { fontWeight: 600 } }, str(p.name) || str(p.id)),
+                       i === 0 ? h(Badge, { color: C.muted }, t('pairedFirst')) : null,
+@@ -8222,6 +8294,7 @@
+       const [cat, setCat] = useState('all');
+       const [importing, setImporting] = useState(false);
+       const [imagesInstalling, setImagesInstalling] = useState(false);
++      const [expandedChannels, setExpandedChannels] = useState({});
+       const external = useLoaded('external', 'apps/external');
+       const extItems = Array.isArray(external?.items) ? external.items : [];
+       const commit = (next, okText) => {
+@@ -8316,124 +8389,140 @@
+         void commit(next, isNew ? t('appAdded', { name: app.name }) : t('appSaved')).then((ok) => ok && setEditing(null));
+       };
+ 
+-      // The gallery: search, then a category, else Featured on top and every category below.
+       const needle = q.trim().toLowerCase();
+       const catLabel = (id) => pick(categories.find((c) => c.id === id), lang) || id;
+       const matches = (e) =>
+         !needle ||
+         [e.id, e.serverName, pick(e.name, 'en'), pick(e.name, 'zh'), pick(e.description, 'en'), pick(e.description, 'zh'), catLabel(e.category)].some((s) => str(s).toLowerCase().includes(needle));
+       const ocuEntry = entries.find((e) => e.id === 'open-computer-use');
++      const regularEntries = entries.filter((e) => e !== ocuEntry);
++      const featuredEntries = regularEntries.filter((e) => e.featured);
++      const appCategories = categories.filter((c) => entries.some((e) => e.category === c.id));
+       const card = (e) => h(AppCard, { key: e.id, t, lang, entry: e, added: addedIds.has(e.id) && !e.custom, busy, onAdd: () => add(e), region: e.region === 'cn' ? t('regionCn') : '' });
+-      const grid = (list) => h('div', { 'data-dsh-bots-gallery-grid': true, style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(232px, 1fr))', gap: 10 } }, list.map(card));
+-      const subhead = (text, n) =>
+-        h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 6, fontSize: SMALL, fontWeight: 700, color: C.primary, margin: '6px 0 0' } }, text, n !== undefined ? h('span', { style: { fontSize: TINY, fontWeight: 500, color: C.faint } }, n) : null);
+-      const ocuCard = ocuEntry ? h(OcuCard, { t, lang, entry: ocuEntry, ocu: catalog?.ocu, added: addedIds.has('open-computer-use'), busy, installing, onAdd: () => add(ocuEntry), onInstall: installOcu, onRecheck: () => void loadCatalog(true) }) : null;
+-      const imagesCard = images ? h(ImagesCard, { t, lang, images, on: imagesOn, busy, installing: imagesInstalling, onAdd: addImages, onInstall: installImages, onRecheck: () => void loadCatalog(true) }) : null;
++      const grid = (list) => list.length ? h('div', { key: 'apps', className: 'dshb-app-grid', 'data-dsh-bots-gallery-grid': true }, list.map(card)) : null;
++      const group = (key, label, content) => h('div', { className: 'dshb-app-group', key }, h('h3', null, label), content);
++      const empty = (label) => h('p', { className: 'dshb-app-empty', role: 'status' }, label);
++      const ocuCard = ocuEntry ? h(OcuCard, { key: 'ocu', t, lang, entry: ocuEntry, ocu: catalog?.ocu, added: addedIds.has('open-computer-use'), busy, installing, onAdd: () => add(ocuEntry), onInstall: installOcu, onRecheck: () => void loadCatalog(true) }) : null;
++      const imagesCard = images ? h(ImagesCard, { key: 'images', t, lang, images, on: imagesOn, busy, installing: imagesInstalling, onAdd: addImages, onInstall: installImages, onRecheck: () => void loadCatalog(true) }) : null;
+       let gallery;
+-      if (entries.length === 0) gallery = h('div', { style: { fontSize: SMALL, color: C.faint } }, catalog ? t('noTemplates') : t('loading'));
+-      else if (needle) {
+-        const found = entries.filter(matches);
+-        const imagesFound = images && matches({ ...images, serverName: images.package });
+-        if (imagesFound) gallery = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, imagesCard, found.length ? grid(found) : null);
+-        else gallery = found.length ? grid(found) : h('div', { style: { fontSize: SMALL, color: C.faint, padding: '16px 0' } }, t('noAppMatch', { q: q.trim() }));
+-      } else if (cat === 'featured') gallery = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ocuCard, imagesCard, grid(entries.filter((e) => e.featured && e.id !== 'open-computer-use')));
+-      else if (cat !== 'all') gallery = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, cat === 'computer' ? ocuCard : null, images && cat === images.category ? imagesCard : null, grid(entries.filter((e) => e.category === cat && e.id !== 'open-computer-use')));
+-      else
+-        gallery = h(
+-          'div',
+-          { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+-          subhead(t('featured')),
+-          ocuCard,
+-          imagesCard,
+-          grid(entries.filter((e) => e.featured && e.id !== 'open-computer-use')),
+-          categories
+-            .filter((c) => entries.some((e) => e.category === c.id))
+-            .map((c) => {
+-              const list = entries.filter((e) => e.category === c.id && e.id !== 'open-computer-use');
+-              return list.length ? h('div', { key: c.id, style: { display: 'flex', flexDirection: 'column', gap: 10, marginTop: 8 } }, subhead(pick(c, lang), list.length), grid(list)) : null;
+-            }),
+-        );
+-      const chips = [{ id: 'all', label: t('allApps') }, { id: 'featured', label: t('featured') }, ...categories.filter((c) => entries.some((e) => e.category === c.id)).map((c) => ({ id: c.id, label: pick(c, lang) }))];
++      if (!entries.length && !images) {
++        gallery = empty(catalog ? t('noTemplates') : t('loading'));
++      } else if (needle) {
++        const found = grid(regularEntries.filter(matches));
++        const foundOcu = ocuEntry && matches(ocuEntry) ? ocuCard : null;
++        const foundImages = images && matches({ ...images, serverName: images.package }) ? imagesCard : null;
++        gallery = found || foundOcu || foundImages ? [found, foundOcu, foundImages] : empty(t('noAppMatch', { q: q.trim() }));
++      } else if (cat === 'featured') {
++        gallery = [grid(featuredEntries), ocuCard, imagesCard];
++      } else if (cat !== 'all') {
++        gallery = [grid(regularEntries.filter((e) => e.category === cat)), ocuEntry?.category === cat ? ocuCard : null, images?.category === cat ? imagesCard : null];
++      } else {
++        gallery = [
++          featuredEntries.length ? group('featured-apps', t('featured'), grid(featuredEntries)) : null,
++          ...appCategories.map((c) => {
++            const list = regularEntries.filter((e) => !e.featured && e.category === c.id);
++            return list.length ? group(c.id, pick(c, lang), grid(list)) : null;
++          }),
++          ocuCard || imagesCard ? group('host-tools', t('appHostTools'), [ocuCard, imagesCard]) : null,
++        ];
++      }
++      const chips = [{ id: 'all', label: t('allApps') }, { id: 'featured', label: t('featured') }, ...appCategories.map((c) => ({ id: c.id, label: pick(c, lang) }))];
+ 
+       return h(
+         'div',
+-        { className: 'dshb-scroll', style: { flex: 1, padding: '20px 24px 28px' } },
++        { className: 'dshb-destination dshb-apps-destination' },
+         h(
+           'div',
+-          { style: { maxWidth: 940, display: 'flex', flexDirection: 'column', gap: 24 } },
++          { className: 'dshb-scroll dshb-destination-scroll' },
+           h(
+             'div',
+-            { 'data-dsh-bots-apps-note': true, style: { display: 'flex', alignItems: 'center', gap: 8, padding: '9px 12px', borderRadius: 10, background: tint(C.label, 9), color: C.muted, fontSize: SMALL } },
+-            Icon.sparkle(14),
+-            h('span', null, t('appsNote')),
+-          ),
+-          catalog && catalog.mcp === false ? h('div', { style: { fontSize: SMALL, color: C.warn } }, t('mcpMissing')) : null,
+-          h(
+-            Section,
+-            { title: t('installedApps', { n: apps.length }) },
+-            apps.length === 0
+-              ? h('div', { className: 'dshb-card', style: { borderStyle: 'dashed', background: 'transparent', fontSize: SMALL, color: C.faint, textAlign: 'center', padding: '16px 14px' } }, t('noApps'))
+-              : h(
+-                  'div',
+-                  { style: { display: 'flex', flexDirection: 'column', border: `1px solid ${C.border1}`, borderRadius: 12, overflow: 'hidden', background: C.layer1 } },
+-                  apps.map((app, i) => {
+-                    const entry = entryOf(app);
+-                    const issue = str(issues[app.id]);
+-                    const custom = !entry || entry.custom;
+-                    const channel = isChannelEntry(entry);
+-                    const detail = custom ? (isHttp(app, entry) ? str(app.config?.url) : [app.config?.command, ...(app.config?.args ?? [])].filter(Boolean).join(' ')) : pick(entry.description, lang);
+-                    const row = h(
++            { className: 'dshb-apps-content' },
++            catalog && catalog.mcp === false ? h('div', { className: 'dshb-app-notice', role: 'status' }, Icon.alert(14), t('mcpMissing')) : null,
++            h(
++              'section',
++              { className: 'dshb-app-section' },
++              h('div', { className: 'dshb-app-section-head' }, h('h2', null, t('installedApps', { n: apps.length }))),
++              !apps.length ? empty(t('noApps')) : h(
++                'ul',
++                { className: 'dshb-app-list' },
++                apps.map((app) => {
++                  const entry = entryOf(app);
++                  const issue = str(issues[app.id]);
++                  const custom = !entry || entry.custom;
++                  const channel = isChannelEntry(entry);
++                  const view = bot.channels?.[app.id];
++                  const enabled = app.enabled !== false;
++                  const open = Boolean(expandedChannels[app.id]);
++                  const detailsId = `dshb-app-channel-${encodeURIComponent(app.id)}`;
++                  const detail = custom ? (isHttp(app, entry) ? str(app.config?.url) : [app.config?.command, ...(app.config?.args ?? [])].filter(Boolean).join(' ')) : pick(entry.description, lang);
++                  const name = nameOf(app, entry);
++                  const connection = str(view?.state) || 'connecting';
++                  let status = enabled ? ['ok', 'appEnabledState'] : ['off', 'appDisabledState'];
++                  if (channel && enabled) {
++                    if (connection === 'connected') status = ['ok', 'appChannelConnected'];
++                    else if (connection === 'connecting') status = ['pending', 'appChannelConnecting'];
++                    else if (connection === 'error') status = ['error', 'appChannelError'];
++                    else if (connection !== 'off') status = ['attention', 'needsSetup'];
++                    else status = ['off', 'appDisabledState'];
++                  }
++                  if (issue && enabled) status = ['attention', 'needsSetup'];
++                  return h(
++                    'li',
++                    { key: app.id, 'data-dsh-bots-app': app.id },
++                    h(
+                       'div',
+-                      { key: app.id, 'data-dsh-bots-app': app.id, style: { display: 'flex', alignItems: 'center', gap: 12, padding: '11px 14px', borderTop: i && !channel ? `1px solid ${C.border1}` : 'none', opacity: app.enabled === false ? 0.6 : 1 } },
+-                      h(AppIcon, { entry: entry ?? { icon: '{ }', color: '#475569' }, size: 36 }),
++                      { className: 'dshb-app-record' },
++                      h(AppIcon, { entry: entry ?? { icon: '{ }', color: '#475569' }, size: 34 }),
+                       h(
+                         'div',
+-                        { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 } },
+-                        h(
+-                          'div',
+-                          { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' } },
+-                          h('span', { style: { fontWeight: 600 } }, nameOf(app, entry)),
+-                          channel ? h(Badge, { color: entry.color || C.label }, Icon.chat(10), t('chatChannel')) : h('span', { className: 'dshb-mono', style: { fontSize: 11.5, color: C.faint } }, `mcp__${app.serverName}__*`),
+-                          issue ? h(Badge, { color: '#d97706', title: issue, 'data-dsh-bots-app-issue': app.id }, Icon.alert(11), t('needsSetup')) : null,
++                        { className: 'dshb-app-record-copy' },
++                        h('div', { className: 'dshb-app-record-heading' },
++                          h('strong', { title: channel ? t('chatChannel') : `mcp__${app.serverName}__*` }, name),
++                          h('span', { className: 'dshb-app-status', 'data-status': status[0], 'data-dsh-bots-app-issue': issue ? app.id : undefined, title: issue || undefined }, t(status[1])),
+                         ),
+-                        issue
+-                          ? h('div', { style: { fontSize: TINY, color: '#b45309', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: issue }, issue)
+-                          : h('div', { className: custom ? 'dshb-mono' : undefined, style: { fontSize: TINY, color: C.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: detail }, detail),
++                        issue || detail ? h('p', { className: issue ? 'dshb-app-issue-copy' : custom ? 'dshb-mono' : undefined, title: issue || detail }, issue || detail) : null,
+                       ),
+-                      h(Switch, { on: app.enabled !== false, disabled: busy, title: app.enabled !== false ? t('disable') : t('enable'), onChange: (on) => void commit(apps.map((a) => (a.id === app.id ? { ...a, enabled: on } : a))) }),
+-                      h(Btn, { size: 'sm', kind: issue ? 'primary' : 'default', icon: Icon.edit(12), onClick: () => configure(app), 'data-dsh-bots-configure': app.id }, t('configure')),
+-                      h(Btn, { size: 'sm', kind: 'ghost', icon: Icon.trash(12), title: t('remove'), className: 'dshb-btn dshb-btn-sm dshb-btn-icon dshb-btn-ghost dshb-btn-danger', onClick: () => setConfirm(app) }),
+-                    );
+-                    if (!channel) return row;
+-                    return h(
+-                      'div',
+-                      { key: app.id, style: { borderTop: i ? `1px solid ${C.border1}` : 'none' } },
+-                      row,
+-                      h(ChannelPanel, { t, bot, app, entry, view: bot.channels?.[app.id], toast }),
+-                    );
+-                  }),
+-                ),
+-          ),
+-          h(
+-            Section,
+-            { title: t('appGallery'), hint: t('appGalleryHint', { n: entries.length }) },
+-            extItems.length ? h(ExternalCard, { t, items: extItems, onOpen: () => setImporting(true) }) : null,
++                      h(
++                        'div',
++                        { className: 'dshb-app-actions' },
++                        h(Switch, { on: enabled, disabled: busy, title: t('appEnableControl', { name }), onChange: (on) => void commit(apps.map((a) => (a.id === app.id ? { ...a, enabled: on } : a))) }),
++                        h(Btn, { size: 'sm', 'aria-label': t('configureTitle', { name }), onClick: () => configure(app), 'data-dsh-bots-configure': app.id }, t('configure')),
++                        channel ? h(Btn, { size: 'sm', kind: 'ghost', className: 'dshb-btn dshb-btn-sm dshb-btn-ghost dshb-app-channel-toggle', 'aria-expanded': open, 'aria-controls': detailsId, 'aria-label': t('appChannelControl', { name }), onClick: () => setExpandedChannels((current) => ({ ...current, [app.id]: !current[app.id] })), 'data-dsh-bots-app-details': app.id }, t('appChannelDetails'), Icon.chevron(12)) : null,
++                        h(Btn, { size: 'sm', kind: 'ghost', icon: Icon.trash(13), title: t('remove'), className: 'dshb-btn dshb-btn-sm dshb-btn-icon dshb-btn-ghost dshb-app-remove', onClick: () => setConfirm(app) }),
++                      ),
++                    ),
++                    channel ? h('div', { id: detailsId, hidden: !open }, h(ChannelPanel, { t, bot, app, entry, view, toast })) : null,
++                  );
++                }),
++              ),
++              apps.length ? h('p', { className: 'dshb-app-note', 'data-dsh-bots-apps-note': true }, t('appsNote')) : null,
++            ),
+             h(
+-              'div',
+-              { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
++              'section',
++              { className: 'dshb-app-section dshb-app-directory' },
+               h(
+                 'div',
+-                { style: { position: 'relative', maxWidth: 360 } },
+-                h('span', { style: { position: 'absolute', left: 10, top: 9, color: C.faint, pointerEvents: 'none' } }, Icon.search(13)),
+-                h(Input, { value: q, placeholder: t('searchApps'), onChange: (e) => setQ(e.target.value), 'data-dsh-bots-app-search': true, style: { paddingLeft: 30, height: 32 } }),
++                { className: 'dshb-app-section-head' },
++                h('div', null, h('h2', null, t('appGallery')), catalog ? h('p', null, t('appGalleryHint', { n: entries.length + (images ? 1 : 0) })) : null),
++                extItems.length ? h(ExternalCard, { t, items: extItems, onOpen: () => setImporting(true) }) : null,
+               ),
+               h(
+                 'div',
+-                { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+-                chips.map((c) => h('button', { key: c.id, type: 'button', className: 'dshb-chip', 'data-active': !needle && cat === c.id, 'data-dsh-bots-cat': c.id, onClick: () => (setCat(c.id), setQ('')) }, c.label)),
++                { className: 'dshb-app-toolbar' },
++                h(
++                  'div',
++                  { className: 'dshb-app-search' },
++                  Icon.search(15),
++                  h(Input, { type: 'search', value: q, placeholder: t('searchApps'), 'aria-label': t('searchApps'), onChange: (e) => setQ(e.target.value), 'data-dsh-bots-app-search': true }),
++                ),
++                h(
++                  'div',
++                  { className: 'dshb-app-filters' },
++                  chips.map((c) => h('button', { key: c.id, type: 'button', className: 'dshb-app-filter', 'data-active': !needle && cat === c.id, 'aria-pressed': !needle && cat === c.id, 'data-dsh-bots-cat': c.id, onClick: () => (setCat(c.id), setQ('')) }, c.label)),
++                ),
+               ),
++              h('div', { className: 'dshb-app-results', 'data-dsh-bots-app-results': true }, gallery),
+             ),
+-            gallery,
+           ),
+         ),
+         importing ? h(ExternalModal, { t, bot, items: extItems, toast, onClose: () => setImporting(false) }) : null,
+@@ -8467,15 +8556,15 @@
+       const froms = [...new Set(items.map((x) => str(x.from).split(' · ')[0]))];
+       return h(
+         'div',
+-        { className: 'dshb-card', 'data-dsh-bots-external': items.length, style: { display: 'flex', alignItems: 'center', gap: 12, padding: '12px 14px', background: `linear-gradient(135deg, ${tint('#0f766e', 10)}, ${C.layer1} 65%)`, borderColor: tint('#0f766e', 30) } },
+-        h('span', { style: { width: 38, height: 38, borderRadius: 10, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: tint('#0f766e', 15), color: '#0f766e', flex: 'none' } }, Icon.download(18)),
++        { className: 'dshb-card dshb-catalog-import', 'data-dsh-bots-external': items.length },
++        h('span', { className: 'dshb-catalog-import-icon', 'aria-hidden': true }, Icon.download(18)),
+         h(
+           'div',
+-          { style: { flex: 1, minWidth: 0 } },
+-          h('div', { style: { fontWeight: 700 } }, t('importOtherAgents')),
+-          h('div', { style: { fontSize: SMALL, color: C.muted, marginTop: 2 } }, t('foundExternal', { n: items.length, from: froms.slice(0, 3).join(t('listSep')) + (froms.length > 3 ? '…' : '') })),
++          { className: 'dshb-catalog-card-copy' },
++          h('div', { className: 'dshb-catalog-card-name' }, t('importOtherAgents')),
++          h('div', { className: 'dshb-catalog-card-description' }, t('foundExternal', { n: items.length, from: froms.slice(0, 3).join(t('listSep')) + (froms.length > 3 ? '…' : '') })),
+         ),
+-        h(Btn, { kind: 'primary', size: 'sm', onClick: onOpen, 'data-dsh-bots-external-open': true }, t('chooseImport')),
++        h(Btn, { size: 'sm', onClick: onOpen, 'data-dsh-bots-external-open': true }, t('chooseImport')),
+       );
+     }
+ 
+@@ -8548,29 +8637,28 @@
+     function AppCard({ t, lang, entry, added, busy, onAdd, region }) {
+       return h(
+         'div',
+-        { className: 'dshb-appcard', 'data-dsh-bots-template': entry.id },
++        { className: 'dshb-appcard dshb-catalog-card dshb-catalog-card-standard', 'data-dsh-bots-template': entry.id },
+         h(
+           'div',
+-          { style: { display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 } },
+-          h(AppIcon, { entry, size: 36 }),
++          { className: 'dshb-catalog-card-header' },
++          h(AppIcon, { entry, size: 32 }),
+           h(
+             'div',
+-            { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 } },
++            { className: 'dshb-catalog-card-copy' },
+             h(
+               'div',
+-              { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 } },
+-              h('span', { style: { fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: pick(entry.name, lang) }, pick(entry.name, lang)),
++              { className: 'dshb-catalog-card-title' },
++              h('span', { className: 'dshb-catalog-card-name', title: pick(entry.name, lang) }, pick(entry.name, lang)),
+               region ? h(Badge, { color: '#e11d48' }, region) : null,
+             ),
+-            h('span', { className: 'dshb-mono', style: { fontSize: 11, color: C.faint } }, runtimeLabel(t, entry)),
++            h('span', { className: 'dshb-mono dshb-catalog-card-runtime' }, runtimeLabel(t, entry)),
+           ),
+         ),
+-        h('div', { className: 'dshb-clamp2', style: { fontSize: SMALL, color: C.muted, lineHeight: 1.5, minHeight: 37 }, title: pick(entry.description, lang) }, pick(entry.description, lang)),
++        h('div', { className: 'dshb-catalog-card-description dshb-clamp2', title: pick(entry.description, lang) }, pick(entry.description, lang)),
+         h(
+           'div',
+-          { style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 'auto' } },
+-          entry.keyUrl ? h(ExtLink, { href: entry.keyUrl }, isChannelEntry(entry) ? t('createChatBot') : t('getKey')) : entry.homepage ? h(ExtLink, { href: entry.homepage, style: { color: C.faint } }, t('docs')) : null,
+-          h('span', { style: { flex: 1 } }),
++          { className: 'dshb-catalog-card-actions' },
++          entry.keyUrl ? h(ExtLink, { href: entry.keyUrl }, isChannelEntry(entry) ? t('createChatBot') : t('getKey')) : entry.homepage ? h(ExtLink, { href: entry.homepage }, t('docs')) : null,
+           h(
+             Btn,
+             { size: 'sm', kind: added ? 'ghost' : 'default', icon: added ? Icon.check(12) : Icon.plus(12), disabled: added || busy, onClick: onAdd, 'data-dsh-bots-add-app': entry.id, style: added ? { color: C.ok, opacity: 1 } : undefined },
+@@ -8584,39 +8672,42 @@
+     function OcuCard({ t, lang, entry, ocu, added, busy, installing, onAdd, onInstall, onRecheck }) {
+       return h(
+         'div',
+-        { className: 'dshb-card', 'data-dsh-bots-template': entry.id, 'data-dsh-bots-ocu': true, style: { display: 'flex', flexDirection: 'column', gap: 10, background: `linear-gradient(135deg, ${tint(C.label, 12)}, ${C.layer1} 60%)`, borderColor: tint(C.label, 35), padding: '14px 16px' } },
++        { className: 'dshb-appcard dshb-catalog-card dshb-catalog-card-capability', 'data-dsh-bots-template': entry.id, 'data-dsh-bots-ocu': true },
+         h(
+           'div',
+-          { style: { display: 'flex', alignItems: 'center', gap: 12 } },
+-          h(AppIcon, { entry, size: 46 }),
++          { className: 'dshb-catalog-card-header' },
++          h(AppIcon, { entry, size: 34 }),
+           h(
+             'div',
+-            { style: { flex: 1, minWidth: 0 } },
++            { className: 'dshb-catalog-card-copy' },
+             h(
+               'div',
+-              { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+-              h('span', { style: { fontWeight: 700, fontSize: 14.5 } }, pick(entry.name, lang)),
+-              h(Badge, { color: C.label }, Icon.star(10), t('featured')),
++              { className: 'dshb-catalog-card-title' },
++              h('span', { className: 'dshb-catalog-card-name' }, pick(entry.name, lang)),
+               ocu ? h(Badge, { color: ocu.installed ? C.ok : C.warn, title: ocu.path }, ocu.installed ? t('ocuInstalled') : t('ocuMissing')) : null,
+-              h('span', { className: 'dshb-mono', style: { fontSize: 11, color: C.faint } }, runtimeLabel(t, entry)),
++              h('span', { className: 'dshb-mono dshb-catalog-card-runtime' }, runtimeLabel(t, entry)),
+             ),
+-            h('div', { style: { fontSize: SMALL, color: C.muted, marginTop: 3, lineHeight: 1.5 } }, `${pick(entry.description, lang)} ${t('ocuBlurb')}`),
+-          ),
+-          h(ExtLink, { href: entry.homepage }, t('docs')),
++            h('div', { className: 'dshb-catalog-card-description' }, `${pick(entry.description, lang)} ${t('ocuBlurb')}`),
++          ),
+           h(
+-            Btn,
+-            { size: 'sm', kind: added ? 'ghost' : 'primary', icon: added ? Icon.check(12) : Icon.plus(12), disabled: added || busy, onClick: onAdd, 'data-dsh-bots-add-app': entry.id, style: added ? { color: C.ok, opacity: 1 } : undefined },
+-            added ? t('added') : t('add'),
++            'div',
++            { className: 'dshb-catalog-card-actions' },
++            h(ExtLink, { href: entry.homepage }, t('docs')),
++            h(
++              Btn,
++              { size: 'sm', kind: added ? 'ghost' : 'primary', icon: added ? Icon.check(12) : Icon.plus(12), disabled: added || busy, onClick: onAdd, 'data-dsh-bots-add-app': entry.id, style: added ? { color: C.ok, opacity: 1 } : undefined },
++              added ? t('added') : t('add'),
++            ),
+           ),
+         ),
+         ocu && !ocu.installed
+           ? h(
+               'div',
+-              { style: { fontSize: SMALL, color: C.muted, padding: '9px 11px', borderRadius: 9, background: C.base, border: `1px solid ${C.border1}`, display: 'flex', flexDirection: 'column', gap: 4 } },
++              { className: 'dshb-catalog-card-setup' },
+               h(
+                 'div',
+-                { style: { display: 'flex', alignItems: 'center', gap: 10 } },
+-                h('div', { style: { fontWeight: 600, color: C.primary, flex: 1 } }, added ? t('ocuAddedNotInstalled') : t('ocuInstallTitle')),
++                { className: 'dshb-catalog-card-setup-header' },
++                h('div', { className: 'dshb-catalog-card-setup-title' }, added ? t('ocuAddedNotInstalled') : t('ocuInstallTitle')),
+                 h(Btn, { size: 'sm', kind: 'ghost', disabled: installing, onClick: onRecheck, 'data-dsh-bots-ocu-recheck': true }, t('ocuRecheck')),
+                 h(Btn, { size: 'sm', kind: 'primary', icon: installing ? h('span', { className: 'dshb-spinner', style: { borderColor: 'rgba(255,255,255,.35)', borderTopColor: '#fff' } }) : Icon.download(12), disabled: installing, onClick: onInstall, 'data-dsh-bots-ocu-install': true }, installing ? t('ocuInstalling') : t('ocuInstallNow')),
+               ),
+@@ -8624,7 +8715,7 @@
+               h('div', null, t('ocuStep3')),
+             )
+           : ocu && ocu.installed && added
+-            ? h('div', { style: { fontSize: SMALL, color: C.muted } }, t('ocuReady', { path: ocu.path }))
++            ? h('div', { className: 'dshb-catalog-card-description' }, t('ocuReady', { path: ocu.path }))
+             : null,
+       );
+     }
+@@ -8642,39 +8733,42 @@
+       const box = (title, actions, ...lines) =>
+         h(
+           'div',
+-          { style: { fontSize: SMALL, color: C.muted, padding: '9px 11px', borderRadius: 9, background: C.base, border: `1px solid ${C.border1}`, display: 'flex', flexDirection: 'column', gap: 4 } },
+-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } }, h('div', { style: { fontWeight: 600, color: C.primary, flex: 1 } }, title), actions),
++          { className: 'dshb-catalog-card-setup' },
++          h('div', { className: 'dshb-catalog-card-setup-header' }, h('div', { className: 'dshb-catalog-card-setup-title' }, title), actions),
+           lines.map((line, i) => h('div', { key: i }, line)),
+         );
+       const pkg = h('code', { className: 'dshb-mono' }, str(images.package));
+       return h(
+         'div',
+-        { className: 'dshb-card', 'data-dsh-bots-template': images.id, 'data-dsh-bots-images': state, style: { display: 'flex', flexDirection: 'column', gap: 10, background: `linear-gradient(135deg, ${tint(C.label, 12)}, ${C.layer1} 60%)`, borderColor: tint(C.label, 35), padding: '14px 16px' } },
++        { className: 'dshb-appcard dshb-catalog-card dshb-catalog-card-capability', 'data-dsh-bots-template': images.id, 'data-dsh-bots-images': state },
+         h(
+           'div',
+-          { style: { display: 'flex', alignItems: 'center', gap: 12 } },
+-          h(AppIcon, { entry: images, size: 46 }),
++          { className: 'dshb-catalog-card-header' },
++          h(AppIcon, { entry: images, size: 34 }),
+           h(
+             'div',
+-            { style: { flex: 1, minWidth: 0 } },
++            { className: 'dshb-catalog-card-copy' },
+             h(
+               'div',
+-              { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+-              h('span', { style: { fontWeight: 700, fontSize: 14.5 } }, pick(images.name, lang)),
+-              h(Badge, { color: C.label }, Icon.star(10), t('featured')),
++              { className: 'dshb-catalog-card-title' },
++              h('span', { className: 'dshb-catalog-card-name' }, pick(images.name, lang)),
+               h(Badge, { color: badge[0], title: images.version ? `${str(images.package)} ${images.version}` : str(images.package) }, t(badge[1])),
+-              h('span', { className: 'dshb-mono', style: { fontSize: 11, color: C.faint } }, runtimeLabel(t, images)),
++              h('span', { className: 'dshb-mono dshb-catalog-card-runtime' }, runtimeLabel(t, images)),
+             ),
+-            h('div', { style: { fontSize: SMALL, color: C.muted, marginTop: 3, lineHeight: 1.5 } }, `${pick(images.description, lang)} ${t('imagesBlurb')}`),
++            h('div', { className: 'dshb-catalog-card-description' }, `${pick(images.description, lang)} ${t('imagesBlurb')}`),
+           ),
+-          h(ExtLink, { href: images.homepage }, t('docs')),
+-          state === 'ready'
+-            ? h(
+-                Btn,
+-                { size: 'sm', kind: on ? 'ghost' : 'primary', icon: on ? Icon.check(12) : Icon.plus(12), disabled: on || busy, onClick: onAdd, 'data-dsh-bots-add-app': images.id, style: on ? { color: C.ok, opacity: 1 } : undefined },
+-                on ? t('added') : t('add'),
+-              )
+-            : null,
++          h(
++            'div',
++            { className: 'dshb-catalog-card-actions' },
++            h(ExtLink, { href: images.homepage }, t('docs')),
++            state === 'ready'
++              ? h(
++                  Btn,
++                  { size: 'sm', kind: on ? 'ghost' : 'primary', icon: on ? Icon.check(12) : Icon.plus(12), disabled: on || busy, onClick: onAdd, 'data-dsh-bots-add-app': images.id, style: on ? { color: C.ok, opacity: 1 } : undefined },
++                  on ? t('added') : t('add'),
++                )
++              : null,
++          ),
+         ),
+         state === 'missing'
+           ? images.canInstall
+@@ -8696,7 +8790,7 @@
+               )
+             : state === 'restart'
+               ? box(t('imagesRestartTitle'), recheck, t('imagesSetUp'))
+-              : h('div', { style: { fontSize: SMALL, color: C.muted } }, t(on ? 'imagesReady' : 'imagesReadyOff')),
++              : h('div', { className: 'dshb-catalog-card-description' }, t(on ? 'imagesReady' : 'imagesReadyOff')),
+       );
+     }
+ 
+@@ -12284,10 +12378,19 @@
+         // apps
+         appsNote: 'Changes apply the next time the bot’s conversation starts.',
+         mcpMissing: 'This DSH has no MCP support, so apps cannot run yet.',
+-        installedApps: 'Installed apps ({n})',
+-        noApps: 'No apps yet. Add one from the gallery below.',
+-        appGallery: 'App gallery',
+-        appGalleryHint: '{n} apps. Most are MCP servers whose tools appear to this bot only; chat apps (Feishu / Lark, Telegram, Slack, Discord) let you message the team from your phone.',
++        installedApps: 'Added apps ({n})',
++        noApps: 'No apps added. Find one in the directory below.',
++        appGallery: 'App directory',
++        appGalleryHint: '{n} apps · MCP tools are scoped to this Bot',
++        appHostTools: 'Host tools',
++        appEnabledState: 'Enabled',
++        appEnableControl: 'Enable {name}',
++        appChannelControl: 'Channel details for {name}',
++        appDisabledState: 'Off',
++        appChannelDetails: 'Channel details',
++        appChannelConnected: 'Connected',
++        appChannelConnecting: 'Connecting',
++        appChannelError: 'Disconnected',
+         noTemplates: 'No templates.',
+         featured: 'Featured',
+         allApps: 'All',
+@@ -13526,10 +13629,19 @@
+         inDay: '{n} 天后',
+         appsNote: '修改会在这个 Bot 的会话下次启动时生效。',
+         mcpMissing: '当前 DSH 不支持 MCP，应用暂时无法运行。',
+-        installedApps: '已安装的应用（{n}）',
+-        noApps: '还没有应用。从下方的应用库添加一个。',
+-        appGallery: '应用库',
+-        appGalleryHint: '共 {n} 个应用。大多是 MCP 服务器，工具只对这个 Bot 可见；聊天应用（飞书、Telegram、Slack、Discord）让你用手机给团队发消息。',
++        installedApps: '已添加的应用（{n}）',
++        noApps: '还没有添加应用，可在下方目录选择。',
++        appGallery: '应用目录',
++        appGalleryHint: '{n} 个应用 · MCP 工具对当前 Bot 生效',
++        appHostTools: '本机工具',
++        appEnabledState: '已启用',
++        appEnableControl: '启用 {name}',
++        appChannelControl: '查看 {name} 的渠道详情',
++        appDisabledState: '已停用',
++        appChannelDetails: '渠道详情',
++        appChannelConnected: '已连接',
++        appChannelConnecting: '连接中',
++        appChannelError: '未连接',
+         noTemplates: '没有模板。',
+         featured: '推荐',
+         allApps: '全部',

@@ -1,0 +1,332 @@
+--- a/client.js
++++ b/client.js
+@@ -24,6 +24,7 @@
+     const BOTS_VERSION = '0.21.0+local.roles.13';
+     /** The version and GitHub link at the foot of the rail, from the shared update block once apply(ctx) has run. */
+     let About = null;
++    let replyFileService = null;
+     /** How close to a new topic Harness closing the panel counts as caused by it (it archived the conversation behind). */
+     const ROTATE_WINDOW_MS = 3000;
+     const R = '/__dsh_bots/';
+@@ -840,6 +841,15 @@
+ .dshb-reply [data-dsh-bots-md] p{margin:0 0 9px}
+ .dshb-reply [data-dsh-bots-md] :is(ul,ol){margin:0 0 9px}
+ .dshb-reply [data-dsh-bots-md] li{margin:3px 0}
++.dshb-reply-resources{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:2px 0;padding:0;min-width:0}
++.dshb-reply-resource{display:flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0;max-width:100%}
++.dshb-reply-resource-chip{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-width:0;min-height:28px;padding:3px 8px;border:1px solid var(--bots-rule, ${C.border1});border-radius:7px;background:${C.layer1};color:${C.muted};font:inherit;font-size:${TINY};text-decoration:none;text-align:start}
++:is(a,button).dshb-reply-resource-chip{color:${C.primary};cursor:pointer}
++:is(a,button).dshb-reply-resource-chip:hover:not(:disabled){border-color:var(--bots-field-rule, ${C.border});background:var(--bots-hover, ${C.hover})}
++.dshb-reply-resource-chip:focus-visible{outline:2px solid var(--bots-focus, ${C.label});outline-offset:1px}
++.dshb-reply-resource-chip:disabled{cursor:wait}
++.dshb-reply-resource-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
++.dshb-reply-resource-status{font-size:${TINY};color:${C.muted}}
+ .dshb-worker-task-link{display:inline-flex;align-self:flex-start;align-items:center;flex-wrap:wrap;gap:3px 6px;max-width:100%;min-height:28px;padding:3px 6px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--bots-muted, ${C.muted});font:inherit;font-size:${TINY};text-align:start;cursor:pointer}
+ .dshb-worker-task-link:hover{background:var(--bots-hover, ${C.hover});color:${C.primary}}
+ .dshb-worker-task-link:focus-visible{outline:2px solid var(--bots-focus, ${C.label});outline-offset:1px}
+@@ -1983,6 +1993,7 @@
+       const choices = m.notSent === true && Array.isArray(m.choices) ? m.choices.filter(isChatThread) : [];
+       // A teammate answering you itself, in this chat (the bot that did a task): its own face and name, the task.
+       const worker = m.kind === 'reply' && m.from !== botId && from.kind === 'bot' && Boolean(ticketId);
++      const resultLinks = m.kind === 'reply' && !m.error ? replyResultLinks(m.text, report === 'done') : [];
+       // A bot speaking to you reads like the main conversation: no box, full-strength text.
+       return h(
+         'div',
+@@ -2027,7 +2038,8 @@
+                 t('notSentChats', { chats: choices.map((k) => threadName(t, k, names)).join(t('listSep')) }),
+               )
+             : null,
+-          h(LinkCards, { t, text: m.text }),
++          m.kind === 'reply' ? h(ReplyResourcesForMessage, { t, m, bot: from.bot, links: resultLinks }) : null,
++          h(LinkCards, { t, text: m.text, except: resultLinks.map((link) => link.href) }),
+           worker && !grouped ? h(TaskCard, { t, id: ticketId, botId: m.from, workerReply: { report, laterCompletion, failed: Boolean(m.error) } }) : null,
+         ),
+       );
+@@ -2065,9 +2077,9 @@
+      * single link, compact ones for two or three. Links that resolve to the same preview
+      * (two pages of one site sharing a title and picture) show it once.
+      */
+-    function LinkCards({ t, text, align = 'flex-start' }) {
++    function LinkCards({ t, text, align = 'flex-start', except = [] }) {
+       const all = linksIn(text);
+-      const links = all.length > MAX_CARDS ? [] : all;
++      const links = all.length > MAX_CARDS ? [] : all.filter((href) => !except.includes(href));
+       const cards = [useUnfurl(links[0] ?? ''), useUnfurl(links[1] ?? ''), useUnfurl(links[2] ?? '')];
+       if (!links.length) return null;
+       const seen = new Set();
+@@ -2079,7 +2091,7 @@
+         seen.add(key);
+         return true;
+       });
+-      return h('div', { 'data-dsh-bots-cards': shown.length, style: { display: 'flex', flexDirection: 'column', gap: 8, alignItems: align, width: '100%', minWidth: 0 } }, shown.map((u) => h(LinkCard, { key: u, t, url: u, compact: links.length > 1 })));
++      return h('div', { 'data-dsh-bots-cards': shown.length, style: { display: 'flex', flexDirection: 'column', gap: 8, alignItems: align, width: '100%', minWidth: 0 } }, shown.map((u) => h(LinkCard, { key: u, t, url: u, compact: all.length > 1 })));
+     }
+ 
+     // --- Markdown -------------------------------------------------------------------------
+@@ -2132,7 +2144,40 @@
+         }
+       }
+       return out;
++    }
++    const RESULT_FILE = /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|od[stp]|txt|md|json|zip|tar\.gz|html?|png|jpe?g|webp|svg|mp[34]|wav)(?:$)/i;
++    const RESULT_LABEL = /下载|交付|报告|文档|表格|附件|成品|产物|成果|文件|缺陷单|工单|验收|证据|合并请求|\b(?:download|deliverable|report|document|spreadsheet|slides?|attachment|artifact|result|file|ticket|issue|evidence|acceptance|PR|pull request|merge request)\b/i;
++    const replyLinkText = (text) => str(text).replace(/~~~[\s\S]*?(?:~~~|$)|```[\s\S]*?(?:```|$)|`[^`\n]*`/g, ' ');
++    const replyNamedLinks = (text) => Array.from(text.matchAll(/(?<!!)\[([^\]\n]+)\]\((?:<([^>\r\n]+)>|([^\s)]+))(?:\s+"[^"]*")?\)/g), (m) => ({ label: m[1].trim(), target: m[2] ?? m[3] }));
++
++    /** Promote only recognizable file URLs or named results in a completed report. */
++    function replyResultLinks(text, completed) {
++      const plain = replyLinkText(text);
++      const urls = linksIn(plain);
++      const labels = new Map();
++      for (const { label, target } of replyNamedLinks(plain)) {
++        const [href] = linksIn(target);
++        if (href && !labels.has(href)) labels.set(href, label);
++      }
++      return urls.flatMap((href) => {
++        const url = new URL(href);
++        if (url.username || url.password) return [];
++        const label = labels.get(href);
++        const tail = url.pathname.split('/').pop() ?? '';
++        let filename = tail;
++        try {
++          filename = decodeURIComponent(tail);
++        } catch {
++          // Preserve the spelling from the URL if it is not a UTF-8 escape.
++        }
++        const numberedTicket = /^#\d+$/.test(label ?? '') &&
++          ((url.hostname === 'project.feishu.cn' && /\/detail\/\d+\/?$/.test(url.pathname)) ||
++            (url.hostname === 'github.com' && /\/(issues|pull)\/\d+\/?$/.test(url.pathname)));
++        if (!RESULT_FILE.test(filename) && !(completed && label && (RESULT_LABEL.test(label) || numberedTicket))) return [];
++        return [{ href, label: label || filename || url.hostname }];
++      });
+     }
++
+     const safeHref = (u) => {
+       try {
+         const p = new URL(u, 'http://x/').protocol;
+@@ -5570,8 +5615,197 @@
+         { style: { display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: align, minWidth: 0 } },
+         files.map((f) => h('span', { key: f.path || f.name, className: 'dshb-fileref', 'data-dsh-bots-msg-file': f.name, title: str(f.path) || f.name }, h('span', { style: { display: 'inline-flex', flex: 'none', color: C.muted } }, Icon.file(12)), h('span', { className: 'dshb-fileref-name' }, baseName(f.name)))),
+       );
++    }
++
++    /** A local reply must be tied to its worker's loaded ticket or its known panel conversation. */
++    function replyFileSession(m, bot) {
++      if (!bot?.id) return '';
++      const ticketId = messageTicket(m);
++      if (ticketId) {
++        const ticket = store.tickets.get(ticketId)?.view;
++        return ticket?.id === ticketId && ticket.botId === bot.id ? str(ticket.sessionId) : '';
++      }
++      const sessionId = str(bot.sessionId);
++      if (!sessionId) return '';
++      const home = `panel:${sessionId.replace(/%/g, '%25').replace(/:/g, '%3A')}`;
++      const thread = str(m.thread);
++      const child = thread.startsWith(`${home}:`) && /^[^:]+$/.test(thread.slice(home.length + 1));
++      return thread === home || child ? sessionId : '';
+     }
+ 
++    function replyWorkspaceRoot(sessionId) {
++      if (!sessionId || !replyFileService) return null;
++      const sessions = replyFileService('sessions')?.list?.getSnapshot?.()?.byId;
++      if (!sessions || !Object.hasOwn(sessions, sessionId)) return null;
++      const rawRoot = str(sessions[sessionId]?.cwd);
++      const windows = /^[A-Za-z]:[\\/]/.test(rawRoot);
++      const normalize = (path) => (windows ? path.replace(/\\/g, '/') : path);
++      const root = normalize(rawRoot).replace(/\/+$/, '');
++      return /^\/(?!\/).+/.test(root) || /^[A-Za-z]:\/.+/.test(root) ? { root, normalize } : null;
++    }
++
++    const replyPathParts = (name) => {
++      const segments = name.split('/');
++      return segments.every((part) => part && !part.startsWith('.') && !/[:\\\x00-\x1f\x7f]/.test(part)) ? segments : null;
++    };
++    const REPLY_ABSOLUTE_FILE = /^(?:\/(?!\/)|[A-Za-z]:[\\/])/;
++
++    function replyFileRefs(m, sessionId) {
++      const files = filesOf(m);
++      const workspace = replyWorkspaceRoot(sessionId);
++      if (m.error || !workspace) return files;
++      const seen = new Set(files.map((file) => workspace.normalize(str(file.path))));
++      const refs = [...files];
++      // Worker reports usually persist Markdown, not file refs. Admit only an explicitly named
++      // local target under the known session root. The existing host stat confirms it at click time.
++      for (const { label, target } of replyNamedLinks(replyLinkText(m.text))) {
++        if (!label || !REPLY_ABSOLUTE_FILE.test(target)) continue;
++        let path;
++        try {
++          path = workspace.normalize(decodeURIComponent(target));
++        } catch {
++          continue;
++        }
++        if (!path.startsWith(`${workspace.root}/`) || seen.has(path)) continue;
++        const name = path.slice(workspace.root.length + 1);
++        if (!replyPathParts(name)) continue;
++        refs.push({ name, path });
++        seen.add(path);
++      }
++      return refs;
++    }
++
++    /** A worker's own chat may show a new result before any task card has loaded its session. */
++    function ReplyResourcesForMessage({ t, m, bot, links }) {
++      const ticketId = messageTicket(m);
++      const sessionId = replyFileSession(m, bot);
++      const missingTicket = Boolean(ticketId && bot?.id && !m.error && !store.tickets.get(ticketId)?.view);
++      const files = replyFileRefs(m, sessionId);
++      const needsTicket = missingTicket && (files.length > 0 || replyNamedLinks(replyLinkText(m.text)).some(({ label, target }) => label && REPLY_ABSOLUTE_FILE.test(target)));
++      useEffect(() => {
++        if (needsTicket) void loadTicket(ticketId);
++      }, [needsTicket, ticketId]);
++      return h(ReplyResources, { t, links, files, sessionId });
++    }
++
++    function replyFilePreview(file, sessionId) {
++      const workspace = replyWorkspaceRoot(sessionId);
++      if (!workspace) return null;
++      const { root, normalize } = workspace;
++      const relative = normalize(str(file.name));
++      const segments = replyPathParts(relative);
++      const path = `${root}/${relative}`;
++      if (!segments || normalize(str(file.path)) !== path) return null;
++      const address = `dsh-resource://file/session/${encodeURIComponent(sessionId)}/${segments.map(encodeURIComponent).join('/')}`;
++      const sidebar = replyFileService('sidebarRight');
++      const tabs = replyFileService('sidebarRightTabs');
++      const workspaceFiles = replyFileService('remote')?.workspaceFiles;
++      const navigation = replyFileService('uiWorkspace');
++      if (typeof sidebar?.openResource !== 'function' || typeof sidebar.mounted?.getSnapshot !== 'function'
++        || !tabs?.candidates?.(address)?.length || typeof workspaceFiles?.stat !== 'function'
++        || (sidebar.mounted.getSnapshot() !== sessionId && typeof navigation?.openSession !== 'function')) return null;
++      return { path, relative, normalize, address, sidebar, workspaceFiles, navigation };
++    }
++
++    const activeReplyPanel = () => replyFileService?.('layout')?.panelInfo?.getSnapshot?.()?.activePanelId;
++
++    /** Wait for the exact conversation's sidebar store, without opening over another selection. */
++    async function openMountedReplyFile(file, sessionId, path) {
++      const deadline = Date.now() + 1500;
++      do {
++        const current = replyFilePreview(file, sessionId);
++        const mounted = current?.sidebar.mounted.getSnapshot();
++        if (current?.path !== path || activeReplyPanel() != null || (mounted && mounted !== sessionId)) return false;
++        if (mounted === sessionId) {
++          try {
++            current.sidebar.openResource(current.address);
++            return true;
++          } catch (error) {
++            if (error?.message !== 'sidebarRight: no session surface is mounted') throw error;
++          }
++        }
++        await new Promise((resolve) => setTimeout(resolve, 40));
++      } while (Date.now() < deadline);
++      return false;
++    }
++
++    function ReplyFileResource({ t, file, sessionId }) {
++      const [state, setState] = useState('');
++      const pending = useRef(null);
++      useEffect(() => () => pending.current?.abort(), []);
++      const name = str(file.name).split(/[\\/]/).at(-1);
++      if (!name) return null;
++      const preview = replyFilePreview(file, sessionId);
++      const openFile = async () => {
++        const request = new AbortController();
++        pending.current?.abort();
++        pending.current = request;
++        setState('opening');
++        const startingPanel = activeReplyPanel();
++        const startingSession = preview.sidebar.mounted.getSnapshot();
++        try {
++          // Stat rejects a symlink at the target. Check the canonical path as well, in case
++          // a parent directory was replaced by a symlink after the message was created.
++          const result = await preview.workspaceFiles.stat(sessionId, preview.relative, AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]));
++          if (request.signal.aborted) return;
++          const confirmed = replyFilePreview(file, sessionId);
++          if (confirmed?.path !== preview.path || !result?.ok || preview.normalize(str(result.value?.absolutePath)) !== preview.path) {
++            setState('failed');
++            return;
++          }
++          if (activeReplyPanel() !== startingPanel || confirmed.sidebar.mounted.getSnapshot() !== startingSession) {
++            setState('');
++            return;
++          }
++          // A global panel has no mounted conversation sidebar. Reveal the owning session
++          // through the same public navigation used by Open conversation, then open the file there.
++          if (startingSession !== sessionId) {
++            pending.current = null;
++            confirmed.navigation.openSession(sessionId);
++          }
++          setState((await openMountedReplyFile(file, sessionId, preview.path)) ? '' : 'failed');
++        } catch {
++          if (!request.signal.aborted) setState('failed');
++        } finally {
++          if (pending.current === request) pending.current = null;
++        }
++      };
++      return h(
++        'li',
++        { className: 'dshb-reply-resource', 'data-dsh-bots-reply-file': true },
++        h(
++          preview ? 'button' : 'span',
++          {
++            className: 'dshb-reply-resource-chip',
++            title: name,
++            ...(preview ? { type: 'button', disabled: state === 'opening', onClick: openFile, 'aria-label': t('replyPreviewFile', { name }) } : {}),
++          },
++          Icon.file(13),
++          h('span', { className: 'dshb-reply-resource-name' }, name),
++        ),
++        state === 'failed' ? h('span', { role: 'status', className: 'dshb-reply-resource-status' }, t('replyPreviewUnavailable')) : null,
++      );
++    }
++
++    function ReplyResources({ t, links, files, sessionId }) {
++      if (!links.length && !files.length) return null;
++      return h(
++        'ul',
++        { className: 'dshb-reply-resources', 'data-dsh-bots-reply-resources': true, 'aria-label': t('replyResources') },
++        links.map(({ href, label }) => h(
++          'li',
++          { key: href, className: 'dshb-reply-resource', 'data-dsh-bots-reply-link': true },
++          h(
++            'a',
++            { className: 'dshb-reply-resource-chip', href, target: '_blank', rel: 'noreferrer noopener', title: label },
++            h('span', { className: 'dshb-reply-resource-name' }, label),
++            Icon.open(12),
++          ),
++        )),
++        files.map((file, i) => h(ReplyFileResource, { key: file.path || `${file.name}:${i}`, t, file, sessionId })),
++      );
++    }
++
+     /** What is attached to a message being written: a thumbnail per image (uploading, stored or refused) and a chip per referenced file, each with a remove button. */
+     function AttachStrip({ t, att }) {
+       if (!att.list.length && !att.files.length) return null;
+@@ -10408,6 +10642,9 @@
+         attachFile: 'Reference a file',
+         removeFile: 'Remove this file',
+         filesMax: 'A message references at most {n} files',
++        replyResources: 'Related links and files',
++        replyPreviewFile: 'Preview {name}',
++        replyPreviewUnavailable: 'This file could not be opened',
+         filePickerSearch: 'Search by file name, or paste a full path',
+         filePickerFolder: 'Another folder…',
+         filePickerHome: 'Back to this conversation’s folder',
+@@ -11593,6 +11830,9 @@
+         attachFile: '引用文件',
+         removeFile: '移除这个文件',
+         filesMax: '一条消息最多引用 {n} 个文件',
++        replyResources: '相关链接和文件',
++        replyPreviewFile: '预览 {name}',
++        replyPreviewUnavailable: '无法打开此文件',
+         filePickerSearch: '按文件名搜索，或粘贴完整路径',
+         filePickerFolder: '换个文件夹…',
+         filePickerHome: '回到这个会话的文件夹',
+@@ -13354,6 +13594,7 @@
+             return undefined;
+           }
+         };
++        replyFileService = service;
+         const openPanel = () => {
+           try {
+             const layout = service('layout');

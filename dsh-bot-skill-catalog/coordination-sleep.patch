@@ -1,0 +1,777 @@
+--- a/index.js
++++ b/index.js
+@@ -130,7 +130,7 @@
+  * Relays about a ticket, by the kind in their message id (`bots:<kind>:<ticketId>:…`). These are
+  * inputs of the requester's turn: the ticket's origin Thread joins it (replies to the person go there).
+  */
+-const RELAY_KINDS = new Set(['report', 'failed', 'stalled']);
++const RELAY_KINDS = new Set(['report', 'failed', 'stalled', 'settled', 'action']);
+ /** When queued tickets are first launched after the plugin starts (Harness services settle first); working ones get their recovery notes then. */
+ const STARTUP_PUMP_MS = 3000;
+ /** Events read from the end of a Session's stored log for its delivered message ids, and the largest log read at all. */
+@@ -1331,7 +1331,12 @@
+    * `holdNote`).
+    * @returns {{message: object, mode: string, skipped: boolean, dropped?: true, held?: true}}
+    */
+-  async function sendTo(agent, { content: blocks, source, mode = 'followup', key, canDeliver }) {
++  async function confirmSessionSaved(agent) {
++    const sessions = service(ctx, 'sessions');
++    if (typeof sessions?.flush !== 'function') throw new Error('the session journal is unavailable');
++    await sessions.flush(agent.session);
++  }
++  async function sendTo(agent, { content: blocks, source, mode = 'followup', key, canDeliver, confirmSaved = false }) {
+     // Providers that take a message as one string join its blocks with nothing in between:
+     // a header block ends its line itself, so the text under it starts on a new one.
+     const content = blocks.map((b, i) => (i < blocks.length - 1 && b?.type === 'text' && !b.text.endsWith('\n') ? { ...b, text: `${b.text}\n` } : b));
+@@ -1340,7 +1345,10 @@
+     if (mode === 'inject' && typeof agent.inject !== 'function') return { message, mode, skipped: true, dropped: true };
+     if (key) await loadHistory(agent.session?.id);
+     if (canDeliver && !canDeliver()) return { message, mode, skipped: true, dropped: true };
+-    if (key && holds(agent, message.id)) return { message, mode, skipped: true };
++    if (key && holds(agent, message.id)) {
++      if (confirmSaved) await confirmSessionSaved(agent);
++      return { message, mode, skipped: true };
++    }
+     const how = mode === 'inject' ? 'inject' : mode !== 'followup' && typeof agent.steer === 'function' ? 'steer' : 'followup';
+     if (how === 'inject' && agent.status === 'running') {
+       holdNote(agent, message);
+@@ -1349,7 +1357,8 @@
+     }
+     agent[how](message);
+     if (key) noteDelivered(agent.session?.id, message.id);
+-    await flush(agent);
++    if (confirmSaved) await confirmSessionSaved(agent);
++    else await flush(agent);
+     return { message, mode: how, skipped: false };
+   }
+   /**
+@@ -2496,12 +2505,12 @@
+   };
+   /** Drop a need: its open tasks stop, and it shows as dropped. */
+   function dropNeed(n, by) {
+-    for (const t of needTasks(n)) if (!t.ended) endTicket(t, { by: by === 'user' ? 'user' : 'requester', outcome: 'stopped' });
++    for (const t of needTasks(n)) if (!t.ended) endTicket(t, { by: by === 'user' ? 'user' : 'requester', outcome: 'stopped', wakeRequester: false });
+     return needs.close(n.id, { by });
+   }
+   /** Mark a need done by hand (Bots 0.12): its open tasks are closed as done, and it shows as done. */
+   function finishNeed(n, by) {
+-    for (const t of needTasks(n)) if (!t.ended) endTicket(t, { by: by === 'user' ? 'user' : 'requester', outcome: 'done' });
++    for (const t of needTasks(n)) if (!t.ended) endTicket(t, { by: by === 'user' ? 'user' : 'requester', outcome: 'done', wakeRequester: false });
+     return needs.close(n.id, { by, outcome: 'done' });
+   }
+   /** Where a need was asked, from the task that serves it. */
+@@ -2683,7 +2692,9 @@
+       slots.release(t.id);
+       // Stopped while it was starting: it stays as the person left it.
+       if (tickets.get(t.id)?.ended) return false;
+-      const failed = tickets.end(t.id, { by: 'system', outcome: 'failed', error: `did not start: ${reason}` });
++      const failureNotice = record => ({ key: `failed:${record.id}:${record.ended.at}`, text: `[Failed] Task ${record.id} (${handleOf(record.botId)}: ${record.title}) could not start: ${reason}` });
++      const failed = tickets.end(t.id, { by: 'system', outcome: 'failed', error: `did not start: ${reason}`,
++        notice: t.wakeRequesterOnEnd && !quietFailures.has(t.id) ? failureNotice : undefined });
+       if (failed && !quietFailures.has(t.id)) void notifyRequester(failed, `[Failed] Task ${t.id} (${handleOf(t.botId)}: ${t.title}) could not start: ${reason}`, { key: `failed:${t.id}:${failed.ended.at}` });
+       return false;
+     }
+@@ -2725,11 +2736,13 @@
+           } else {
+             agent = await ticketAgent(cur);
+           }
++          if (!agent && next.managedWake) break;
+           if (agent) {
+-            const sent = await sendTo(agent, { content: next.content, source: next.source, mode: 'steer', key: next.key, canDeliver });
++            const sent = await sendTo(agent, { content: next.content, source: next.source, mode: 'steer', key: next.key, canDeliver, confirmSaved: !!next.managedWake });
++            if (sent.dropped && next.managedWake) break;
+             tookMessage ||= !sent.dropped;
+           }
+-        }
++        } else if (next.managedWake) break;
+         // A second report can arrive during the async send. Remove only the delivered item.
+         const rest = parkedOf(tickets.get(cur.id)).filter(m => m.key !== next.key);
+         tickets.patch(cur.id, { parked: rest.length ? rest : undefined });
+@@ -2737,7 +2750,7 @@
+     } catch (error) {
+       ctx.logger?.warn?.(`bots: messages for task ${t.id} wait for the next try: ${error?.message ?? error}`);
+     } finally {
+-      if (!alreadyHeld && !tookMessage) slots.release(t.id);
++      if (!alreadyHeld && !tookMessage && agentStatusOf(t.sessionId) !== 'running') slots.release(t.id);
+       else if (tookMessage) void ticketIdle(t, agents()?.get?.(t.sessionId)).catch(error => ctx.logger?.warn?.(`bots: idle task: ${error?.message ?? error}`));
+     }
+   }
+@@ -2772,7 +2785,7 @@
+           const waiting = parkedOf(t);
+           if (t.startedAt && waiting.length === 0) continue;
+           if (!t.startedAt && !store.get(t.botId)) {
+-            tickets.end(t.id, { by: 'system', outcome: 'stopped', error: 'the bot was removed' });
++            endTicket(t, { by: 'system', outcome: 'stopped', error: 'the bot was removed' });
+             continue;
+           }
+           const human = waiting.some((m) => m.human);
+@@ -2822,28 +2835,90 @@
+     return (await resolveId(r.sessionId)) ?? (bot ? agentOf(bot) : null);
+   }
+ 
++  // Auto-parked home conversations have no worker ticket to hold an incoming report. Keep it on
++  // the child until the original home has accepted it, including across a restart or temporary offline state.
++  const homeDeliveries = new Map();
++  function deliverHomeNotice(t, message, mode = 'steer') {
++    const sid = t.requester.sessionId;
++    const deliveryId = JSON.stringify([sid, message.key]);
++    if (homeDeliveries.has(deliveryId)) return homeDeliveries.get(deliveryId);
++    const deliver = async () => {
++      const stillOwns = () => t.requester.sessionId === sid && isHomeOf(store.get(t.requester.botId), sid) &&
++        !service(ctx, 'workspaceRegistry')?.archivedSessionIds?.includes(sid);
++      if (!stillOwns()) return false;
++      const agent = (await service(ctx, 'sessionController')?.resolveAgent?.(sid))?.agent;
++      if (!agent || agent.session.id !== sid || !stillOwns()) return false;
++      const sent = await sendTo(agent, { ...message, mode, canDeliver: stillOwns, confirmSaved: mode === 'steer' });
++      if (sent.dropped) return false;
++      acknowledgeNotice(t, message.key);
++      return true;
++    };
++    const delivery = deliver().finally(() => homeDeliveries.delete(deliveryId));
++    homeDeliveries.set(deliveryId, delivery);
++    return delivery;
++  }
++
++  function acknowledgeNotice(t, key) {
++    if (!t.requesterNotices?.some(item => item.key === key)) return;
++    const rest = t.requesterNotices.filter(item => item.key !== key);
++    tickets.patch(t.id, { requesterNotices: rest.length ? rest : undefined });
++  }
++
++  async function recoverRequesterNotices() {
++    for (const t of tickets.list()) {
++      for (const notice of t.requesterNotices ?? []) {
++        try {
++          if (!tickets.flush()) return;
++          if (notice.directPanel) {
++            // A crash may have committed the result but not the visible row used by the channel bridge.
++            if (!verifiedDirectHandoff(t) || t.origin?.threadKey !== notice.directPanel.thread ||
++                (t.showIn && t.showIn !== notice.directPanel.thread)) continue;
++            showReport(t, notice.directPanel.report, notice.directPanel.rowId);
++          }
++          await notifyRequester(t, notice.text, notice);
++        } catch (error) {
++          ctx.logger?.warn?.(`bots: notice for original requester of ${t.id} is still pending: ${error?.message ?? error}`);
++        }
++      }
++    }
++  }
++
+   /** A notice for the requester's Session (steered; `inject` for one that need not wake it). */
+   async function notifyRequester(t, text, { key, mode = 'steer', blocks = [] } = {}) {
+     try {
+       const message = { content: [{ type: 'text', text }, ...blocks], source: { kind: 'agent-message', form: 'relay', ...(t.sessionId ? { senderSessionId: t.sessionId } : {}) }, key };
+       if (mode === 'steer' && t.requester?.ticketId) {
+         const parent = tickets.get(t.requester.ticketId);
+-        if (!parent?.startedAt || parent.ended || parent.archivedAt || !parent.sessionId ||
++        if (!parent || parent.ended) {
++          if (parent?.ended) acknowledgeNotice(t, key);
++          return false;
++        }
++        if (!parent.startedAt || parent.archivedAt || !parent.sessionId ||
++            (t.wakeRequesterOnEnd && parent.sessionId !== t.requester.sessionId) ||
+             service(ctx, 'workspaceRegistry')?.archivedSessionIds?.includes(parent.sessionId) ||
+             (blocks.length && parent.sessionId !== t.requester.sessionId)) return false;
+         // Persist before waking: a child may finish while all workers are occupied.
+         // A replay after an interrupted send uses the same message key.
+         const parked = parkedOf(parent);
+         if (!parked.some(item => item.key === key)) {
+-          tickets.patch(parent.id, { parked: [...parked, { ...message, at: nowMs(), relaySessionId: parent.sessionId }] });
++          tickets.patch(parent.id, { parked: [...parked, { ...message, at: nowMs(), relaySessionId: parent.sessionId, ...(t.wakeRequesterOnEnd ? { managedWake: true } : {}) }] });
+         }
++        if (t.wakeRequesterOnEnd && !tickets.flush()) return false;
++        acknowledgeNotice(t, key);
+         await scheduleParked(parent);
+         return true;
+       }
++      if (t.wakeRequesterOnEnd && t.requester?.kind === 'session' && !t.requester.ticketId) {
++        if (mode === 'steer' && !key.startsWith('remind:') && !t.requesterNotices?.some(item => item.key === key)) {
++          tickets.patch(t.id, { requesterNotices: [...(t.requesterNotices ?? []), { key, text, blocks }] });
++        }
++        if (mode === 'steer' && !tickets.flush()) return false;
++        return await deliverHomeNotice(t, message, mode);
++      }
+       const agent = await requesterAgent(t);
+       if (!agent || (blocks.length && agent.session.id !== t.requester.sessionId)) return false;
+-      await sendTo(agent, { ...message, mode });
+-      return true;
++      const sent = await sendTo(agent, { ...message, mode });
++      return !sent.dropped;
+     } catch (error) {
+       ctx.logger?.warn?.(`bots: a notice about task ${t.id} did not reach its requester: ${error?.message ?? error}`);
+       return false;
+@@ -3019,6 +3094,20 @@
+     return tickets.get(t.id) ?? t;
+   }
+ 
++  // A direct panel row is also a WeChat bridge input only when the bridge attests the same binding.
++  function verifiedDirectHandoff(t) {
++    const origin = parseThreadKey(t.origin?.threadKey);
++    if (!t.wakeRequesterOnEnd || !reportsGoDirect(t) || !/^weixin:/.test(t.mediaScope ?? '') ||
++        t.origin.via || origin?.kind !== 'panel' || origin.sessionId !== t.requester?.sessionId ||
++        (t.showIn && t.showIn !== t.origin.threadKey)) return false;
++    try {
++      return service(ctx, 'botMediaOrigins')?.forTicket?.(t.id) === t.mediaScope;
++    } catch (error) {
++      ctx.logger?.warn?.(`bots: could not verify the channel binding for task ${t.id}: ${error?.message ?? error}`);
++      return false;
++    }
++  }
++
+   /** A worker reports on its ticket. `progress` is only recorded; the rest reach the requester. */
+   async function reportTicket(t, status, text, media) {
+     if (!REPORT_STATUSES.includes(status)) throw new Error('a report to whoever asked needs a status: progress, done, blocked or question');
+@@ -3031,20 +3120,42 @@
+     const waits = status === 'done' && wasOpen && personWaits(t);
+     const kept = media ? { ...imageIdsOf(media.images), ...filesOf(media.files),
+       ...(media.fileAttachments.length ? { fileAttachments: media.fileAttachments } : {}) } : {};
+-    const next = tickets.addReport(t.id, { status, text: body, ...kept }, { keepOpen: waits });
++    const parent = t.requester?.ticketId ? tickets.get(t.requester.ticketId) : undefined;
++    const unread = !wasOpen ? 'ended' : t.requester?.ticketId && (!parent || parent.ended) ? 'parent' : '';
++    const blocks = media ? [...imageBlocks(media.images), ...fileBlocks(media.files), ...fileAttachmentBlocks(media.fileAttachments)] : [];
++    const directHandoff = status !== 'progress' && !unread && verifiedDirectHandoff(t);
++    let notice;
++    const next = tickets.addReport(t.id, { status, text: body, ...kept }, { keepOpen: waits, notice: record => {
++      if (!record.wakeRequesterOnEnd || status === 'progress' || unread) return;
++      const index = record.reports.length - 1;
++      const report = record.reports[index];
++      if (!reportsGoDirect(record)) {
++        notice = { key: `report:${record.id}:${index}:${report.at}`, text: reportRelayText(record, report, cardCtx()), blocks };
++      } else if (directHandoff && !waits) {
++        const directPanel = { thread: record.origin.threadKey, rowId: `msg-handoff-${record.id}-${index}-${report.at}`, report };
++        notice = status === 'done'
++          ? { key: `receipt:${record.id}:${report.at}`, text: `[Completion receipt] Task ${record.id} has finished. The original channel handles delivery of its result. Continue any dependent work. Otherwise end this turn without sending another message.`, directPanel }
++          : { key: `action:${record.id}:${status}:${index}:${report.at}`, text: `[Action required] The original channel delivers only a finished result. Resolve this worker's request before that can happen.\n\n${reportRelayText(record, report, cardCtx())}`, directPanel };
++      }
++      return notice;
++    } });
+     const index = next.reports.length - 1;
+     const report = next.reports[index];
+     let relayed = false;
+     // An ended task's late words, or a sub-task's report to a task that has ended since, wake no one:
+     // they are kept on the task (its reports) and the panel shows them.
+-    const parent = next.requester?.ticketId ? tickets.get(next.requester.ticketId) : undefined;
+-    const unread = !wasOpen ? 'ended' : next.requester?.ticketId && (!parent || parent.ended) ? 'parent' : '';
+-    // Bots 0.9: the person reads it as it is, where the task came from; whoever asked is told without waking.
+-    const shown = status !== 'progress' && !unread && reportsGoDirect(next) ? showReport(next, report) : null;
++    const finish = status === 'done' && wasOpen && !waits;
++    if (finish && notice) ticketEnded(next);
++    const shown = status !== 'progress' && !unread && reportsGoDirect(next)
++      ? showReport(next, directHandoff && waits ? { ...report, status: 'progress' } : report, notice?.directPanel?.rowId) : null;
+     if (shown) {
+       relayed = true;
+       if (next.requester?.kind === 'session') {
+-        await notifyRequester(next, shownNoticeText(next, report, { ...cardCtx(), where: shown.where }), { mode: 'inject', key: `shown:${next.id}:${index}:${report.at}` });
++        if (directHandoff) {
++          if (notice) await notifyRequester(next, notice.text, notice);
++        } else {
++          await notifyRequester(next, shownNoticeText(next, report, { ...cardCtx(), where: shown.where }), { mode: 'inject', key: `shown:${next.id}:${index}:${report.at}` });
++        }
+       }
+     } else if (status !== 'progress' && !unread) {
+       store.log({ from: next.botId, to: next.requester?.botId ?? 'user', text: body, kind: 'dm', ticket: next.id, status, ...topicFieldsOf(next) });
+@@ -3052,11 +3163,10 @@
+       if (next.requester?.kind === 'session') {
+         // The requester's turn takes this ticket's origin Thread as an input when the relay arrives in it
+         // (its `user/message`, see RELAY_KINDS below), not here: a turn ending in between would lose it.
+-        const blocks = media ? [...imageBlocks(media.images), ...fileBlocks(media.files), ...fileAttachmentBlocks(media.fileAttachments)] : [];
+-        relayed = await notifyRequester(next, reportRelayText(next, report, cardCtx()), { key: `report:${next.id}:${index}:${report.at}`, blocks });
+-      }
+-    }
+-    if (status === 'done' && wasOpen && !waits) ticketEnded(next);
++        relayed = await notifyRequester(next, notice?.text ?? reportRelayText(next, report, cardCtx()), notice ?? { key: `report:${next.id}:${index}:${report.at}`, blocks });
++      }
++    }
++    if (finish && !notice) ticketEnded(next);
+     return { ticket: next, relayed, ...(shown ? { shown } : {}), ...(unread ? { unread, ...(parent ? { parent: parent.id } : {}) } : {}), ...(waits ? { waits: true } : {}) };
+   }
+ 
+@@ -3074,7 +3184,7 @@
+    * the chat belongs to. Returns `{where}` (how the place reads), or null when it cannot be reached
+    * (the report then goes to whoever asked, as in 0.8).
+    */
+-  function showReport(t, report) {
++  function showReport(t, report, rowId) {
+     // Where the person carries the task on (a thread opened on it, Bots 0.10), else where it came from.
+     const key = t.showIn || t.origin?.threadKey;
+     if (!key) return null;
+@@ -3084,7 +3194,7 @@
+     const body = String(report.text ?? '').trim();
+     if (isPanelThread(key)) {
+       const topic = panelTopicOf(key);
+-      store.log({ from: t.botId, to: 'user', chat, text: body, kind: 'reply', thread: key, ...(topic ? { topic } : {}), ticket: t.id, status: report.status });
++      if (!rowId || !store.message(rowId)) store.log({ ...(rowId ? { id: rowId, at: report.at } : {}), from: t.botId, to: 'user', chat, text: body, kind: 'reply', thread: key, ...(topic ? { topic } : {}), ticket: t.id, status: report.status }, { requireSaved: !!rowId });
+       return { where: threadLabel({ threadKey: key, ...(topic ? { threadTitle: store.message(topic)?.text } : {}) }) };
+     }
+     const signed = worker && owner && worker.id !== owner.id ? `【${worker.name}】\n${body}` : body;
+@@ -3100,9 +3210,18 @@
+   }
+ 
+   /** A person (the panel) or the requester ends a ticket (stop, or close as done); either cancels its running turn. */
+-  function endTicket(t, { by, outcome, error }) {
++  function endTicket(t, { by, outcome, error, notify = true, wakeRequester = true }) {
+     const wasOpen = !t.ended;
+-    const next = tickets.end(t.id, { by, outcome, ...(error ? { error } : {}) });
++    const directHandoff = wakeRequester && verifiedDirectHandoff(t);
++    const wake = wakeRequester && t.wakeRequesterOnEnd === true && (!reportsGoDirect(t) || directHandoff);
++    let notice;
++    const next = tickets.end(t.id, { by, outcome, ...(error ? { error } : {}), notice: record => {
++      if (!wasOpen || !notify || record.requester?.kind !== 'session' || by === 'requester' || (by !== 'user' && !wake)) return;
++      const action = outcome === 'done' ? 'closed' : 'stopped';
++      notice = { text: `[${outcome === 'done' ? 'Closed' : 'Stopped'}] ${by === 'user' ? 'The user' : 'The system'} ${action} task ${record.id} (${handleOf(record.botId)}: ${record.title}).${error ? ' ' + error : ''}${directHandoff ? ' No final worker report is available for channel delivery. Respect the closure.' : ''}`,
++        mode: wake ? 'steer' : 'inject', key: `${directHandoff ? 'action' : wake ? 'settled' : 'ended'}:${record.id}:${record.ended.at}` };
++      return wake ? notice : undefined;
++    } });
+     if (next.sessionId) {
+       try {
+         agents()?.get?.(next.sessionId)?.cancel?.(by === 'user' ? { kind: 'user' } : { kind: 'hook', reason: `bots: task ${t.id} ${outcome === 'done' ? 'closed' : 'stopped'}` });
+@@ -3112,10 +3231,7 @@
+     }
+     if (wasOpen) ticketEnded(next);
+     else slots.release(next.id);
+-    // The requester learns of it next time it works; it need not wake for it.
+-    if (by === 'user' && next.requester?.kind === 'session') {
+-      void notifyRequester(next, `[${outcome === 'done' ? 'Closed' : 'Stopped'}] The user ${outcome === 'done' ? 'closed' : 'stopped'} task ${next.id} (${handleOf(next.botId)}: ${next.title}).`, { mode: 'inject', key: `ended:${next.id}:${next.ended.at}` });
+-    }
++    if (notice) void notifyRequester(next, notice.text, notice);
+     return next;
+   }
+ 
+@@ -3183,24 +3299,61 @@
+     return n;
+   }
+ 
+-  // Ending this model turn leaves its ticket open. The durable child-report relay wakes it.
+-  function canWaitForChild(t, exec) {
++  // A handoff concludes a model turn only while its requester can safely resume in this session.
++  function readyToWait(t, exec) {
+     const agent = exec.agent;
+     const sid = agent?.session?.id;
++    const archived = service(ctx, 'workspaceRegistry')?.archivedSessionIds;
++    if (!sid || agent.status !== 'running' || exec.signal?.aborted || exec.parent || !exec.callId ||
++        agents()?.get?.(sid) !== agent || archived?.includes(sid) || askingIn(sid) || pendingOf(agent).length) return false;
++    if (!t) return !ticketOf(sid) && isHomeOf(botOfSession(sid), sid);
+     const parentId = t.requester?.ticketId;
+     const parent = parentId && tickets.get(parentId);
+-    const archived = service(ctx, 'workspaceRegistry')?.archivedSessionIds;
++    return t.sessionId === sid && ticketOf(sid)?.id === t.id && !t.ended && !t.archivedAt &&
++      stageOf(t) === 'working' && !parkedOf(t).length && (!parentId || (parent && !parent.ended && !parent.archivedAt));
++  }
++
++  // End an explicit progress/wait step after all the actions it promised have committed.
++  function canWaitForChild(t, exec) {
++    if (!readyToWait(t, exec)) return false;
++    const session = exec.agent.session;
+     const children = tickets.children(t.id).filter(child => !child.ended);
+-    const batch = retryReportCalls.get(agent?.session);
+-    return agent?.status === 'running' && !exec.signal?.aborted && !exec.parent && Boolean(exec.callId) && (soleReportCalls.get(agent?.session) === exec.callId ||
++    const batch = retryReportCalls.get(session);
++    return (soleReportCalls.get(session) === exec.callId ||
+         (batch?.report === exec.callId && batch.committed && children.some(c => c.id === batch.child))) &&
+-      sid === t.sessionId && agents()?.get?.(sid) === agent && ticketOf(sid)?.id === t.id &&
+-      !t.ended && !t.archivedAt && !archived?.includes(sid) && stageOf(t) === 'working' &&
+-      (!parentId || (parent && !parent.ended && !parent.archivedAt)) &&
+-      !pendingOf(agent).length && !parkedOf(t).length &&
+-      children.length > 0 && children.every(child => child.requester?.kind === 'session' && child.requester.ticketId === t.id &&
+-        child.requester.sessionId === sid && !child.archivedAt && !archived?.includes(child.sessionId) &&
+-        ['working', 'queued'].includes(stageOf(child)));
++      children.length > 0 && children.every(child => canReturnTo(child, t, session.id));
++  }
++
++  const isRpcScope = scope => typeof scope === 'string' && /^(weixin|rpc):/.test(scope);
++  function canReturnTo(child, mine, sid) {
++    const r = child?.requester;
++    return child && !child.ended && !child.archivedAt && ['working', 'queued'].includes(stageOf(child)) &&
++      !service(ctx, 'workspaceRegistry')?.archivedSessionIds?.includes(child.sessionId) &&
++      r?.kind === 'session' && r.sessionId === sid && r.botId === botOfSession(sid)?.id &&
++      (mine ? r.ticketId === mine.id && child.parentId === mine.id : !r.ticketId && !child.parentId);
++  }
++
++  // Only the last actual delegation in a pure handoff step may conclude it. Every previous result
++  // must have committed successfully, and its child must still be live. Input arriving after this
++  // synchronous final check takes precedence in Harness's normal steer/inbox path.
++  async function waitAfterHandoff(mine, child, args, exec) {
++    const session = exec.agent?.session;
++    const batch = handoffCalls.get(session);
++    if (!batch?.ids.includes(exec.callId) || args.wait_for_reports === false || !readyToWait(mine, exec) ||
++        typeof exec.concludeTurn !== 'function' || !canReturnTo(child, mine, session.id)) return;
++    if (reportsGoDirect(child) && (args.report_to === 'thread' || !child.mediaScope?.startsWith('weixin:') ||
++        !isPanelThread(child.origin?.threadKey) || child.origin?.via ||
++        (child.showIn && child.showIn !== child.origin.threadKey))) return;
++    batch.children.set(exec.callId, child.id);
++    if (exec.callId !== batch.ids.at(-1)) return;
++    const ready = () => handoffCalls.get(session) === batch && readyToWait(mine, exec) &&
++      batch.ids.every(id => (id === exec.callId || batch.committed.has(id)) &&
++        canReturnTo(tickets.get(batch.children.get(id)), mine, session.id));
++    if (!ready() || await backgroundOf(session.id, true) || !ready()) return;
++    const newlyMarked = [...new Set(batch.children.values())].filter(id => !tickets.get(id).wakeRequesterOnEnd);
++    for (const id of newlyMarked) tickets.patch(id, { wakeRequesterOnEnd: true });
++    if (tickets.flush()) exec.concludeTurn();
++    else for (const id of newlyMarked) tickets.patch(id, { wakeRequesterOnEnd: undefined });
+   }
+ 
+   /** The time a bot's home last spoke to a person (a reply in the timeline), for reminders. */
+@@ -3314,7 +3467,8 @@
+       retryTimers.set(t.id, timer);
+       return;
+     }
+-    const failed = tickets.end(t.id, { by: 'system', outcome: 'failed', error: reason });
++    const failed = tickets.end(t.id, { by: 'system', outcome: 'failed', error: reason, notice: t.wakeRequesterOnEnd
++      ? record => ({ key: `failed:${record.id}:${record.ended.at}`, text: failedNoticeText(record, cardCtx()) }) : undefined });
+     if (!failed) return;
+     store.log({ from: failed.botId, to: failed.requester?.botId ?? 'user', text: `Task ${failed.id} failed: ${reason}`, kind: 'dm', ticket: failed.id, status: 'failed', ...topicFieldsOf(failed) });
+     ticketEnded(failed);
+@@ -3406,6 +3560,7 @@
+     scheduleWaiting();
+     const hours = settings.get().tickets.archiveHours;
+     for (const t of tickets.list({ open: false, archived: false })) {
++      if (t.requesterNotices?.length) continue;
+       if (now - (t.ended?.at ?? 0) < hours * 3_600_000) continue;
+       if (t.sessionId && (openTasks.has(t.sessionId) || agents()?.get?.(t.sessionId)?.status === 'running')) continue;
+       if (t.sessionId) {
+@@ -3421,7 +3576,10 @@
+       slots.release(t.id);
+     }
+     // Threads quiet for a day leave the sidebar; a new reply brings one back (Bots 0.10).
++    const waitingHomes = new Set(tickets.list().filter(t => t.wakeRequesterOnEnd && !t.requester?.ticketId &&
++      (!t.ended || t.requesterNotices?.length)).map(t => t.requester?.sessionId));
+     for (const d of discussions.idle()) {
++      if (waitingHomes.has(d.sessionId)) continue;
+       if (openTasks.has(d.sessionId) || agents()?.get?.(d.sessionId)?.status === 'running') continue;
+       uninstall(d.sessionId);
+       forgetSession(d.sessionId);
+@@ -3434,6 +3592,7 @@
+         ctx.logger?.warn?.(`bots: archiving a thread of @${store.get(d.botId)?.handle ?? '?'}: ${error?.message ?? error}`);
+       }
+     }
++    await recoverRequesterNotices();
+     await watch(now);
+     tickets.flush();
+     tickets.prune();
+@@ -3448,6 +3607,7 @@
+   let startupDone = null;
+   const startup = () => (startupDone ??= recoverTickets()
+     .catch((error) => ctx.logger?.warn?.(`bots: task recovery: ${error?.message ?? error}`))
++    .then(() => recoverRequesterNotices())
+     .then(() => migrateTeams())
+     .catch((error) => ctx.logger?.warn?.(`bots: team migration: ${error?.message ?? error}`))
+     .then(() => pump())
+@@ -3708,6 +3868,10 @@
+    * them was answer those tasks. Anything more (a person in the turn, a new task) and its text is a
+    * message to the person.
+    */
++  const receiptOnly = (sessionId) => {
++    const st = turnState.get(sessionId);
++    return Boolean(st?.receipt && !st.actionableInput);
++  };
+   const closingOnly = (sessionId) => {
+     const st = turnState.get(sessionId);
+     return Boolean(st) && !st.other && st.reports.size > 0 && st.answers.size > 0 && !st.acted;
+@@ -3722,7 +3886,7 @@
+    */
+   function failedTurnNotice(bot, sessionId, event) {
+     const reason = event.data?.reason;
+-    if (reason?.kind !== 'error') return;
++    if (reason?.kind !== 'error' || receiptOnly(sessionId)) return;
+     const error = reason.error ?? reason.failure;
+     if (isEmptyResponse(error)) return;
+     const why = trigger.get(sessionId);
+@@ -3794,6 +3958,7 @@
+   const soleReportCalls = new WeakMap();
+   // A matched retry is safe only after its own successful tool/result is already committed.
+   const retryReportCalls = new WeakMap();
++  const handoffCalls = new WeakMap();
+   ctx.on('session/event', (session, event) => {
+     if (event?.type === 'turn/end') turnMedia.delete(session?.id);
+     if (Number.isSafeInteger(event?.seq) && session?.id) lastSeq.set(session.id, event.seq);
+@@ -3811,6 +3976,19 @@
+       if (!bot || !event) return;
+       ticket = ticketOf(session.id);
+       if (event.type === 'user/message') noteDelivered(session.id, event.data?.id);
++      if (event.type === 'assistant/message') {
++        handoffCalls.delete(session);
++        const calls = (event.data?.message?.content ?? []).filter(block => block.type === 'tool-call');
++        const ids = calls.map(call => call.id);
++        if (calls.length && calls.every(call => call.name === 'bot_send_message' && call.id) && new Set(ids).size === ids.length)
++          handoffCalls.set(session, { ids, children: new Map(), committed: new Set() });
++      } else if (event.type === 'tool/result') {
++        const result = event.data?.message;
++        const batch = handoffCalls.get(session);
++        if (result?.isError === false && batch?.children.has(result.toolCallId)) batch.committed.add(result.toolCallId);
++      } else if (['user/message', 'step/end', 'turn/end'].includes(event.type)) {
++        handoffCalls.delete(session);
++      }
+       if (ticket) {
+         // A ticket Session talks to no one directly: its reports go through bot_send_message, its
+         // plain text stays in it (no timeline reply, nothing to a chat app).
+@@ -3840,7 +4018,7 @@
+           trigger.set(session.id, kind);
+           // Its images can be passed on by id (Bots 0.17).
+           const seen = images.remember(refsInContent(event.data?.content));
+-          if (TASK_KINDS.has(kind) && !/^bots:(?:shown|report|stalled|remind|failed|ended):/.test(event.data.id)) {
++          if (TASK_KINDS.has(kind) && !/^bots:(?:shown|report|stalled|remind|failed|ended|settled):/.test(event.data.id)) {
+             const assigned = /^bots:(?:assign|recover|retry):/.test(event.data.id);
+             rememberMedia(session.id, session.id, event.data, seen, assigned ? ticket.files : []);
+           }
+@@ -3854,7 +4032,14 @@
+         const id = String(event.data?.id ?? '');
+         // The Harness tells a session about task edits made elsewhere; that is not a delivery.
+         if (kind === 'schedule' && /^\[SCHEDULE CHANGE\]/.test(textOf(event.data.content))) kind = 'schedule-notice';
+-        if (/^bots:(?:followup|shown):/.test(id)) {
++        const receipt = kind === 'agent-message' && /^bots:receipt:(t[a-z0-9]{8}):(\d+)$/.exec(id);
++        if (receipt) {
++          // Never make a delivery receipt an outbound route. Real input in the same turn keeps its own route.
++          const st = turnState.get(session.id) ?? { other: false, reports: new Set() };
++          st.receipt = true;
++          turnState.set(session.id, st);
++          if (!st.actionableInput) trigger.set(session.id, 'receipt');
++        } else if (/^bots:(?:followup|shown):/.test(id)) {
+           // A follow-up went to its tasks directly, or a report went to the person (injected notes that
+           // woke nothing): no input of the turn.
+           kind = 'followup-notice';
+@@ -3866,6 +4051,7 @@
+           trigger.set(session.id, isReport ? 'report' : kind);
+           answered.delete(session.id);
+           const st = turnState.get(session.id) ?? { other: false, reports: new Set() };
++          if (TASK_KINDS.has(kind) && !/^bots:(?:ended|board):/.test(id)) st.actionableInput = true;
+           if (isReport) for (const t of about) st.reports.add(t.id);
+           else if (kind !== 'schedule-notice') st.other = true;
+           st.answers = new Set();
+@@ -3970,7 +4156,7 @@
+         // The panel as a whole had an input too (the person there, a task from no chat): the closing words are its answer.
+         const panelToo = plan.origins.some((o) => !isTopicThread(o.threadKey));
+         const allAnswered = topicsOfTurn.length > 0 && unanswered.length === 0 && !panelToo;
+-        const hidden = why === 'schedule-notice' || (why === 'agent-message' && (bot.role !== 'primary' || answered.has(session.id))) || (why === 'report' && closingOnly(session.id)) || allAnswered;
++        const hidden = receiptOnly(session.id) || why === 'schedule-notice' || (why === 'agent-message' && (bot.role !== 'primary' || answered.has(session.id))) || (why === 'report' && closingOnly(session.id)) || allAnswered;
+         if (text && !hidden) {
+           // To the turn's one chat Thread; with several (or the panel and a chat) it stays in the panel,
+           // and bot_reply says where each answer goes.
+@@ -4386,7 +4572,7 @@
+     }
+     // Its tickets end with it; their conversations are archived now.
+     for (const t of tickets.list({ botId: bot.id, archived: false })) {
+-      if (!t.ended) endTicket(t, { by: 'system', outcome: 'stopped' });
++      if (!t.ended) endTicket(t, { by: 'system', outcome: 'stopped', error: 'the worker was removed' });
+       if (t.sessionId) {
+         uninstall(t.sessionId);
+         forgetSession(t.sessionId);
+@@ -4401,7 +4587,7 @@
+     // The tasks it asked for (from its home or its tasks) end too: nobody is left to read their reports.
+     // They stay in the panel, stopped, where the user can still retry one.
+     for (const t of tickets.list({ open: true })) {
+-      if (t.requester?.botId === bot.id) endTicket(t, { by: 'system', outcome: 'stopped', error: `@${bot.handle}, who asked for it, was removed` });
++      if (t.requester?.botId === bot.id) endTicket(t, { by: 'system', outcome: 'stopped', error: `@${bot.handle}, who asked for it, was removed`, notify: false });
+     }
+     store.remove(bot.id);
+     memory.dropBot(bot.id);
+@@ -4987,7 +5173,7 @@
+         "- To delegate: `to` (the bot's @handle) and `text`. From a bot's own conversation or a task this opens a task (ticket) that the bot works on in a conversation of its own; from elsewhere it drops the text into that bot's own conversation; the result says which. The call returns at once. A sub-task reports back to its parent automatically. The reporting destination for a new home task is described below. Never wait or poll for a reply.",
+         '- When this turn involves several topics or chats, name the one a new task is for with `thread` (as its message header shows it), so its answer goes there.',
+         '- When the dispatcher only routes, a message to it opens no task: it goes into its own conversation, and it passes on to the person what they should know. Work goes to the teammate who does it.',
+-        '- A task from a topic or chat answers the person there itself; pass `report_to: "me"` to get its reports back instead (to combine several results).',
++        '- Put independent delegations in one step. Once all handoffs succeed, your turn ends automatically and reports resume your conversation. Set wait_for_reports to false on a handoff when you have other immediate work. A new task normally reports to you; use report_to: "thread" for a worker to answer the person directly. External RPC chats keep their configured direct reply route by default.',
+         '- To add to an open task you asked for (an answer to its question, a change, a message of the person\'s that continues it): `ticket` (its id) and `text`.',
+         '- In a task conversation, to report to whoever asked: leave out `to`, give `text` and a `status` (progress, done, blocked, question).',
+         '- The dispatcher names the person\'s request a task serves with `need`: a short restatement for a new request, or the id of a need already open; and, for a new request that belongs to one of the projects, that project with `project`.',
+@@ -4999,17 +5185,19 @@
+         text: { type: 'string', required: true, description: 'The whole message or report.' },
+         ticket: { type: 'string', description: 'Id of an open task to add this message to.' },
+         status: { type: 'string', enum: REPORT_STATUSES, description: 'Required when reporting from a task conversation: progress (an update worth keeping), done (with the result), blocked, question.' },
+-        wait_for_reports: { type: 'boolean', description: 'Only on your own progress report. When you have delegated and your only remaining work is to await child reports, set true on this call alone, or as the last call after retrying your child task, to end this turn; normal child reports resume this task. Omit if you still have work to do.' },
++        wait_for_reports: { type: 'boolean', description: 'A successful delegation or child follow-up ends a pure handoff turn by default; pass false if you have more immediate work. On your own progress report use true when your only remaining work is to await child reports.' },
+         title: { type: 'string', description: 'A short title for a new task; taken from the first line of text when left out.' },
+         thread: { type: 'string', description: 'Only when this turn involves several topics or chats (the panel and a chat count as two): the thread (as the message header "(thread …)" shows it, or `panel` for the panel itself) the new task, or the message added to a task, is for. A new task then answers there, and follow-ups there reach it. Left out then, a new task is refused with the choices.' },
+-        report_to: { type: 'string', enum: ['thread', 'me'], description: 'For a new task: "thread" (default) — its bot answers the person in the topic or chat the request came from; "me" — its reports come back to you.' },
++        report_to: { type: 'string', enum: ['thread', 'me'], description: 'For a new task: "me" routes reports back to you (normal default); "thread" lets its bot answer directly. External RPC chats default to their configured direct delivery.' },
+         need: { type: 'string', description: 'Dispatcher only: the person\'s request this task serves. For a new request, restate it for the person in one short line in their language, saying what they get (not who does it); tasks for the same request pass the same line or the need id the first call returned. For more work on an open need ("Open needs: …"), its id (n…) or its card (OPC-12).' },
+         project: { type: 'string', description: 'Dispatcher only: the key of the project a new request belongs to (as "## Projects" lists them, e.g. OPC). Its tasks then work in the project\'s folder. Leave it out when no project clearly fits.' },
+         files: { type: 'array', items: { type: 'string' }, description: 'Files received with this input to share with this recipient, by exact file ID, unique filename, or a referenced path. Omit for all files of a single input; [] sends none. For a report returning to the requesting bot, only explicitly selected attachments are sent.' },
+         images: { type: 'array', items: { type: 'string' }, description: 'Ids of images you were sent (as the line after them names them) that the other bot should see. Left out: the images of this turn go along by themselves. [] sends none. For a report returning to the requesting bot, only explicitly selected attachments are sent.' },
+       },
+       output: { schema: anyValue, render: (_a, v) => text(v.text), presentationMeta: (_a, v) => lossless({ to: v.to, from: v.from, ...(v.ticket ? { ticket: v.ticket } : {}) }) },
+-      isConcurrencySafe: () => true,
++      // Commit each handoff receipt in order before its sibling can conclude the turn; admitted
++      // worker sessions still run concurrently. Report-only and opted-out calls keep native parallelism.
++      isConcurrencySafe: args => !!args.status || args.wait_for_reports === false || (!args.to && !args.ticket),
+       execute: async (args, exec) => {
+         const { sessionId, bot: sender } = actor(exec);
+         const mine = ticketOf(sessionId);
+@@ -5122,6 +5310,7 @@
+           const need = routing ? needOf(next) : undefined;
+           // A task held up by the person (Bots 0.17.2): adding more does not move it; they have to answer.
+           const held = waitingFor(next) ? ` It waits for ${waitingFor(next)}: tell the person to answer it there; your message reaches it after that.` : '';
++          await waitAfterHandoff(mine, next, args, exec);
+           return { ok: true, text: `Added to task ${next.id} (${stageOf(next)}${waits}).${carries(added, addedFiles)}${held} ${after}; do not wait for it.${needText(need)}`, ticket: row(next), ...(need ? { need: { id: need.id, title: need.title } } : {}), to: face(target), from: face(sender) };
+         }
+         if (!named) throw new Error(mine ? 'say which bot with `to`, or leave it out and give a `status` to report on your task' : 'say which bot with `to`');
+@@ -5149,7 +5338,11 @@
+ 
+         // A new ticket: from a task conversation (a sub-task), or from a bot's home when tasks are on.
+         if (sender && sessionId && (mine || isHomeOf(sender, sessionId))) {
+-          const relay = String(args.report_to ?? '').trim().toLowerCase() === 'me';
++          // External RPC conversations are represented as panel inputs. Their ticket bridge delivers
++          // the direct worker reply to the originating chat, including a text-only RPC in a mixed turn.
++          const route = String(args.report_to ?? '').trim().toLowerCase();
++          const external = !mine && (isRpcScope(mediaScope) || [...(turnMedia.get(sessionId)?.keys() ?? [])].some(isRpcScope));
++          const relay = route === 'me' || (!mine && !route && !external);
+           if (!mine) checkCardTurn();
+           let need;
+           // Counted toward its need before it starts, so it works in the need's project from its first step.
+@@ -5170,6 +5363,7 @@
+             stage === 'failed'
+               ? `Task ${t.id} for ${who} could not start: ${t.error ?? 'unknown error'}.`
+               : `Opened task ${t.id} for ${who} (${stage === 'queued' ? 'queued: it starts when another task finishes' : stage}).${carries(ownImages, ownFiles)} ${answer}${needText(need)}`;
++          await waitAfterHandoff(mine, t, args, exec);
+           return { ok: stage !== 'failed', text: said, ticket: row(t), stage, ...(need ? { need: { id: need.id, title: need.title } } : {}), to: face(named), from: face(sender) };
+         }
+         // Into the other bot's home: the user, from a conversation that belongs to no bot.
+@@ -5192,6 +5386,7 @@
+         const { sessionId, bot } = actor(exec);
+         if (ticketOf(sessionId)) throw new Error('a task conversation talks to no chat: report with bot_send_message (leave out "to"), and whoever asked passes it on');
+         if (!bot) throw new Error("bot_reply answers from a bot's own conversation; this conversation has no chats");
++        if (receiptOnly(sessionId)) throw new Error('This is an internal completion receipt. The original channel handles the result; no second reply is needed.');
+         const body = String(args.text ?? '').trim();
+         if (body === '') throw new Error('text must not be empty');
+         const thread = typeof args.thread === 'string' && args.thread.trim() !== '' ? threadRef(args.thread, sessionId) : '';
+--- a/lib/prompt.mjs
++++ b/lib/prompt.mjs
+@@ -54,7 +54,7 @@
+     `${mates.length ? `Your teammates: ${mates.map((b) => `@${b.handle}`).join(', ')}. ` : ''}The dispatcher hands the team's work to you, and the person may give it to you directly. You do the main part yourself and bring the others in:`,
+     '- Plan multi-part work and check a plan bigger than a quick fix with the person before starting it. Carry out an already approved plan under its existing conditions.',
+     ...(ticket ? ['- When combining results, sub-task reports return to this task automatically. Deliver the combined result in your task report.']
+-      : tickets ? ['- When combining results in your own conversation, pass `report_to: "me"` on those assignments. Deliver one combined answer when the necessary reports arrive.']
++      : tickets ? ['- In the panel, combine reports in your own conversation (`report_to: "me"`). Deliver one answer when the necessary reports arrive.']
+       : []),
+     "- Work for another team goes to that team's lead, or, in a team without one, to the bot whose role fits.",
+   ];
+@@ -63,6 +63,9 @@
+ const LANGUAGE_LINE = '- Write to the user in the language they use (Chinese or English). Between bots, use the language of the task you were given.';
+ const MANAGE_LINE = '- Use `bot_list` when the roster lacks current details such as skills, apps or availability. `bot_create`, `bot_update` and `bot_delete` manage bots when the user asks for it or a new specialist is clearly needed.';
+ const HANDOFF_LINE = '- Once the roster and your role identify an authorized recipient, delegate with `bot_send_message` in this step. Send ready, independent assignments in the same model response. Start dependent work once its prerequisites and required approvals are met.';
++const WAIT_AFTER_HANDOFF = '- When delegated results are your next input, send the assignments together and end there. Harness resumes you when a result arrives or a worker needs your decision. Set `wait_for_reports: false` on an assignment when you still have independent work to do immediately.';
++const HOME_REPORT_ROUTE = '- A delegated result normally returns here. Use it to answer in the topic or chat that asked. Choose `report_to: "thread"` for a worker to answer the person directly. For a WeChat request, leave the return route at its default so the channel can deliver the result. When several results must be combined, give that assignment to one lead. Use the completion receipt to continue any dependent work.';
++
+ const SCHEDULE_NOTICE_LINE = '- Ignore "[SCHEDULE CHANGE]" notices: they need no reply.';
+ 
+ /**
+@@ -110,7 +113,7 @@
+ /** "Working with other bots" as a bot's own home reads it when delegating opens tasks (router mode), the dispatcher aside. */
+ const HOME_TICKETS_TEAM = [
+   '- Message another bot with `bot_send_message` (to: its @handle). That opens a task (ticket) for it, which it works on in a conversation of its own; the call returns at once. Never wait or poll for its answer. To add to a task you opened, pass `ticket` (its id) instead of `to`.',
+-  '- When the request came from the person (the panel chat, a thread in it, or a chat app), that bot answers them there itself and you get a "[Shown]" note, which needs no reply. Pass `report_to: "me"` when you need the result back yourself; it then arrives as a "Report from @… on task …" message.',
++  HOME_REPORT_ROUTE,
+   '- A message that starts with "Report from @…" or "Bot message from @…" was sent by that bot, not by the user. Pass a report\'s result on to whoever asked; a `question` or `blocked` report needs an answer with `bot_send_message` (ticket: its id).',
+   '- Keep messages self-contained: the other bot cannot see your conversation.',
+   SCHEDULE_NOTICE_LINE,
+@@ -220,6 +223,7 @@
+   if (roster.length > 1) lines.push(...rosterLines(roster, bot.id, extra.teamNames));
+   lines.push('', '## Working with other bots', ...(ticket ? TICKET_TEAM : router ? routerTeam(bot.handle) : homeTickets ? HOME_TICKETS_TEAM : HANDS_ON_TEAM));
+   if (others.length) lines.push(HANDOFF_LINE);
++  if (others.length && (ticket || router || homeTickets)) lines.push(WAIT_AFTER_HANDOFF);
+   if (others.length && bot.role === 'primary') lines.push(teamHelpersLine(router));
+   if (ticket) {
+     const direct = reportsGoDirect(ticket);
+@@ -248,7 +252,7 @@
+       'The user treats you as the main bot, and you run the team as its front desk. You do three things: understand what the person wants, hand the work out, and keep track of it. Every message gets your answer within a step or two, and the work is your teammates\': you never do it, not even a quick lookup. Searching the web, reading or changing files and running anything is a teammate\'s task. When no bot fits a recurring kind of work, propose creating one.',
+       '- Every message is its own request, unless it clearly continues one of the open tasks listed with it ("[Panel]" messages list them). When several messages arrive together, handle every one of them: never drop a request because another came after it.',
+       '- You put no question cards to the person: a card would hold every message after it until it is answered. When the person wants to be asked something first ("ask me which tone before you write"), hand the work out with that in the task ("before you start, ask the person which tone they want"): the teammate asks them in its task. When you yourself must know something before you can hand a request out, ask it in one short line of your reply and end your turn; their next message brings the answer.',
+-      '- For each request do one of these, then end your turn: answer it yourself only from what you already know (a greeting, what the person means, the team, its tasks and what they already reported); hand it out with `bot_send_message` and tell the person in a sentence what happens next, as a colleague would in a chat ("@ledger is looking into it, back in a few minutes"); or, when it continues an open task, add it to that task with `bot_send_message` (ticket: its id).',
++      '- Answer a greeting or a question about the team directly. Delegate new work with `bot_send_message`, or add to an existing task with `ticket`. When a request explicitly needs an immediate acknowledgement, give it in its original conversation.',
+       '- Each request of the person is a need: the panel shows them their needs and how far the work on each got. When you hand out work for a new request, pass `need` with it: the request restated for the person in one short line, in their language, saying what they get, not who does it or how ("A comparison of Q3 competitor pricing", not "@scout researches pricing"). Tasks for the same request share its need: pass the same line, or the need id the first call returned. For more work on a need listed under "Open needs", pass its id. Leave `need` out for work the person did not ask for.',
+       '- When the person drops a request ("forget the logo"), drop its need with `bot_need`: its open tasks stop. When two needs turn out to be one request, merge them; when the person changes what they want, rename it.',
+       '- Talk to the person like a person in a chat, in their language. Tasks, ticket ids, topics and threads are how Bots works inside: leave them out of what you say unless the person asks about them (the panel shows the tasks by itself).',
+@@ -256,8 +260,8 @@
+       '- A chat message may come with "[Chat context, read from …]": the message the person replies to, the earlier messages of the topic or reply chain, or chat history they forwarded. It is part of the request: "this", "the above" or "summarize" mean that context. The task you open from that message gets the person\'s words and that context by itself (forwarded history also goes with the next message, the one that asks about it), so do not copy it into the task; say what to do with it. When the work is about context from an earlier message, put what the task needs from it in the task.',
+       '- Every delegation with `bot_send_message` opens a task (ticket) for that bot and returns at once. Hand independent parts to several bots in parallel: research splits by angle (money and funding to the one closest to finance, market and product to the one closest to growth, and so on), and the bot that builds something from the results gets it once they are in.',
+       "- A team led by one of its bots (\"led by @…\" in the roster) takes its work through its lead: hand the team's work to the lead as the person put it, and the lead plans it, brings in its teammates and answers once. Hand a member of such a team work directly only when the person names that member. In a team without a lead, hand each member its own part.",
+-      '- The bot doing a task answers the person itself, where the request came from (the panel chat, a thread, or a chat app), and the person\'s replies to its answer go straight to it. You get a "[Shown]" note: it needs no reply, so do not repeat the result. Only when you must put several results together, pass `report_to: "me"`; their reports ("Report from @…") then come to you, and you answer the person.',
+-      '- Notes ("[Shown]", "[follow_up]", "[Threads]", "[Closed]", "[Stopped]") are for you, not the person: never answer them, and never mention them or their tags in what you say, in that turn or a later one. Your plain answer goes to the chat of the message you answer (for a task\'s report or notice, the chat that task came from), and the people there know nothing of your other tasks: tell them only what is about their own request.',
++      HOME_REPORT_ROUTE,
++      '- Notes ("[Shown]", "[follow_up]", "[Threads]") are for you, not the person: never answer them, and never mention them or their tags in what you say, in that turn or a later one. When a task you still depend on closes or stops, respect the closure and resolve any remaining work. Your plain answer goes to the chat of the message you answer (for a task\'s report or notice, the chat that task came from), and the people there know nothing of your other tasks: tell them only what is about their own request.',
+       '- Reports, notes ("[Shown]", "[follow_up]") and new messages arrive by themselves. Never wait, sleep or poll for them: end your turn, and you are woken when something needs you. A `question` or `blocked` report that comes to you needs an answer: give it with `bot_send_message` (ticket: its id), or ask the person. A follow-up note needs no reply: the message already went to the task; stop the task only if the person asks.',
+       '- When a turn involves more than one chat (the panel and a chat app, or two chat threads), answer each with `bot_reply` (thread: the key its header shows, or ticket: a task id) so every answer stays where it belongs; plain text then reaches none of them.',
+       '- Use `bot_recall` to look up tasks and threads (`tickets`, `ticket/<id>`, `thread/<key>`, `bot/<handle>`) instead of guessing.',
+--- a/lib/store.mjs
++++ b/lib/store.mjs
+@@ -408,7 +408,7 @@
+       return gone;
+     },
+     /** Append one message to the timeline. */
+-    log(message) {
++    log(message, { requireSaved = false } = {}) {
+       const m = {
+         id: newId('msg'),
+         at: Date.now(),
+@@ -427,7 +427,12 @@
+           appendFileSync(log, JSON.stringify(m) + '\n', 'utf8');
+         }
+         logSeen = mtime(log);
+-      } catch {
++      } catch (error) {
++        if (requireSaved) {
++          // Forget the tentative in-memory row; a replay checks what was actually saved.
++          messages = null;
++          throw error;
++        }
+         // The timeline is a convenience.
+       }
+       return m;
+--- a/lib/tickets.mjs
++++ b/lib/tickets.mjs
+@@ -432,6 +432,13 @@
+     return typeof id === 'string' ? byId.get(id) : undefined;
+   };
+ 
++  // A managed transition and its notification share a single atomic tickets.json replacement.
++  function queueNotice(t, makeNotice) {
++    const notice = makeNotice?.(t);
++    if (notice && !t.requesterNotices?.some(item => item.key === notice.key))
++      t.requesterNotices = [...(t.requesterNotices ?? []), notice];
++  }
++
+   return {
+     file,
+ 
+@@ -590,7 +597,7 @@
+      * @param {{status: 'progress'|'done'|'blocked'|'question', text?: string}} report
+      * @param {{keepOpen?: boolean}} [options]
+      */
+-    addReport(id, { status, text, ...media } = {}, { keepOpen = false } = {}) {
++    addReport(id, { status, text, ...media } = {}, { keepOpen = false, notice } = {}) {
+       if (!REPORT_STATUSES.includes(status)) throw new Error(`a report status is one of ${REPORT_STATUSES.join(', ')}`);
+       const t = find(id);
+       if (!t) return undefined;
+@@ -601,6 +608,7 @@
+       t.lastEventAt = at;
+       t.updatedAt = at;
+       if (status === 'done' && !t.ended && !keepOpen) t.ended = { at, by: 'worker', outcome: 'done' };
++      queueNotice(t, notice);
+       changed(t);
+       return t;
+     },
+@@ -611,7 +619,7 @@
+      * @param {string} id
+      * @param {{by: 'worker'|'requester'|'user'|'system', outcome: 'done'|'stopped'|'failed', error?: string}} end
+      */
+-    end(id, { by, outcome, error } = {}) {
++    end(id, { by, outcome, error, notice } = {}) {
+       if (!END_BY.includes(by)) throw new Error(`a ticket is ended by one of ${END_BY.join(', ')}`);
+       if (!OUTCOMES.includes(outcome)) throw new Error(`a ticket ends as one of ${OUTCOMES.join(', ')}`);
+       const t = find(id);
+@@ -619,6 +627,7 @@
+       const at = now();
+       t.ended = { at, by, outcome };
+       if (typeof error === 'string' && error !== '') t.error = error.slice(0, MAX_REPORT);
++      queueNotice(t, notice);
+       t.updatedAt = at;
+       changed(t);
+       return t;
+@@ -747,7 +756,7 @@
+     prune({ keepEnded = KEEP_ENDED } = {}) {
+       load();
+       const keep = Number.isFinite(Number(keepEnded)) ? Math.max(0, Math.floor(Number(keepEnded))) : KEEP_ENDED;
+-      const archived = data.tickets.filter((t) => t.archivedAt).sort((a, b) => a.archivedAt - b.archivedAt || a.createdAt - b.createdAt);
++      const archived = data.tickets.filter((t) => t.archivedAt && !t.requesterNotices?.length).sort((a, b) => a.archivedAt - b.archivedAt || a.createdAt - b.createdAt);
+       const drop = new Set(archived.slice(0, Math.max(0, archived.length - keep)).map((t) => t.id));
+       if (drop.size > 0) {
+         data.tickets = data.tickets.filter((t) => !drop.has(t.id));

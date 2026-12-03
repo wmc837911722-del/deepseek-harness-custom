@@ -1,0 +1,46 @@
+--- a/index.js
++++ b/index.js
+@@ -474,7 +474,6 @@
+           let n = slugify(s.name, 'skill');
+           if (!SKILL_RE.test(n)) n = `skill-${s.id.slice(-5)}`;
+           n = `${bot.handle}-${n}`.slice(0, 64).replace(/-+$/, '');
+-          skillNames[s.id] = n;
+           try {
+             disposers.push(
+               skills.register({
+@@ -486,6 +485,7 @@
+                 ...(s.dir && existsSync(s.dir) ? { resourceBase: { kind: 'directory', path: s.dir } } : {}),
+               }),
+             );
++            skillNames[s.id] = n;
+           } catch (error) {
+             ctx.logger?.warn?.(`bots: skill ${n} for @${bot.handle}: ${error?.message ?? error}`);
+           }
+@@ -561,7 +561,7 @@
+         ctx.logger?.warn?.(`bots: dispatcher guard for @${bot.handle}: ${error?.message ?? error}`);
+       }
+     }
+-    installed.set(sessionId, { agent, signature: signatureOf(bot, sessionId), disposers });
++    installed.set(sessionId, { agent, botId: bot.id, catalogNames: new Set(Object.values(skillNames)), signature: signatureOf(bot, sessionId), disposers });
+   }
+ 
+   function reconcile(agent) {
+@@ -577,6 +577,18 @@
+     if (rec) uninstall(sessionId);
+     install(agent, bot);
+   }
++
++  // Use the same ownership resolver and skill names as the bot persona and scoped registry.
++  // A recognized bot without active registrations exposes only its configured native skills.
++  ctx.provide?.('botSkillCatalog', Object.freeze({
++    namesFor(sessionId) {
++      const bot = botOfSession(sessionId);
++      if (!bot) return undefined;
++      const record = installed.get(sessionId);
++      if (record?.botId === bot.id) return record.catalogNames;
++      return new Set(bot.skills.filter(s => s.enabled && s.source === 'dsh').map(s => s.name));
++    },
++  }));
+ 
+   const agents = () => {
+     try {

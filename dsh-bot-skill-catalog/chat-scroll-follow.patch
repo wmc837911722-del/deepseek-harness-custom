@@ -1,0 +1,58 @@
+--- a/client.js
++++ b/client.js
+@@ -2698,7 +2698,8 @@
+       const content = useRef(null);
+       const pinned = useRef(true);
+       const lastTop = useRef(0);
+-      const nearBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
++      // scrollTop can be fractional even when the rendered content is at its end.
++      const atBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+       const toBottom = () => {
+         const el = box.current;
+         if (el) {
+@@ -2717,13 +2718,14 @@
+         ro.observe(content.current);
+         return () => ro.disconnect();
+       }, [content.current]);
+-      // Only the reader scrolling up lets go of the bottom: the browser nudging the view as content grows
+-      // (scroll anchoring) can land before the resize is seen, and must not.
++      // Leave follow mode as soon as the reader scrolls away. Downward scroll anchoring may happen
++      // before a resize is observed, so only a return to the end resumes following.
+       const onScroll = (e) => {
+         const el = e.currentTarget;
+-        if (nearBottom(el)) pinned.current = true;
+-        else if (el.scrollTop < lastTop.current) pinned.current = false;
+-        lastTop.current = el.scrollTop;
++        const top = el.scrollTop;
++        if (top < lastTop.current && !atBottom(el)) pinned.current = false;
++        else if (top > lastTop.current && atBottom(el)) pinned.current = true;
++        lastTop.current = top;
+       };
+       const stick = () => {
+         pinned.current = true;
+@@ -2734,7 +2736,7 @@
+         pinned.current = false;
+         requestAnimationFrame(() => {
+           const el = box.current;
+-          if (el && nearBottom(el)) pinned.current = true;
++          if (el && atBottom(el)) pinned.current = true;
+         });
+       };
+       return { box, content, onScroll, stick, holdScrollDuringDisclosure };
+@@ -3012,7 +3014,7 @@
+         setQuote(null);
+         att.clear();
+         thread.stick();
+-        void sendText(body, to, '', '', imgs, files).then(() => thread.stick());
++        void sendText(body, to, '', '', imgs, files);
+       };
+       // A pasted link previews above the composer, as it will in the thread.
+       const previewUrl = linksIn(useDebounced(text, 400))[0] ?? '';
+@@ -3178,7 +3180,6 @@
+         att.clear();
+         stick.stick();
+         void onSend(body, replyTo, '', rootId, imgs, files).then(() => {
+-          stick.stick();
+           void reload();
+         });
+       };

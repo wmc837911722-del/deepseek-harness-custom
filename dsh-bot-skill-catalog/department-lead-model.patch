@@ -1,0 +1,14 @@
+--- a/lib/store.mjs
++++ b/lib/store.mjs
+@@ -359,6 +359,11 @@
+       // The first bot becomes the primary even when the caller supplied no role.
+       if (!prev && state.bots.length > 0 && defaultsForNewBot) draft.skills = defaultsForNewBot(draft);
+       const bot = normalizeBot(draft, prev, state.bots.length);
++      // An appointment establishes the department lead's route once. Later explicit
++      // edits belong to that Bot and loading existing records keeps their settings.
++      if (bot.lead && (!prev?.lead || prev.team !== bot.team)) {
++        bot.model = { provider: 'codex-cli-fast', model: 'gpt-6.2-sol', reasoningEffort: 'high' };
++      }
+       if (bot.handle === '') bot.handle = slugify(bot.name);
+       if (!HANDLE_RE.test(bot.handle)) throw new Error(`handle "${bot.handle}" must be lowercase letters, digits and dashes`);
+       if (!prev && state.bots.some((b) => b.handle === bot.handle)) {

@@ -1,0 +1,17 @@
+# 可选的桌面显示设置。按 id 合并到自己的 profile 补丁。
+- id: ui-chat
+  name: "@deepseek-ai/dsh-client-ui-chat"
+  config:
+    transcriptView: detailed
+    performanceUsage: detailed
+- id: ui-settings
+  name: "@deepseek-ai/dsh-client-ui-settings"
+  config:
+    enabled: true
+
+# 安装 Codex CLI 插件后，可选用自己的模型 ID。
+# - id: agent-default-model
+#   name: "@deepseek-ai/dsh-agent-default-model"
+#   config:
+#     provider: codex-cli
+#     model: <model-id>

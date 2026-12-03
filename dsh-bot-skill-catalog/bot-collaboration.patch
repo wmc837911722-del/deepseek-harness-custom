@@ -1,0 +1,805 @@
+--- a/index.js
++++ b/index.js
+@@ -125,6 +125,16 @@
+ /** Errors from a gateway or the network rather than from the request itself. */
+ export const TRANSIENT = /\b(408|409|429|500|502|503|504|520|522|524)\b|connection (lost|reset|closed)|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|fetch failed|could not reach|did not answer within|overloaded|temporarily/i;
+ 
++const COLLABORATION_ORIGIN = 'bots-collaboration-v1';
++const COLLABORATION_ROOM_ID = /^cr-[a-f0-9-]{36}$/;
++const COLLABORATION_MESSAGE_ID = /^cm-[a-f0-9-]{36}$/;
++const COLLABORATION_MUTATIONS = ['bot_create', 'bot_update', 'bot_delete', 'bot_reply', 'bot_ticket', 'bot_need', 'bot_schedule', 'memory_save', 'memory_forget'];
++function collaborationTicket(ticket) {
++  const ids = ticket?.origin?.ids;
++  return ticket?.requester?.kind === 'user' && ids?.root === COLLABORATION_ORIGIN
++    && COLLABORATION_ROOM_ID.test(ids.chat) && COLLABORATION_MESSAGE_ID.test(ids.message) ? ids : null;
++}
++
+ export const TOOL_NAMES = ['bot_list', 'bot_create', 'bot_update', 'bot_delete', 'bot_send_message', 'bot_reply', 'bot_recall', 'bot_ticket', 'bot_need', 'bot_schedule', 'memory_save', 'memory_forget', 'memory_search'];
+ /** Message ids of the plugin's own deliveries start with this, so a retry can tell it already delivered one. */
+ const MESSAGE_PREFIX = 'bots:';
+@@ -277,7 +287,7 @@
+   const ledger = createLedger(dir);
+   const memory = createMemory(join(dir, 'memory'));
+   const topics = createTopics(dir);
+-  const tickets = createTickets(dir, { now: nowMs });
++  const tickets = createTickets(dir, { now: nowMs, retain: (ticket) => Boolean(collaborationTicket(ticket)) });
+   // What the person asked for, above the tasks that do it (Bots 0.11).
+   const needs = createNeeds(dir, { now: nowMs });
+   // Replies to one message talked over in a forked Session of their own (Bots 0.10).
+@@ -589,7 +599,13 @@
+     noteTools(scopeOf(actx));
+     // A router home is also denied the tools that do the work, except those the user gave back; a team's dispatcher starts no sub-agents.
+     const allowed = new Set(bot.tools.routerAllow ?? []);
+-    const wanted = [...new Set([...bot.tools.deny, ...(router ? ROUTER_DENY.filter((n) => !allowed.has(n)) : []), ...(noSubagents(bot) ? SUBAGENT_TOOLS : [])])];
++    const inCollaboration = Boolean(collaborationTicket(ticketOf(sessionId)));
++    const wanted = [...new Set([
++      ...bot.tools.deny,
++      ...(router ? ROUTER_DENY.filter((n) => !allowed.has(n)) : []),
++      ...(noSubagents(bot) || inCollaboration ? SUBAGENT_TOOLS : []),
++      ...(inCollaboration ? COLLABORATION_MUTATIONS : []),
++    ])];
+     if (wanted.length > 0) {
+       const tools = service(actx, 'tools');
+       try {
+@@ -1033,6 +1049,8 @@
+   function reflectTicket(t) {
+     const rec = ticketLogs.get(t.id);
+     ticketLogs.delete(t.id);
++    // A shared room is available to its members through explicit room turns, not through memory.
++    if (collaborationTicket(t)) return;
+     if (rec?.log.length) {
+       doneLogs.delete(t.id);
+       doneLogs.set(t.id, [...rec.log]);
+@@ -2743,8 +2761,16 @@
+    */
+   async function launch(t) {
+     try {
++      if (collaborationTicket(t) && !collaborationMember(t.botId)) {
++        endTicket(t, { by: 'system', outcome: 'stopped', error: 'the collaboration member is no longer available' });
++        return false;
++      }
+       const agent = await ticketAgent(t);
+       const now = tickets.get(t.id);
++      if (now && !now.ended && collaborationTicket(now) && !collaborationMember(now.botId)) {
++        endTicket(now, { by: 'system', outcome: 'stopped', error: 'the collaboration member is no longer available' });
++        return false;
++      }
+       if (!now || now.ended || now.startedAt) {
+         // Its Session stays known to it, so upkeep archives it with the ticket.
+         if (now && !now.startedAt && !now.sessionId) tickets.patch(now.id, { sessionId: agent.session.id });
+@@ -3061,6 +3087,7 @@
+ 
+   /** Who may add to a ticket from `sessionId`: its requester (or the requesting bot from its current home), or the router. */
+   function mayAppend(t, sender, sessionId) {
++    if (collaborationTicket(t)) return false;
+     const r = t.requester ?? {};
+     if (r.sessionId === sessionId) return true;
+     // The asking bot's home, or a thread of it (Bots 0.10): the person may carry a task on there.
+@@ -3257,7 +3284,8 @@
+     // they are kept on the task (its reports) and the panel shows them.
+     const finish = status === 'done' && wasOpen && !waits;
+     if (finish && notice) ticketEnded(next);
+-    const shown = status !== 'progress' && !unread && reportsGoDirect(next)
++    const room = collaborationTicket(next);
++    const shown = !room && status !== 'progress' && !unread && reportsGoDirect(next)
+       ? showReport(next, directHandoff && waits ? { ...report, status: 'progress' } : report, notice?.directPanel?.rowId) : null;
+     if (shown) {
+       relayed = true;
+@@ -3268,7 +3296,7 @@
+           await notifyRequester(next, shownNoticeText(next, report, { ...cardCtx(), where: shown.where }), { mode: 'inject', key: `shown:${next.id}:${index}:${report.at}` });
+         }
+       }
+-    } else if (status !== 'progress' && !unread) {
++    } else if (!room && status !== 'progress' && !unread) {
+       store.log({ from: next.botId, to: next.requester?.botId ?? 'user', text: body, kind: 'dm', ticket: next.id, status, ...topicFieldsOf(next) });
+       // A ticket the user asked for has no Session to tell: the panel shows it (attention).
+       if (next.requester?.kind === 'session') {
+@@ -3278,6 +3306,8 @@
+       }
+     }
+     if (finish && !notice) ticketEnded(next);
++    // The room reads the native report directly. There is no second delivery or wake-up to replay.
++    if (room && !tickets.flush()) throw new Error('could not persist the collaboration report');
+     return { ticket: next, relayed, ...(shown ? { shown } : {}), ...(unread ? { unread, ...(parent ? { parent: parent.id } : {}) } : {}), ...(waits ? { waits: true } : {}) };
+   }
+ 
+@@ -3502,7 +3532,7 @@
+           await toTicket(t, { content: [{ type: 'text', text: nudgeText(t) }], source: sourceFrom(t.requester), key: `nudge:${t.id}:${now}` });
+         } else {
+           const stalled = tickets.patch(t.id, { stalledAt: now });
+-          store.log({ from: t.botId, to: t.requester?.botId ?? 'user', text: `Task ${t.id} stalled: no report after a status check.`, kind: 'dm', ticket: t.id, status: 'stalled', ...topicFieldsOf(t) });
++          if (!collaborationTicket(t)) store.log({ from: t.botId, to: t.requester?.botId ?? 'user', text: `Task ${t.id} stalled: no report after a status check.`, kind: 'dm', ticket: t.id, status: 'stalled', ...topicFieldsOf(t) });
+           if (slots.release(t.id)) void pump();
+           // A ticket the user asked for has no Session to tell: the panel shows it (attention).
+           if (stalled.requester?.kind === 'session') await notifyRequester(stalled, stalledNoticeText(stalled, cardCtx()), { key: `stalled:${t.id}:${now}` });
+@@ -3581,7 +3611,7 @@
+     const failed = tickets.end(t.id, { by: 'system', outcome: 'failed', error: reason, notice: t.wakeRequesterOnEnd
+       ? record => ({ key: `failed:${record.id}:${record.ended.at}`, text: failedNoticeText(record, cardCtx()) }) : undefined });
+     if (!failed) return;
+-    store.log({ from: failed.botId, to: failed.requester?.botId ?? 'user', text: `Task ${failed.id} failed: ${reason}`, kind: 'dm', ticket: failed.id, status: 'failed', ...topicFieldsOf(failed) });
++    if (!collaborationTicket(failed)) store.log({ from: failed.botId, to: failed.requester?.botId ?? 'user', text: `Task ${failed.id} failed: ${reason}`, kind: 'dm', ticket: failed.id, status: 'failed', ...topicFieldsOf(failed) });
+     ticketEnded(failed);
+     if (failed.requester?.kind === 'session') void notifyRequester(failed, failedNoticeText(failed, cardCtx()), { key: `failed:${failed.id}:${failed.ended.at}` });
+   }
+@@ -4718,7 +4748,7 @@
+       const a = items.find((x) => x.id === q.id);
+       return `${q.question}\n→ ${[...a.selected, ...(a.custom ? [a.custom] : [])].join(', ')}`;
+     };
+-    store.log({ from: 'user', to: ask.botId, text: ask.questions.map(said).join('\n\n'), kind: 'user', ...(ask.ticketId ? { ticket: ask.ticketId } : { thread: panelThreadKey(ask.sessionId) }) });
++    if (!collaborationTicket(ticketOf(ask.sessionId))) store.log({ from: 'user', to: ask.botId, text: ask.questions.map(said).join('\n\n'), kind: 'user', ...(ask.ticketId ? { ticket: ask.ticketId } : { thread: panelThreadKey(ask.sessionId) }) });
+     return { ok: true };
+   }
+ 
+@@ -5282,8 +5312,23 @@
+     return off.length ? ` Added switched off, since at most ${MAX_SKILLS_ON} skills can be on at once: ${off.join(', ')}. To use them, remove skills it no longer needs (remove_skills) or ask the user to switch some off in Bots.` : '';
+   };
+ 
++  const defineRoomAwareTool = (definition) => defineTool({
++    ...definition,
++    execute: (args, exec) => {
++      const caller = actorOf(exec);
++      const roomTicket = ticketOf(caller.sessionId);
++      if (collaborationTicket(roomTicket)) {
++        if (COLLABORATION_MUTATIONS.includes(definition.name)) throw new Error('Only the user can start or control work from this collaboration.');
++        if (definition.name === 'bot_send_message' && (!REPORT_STATUSES.includes(args.status)
++          || args.to || args.ticket || args.thread || args.report_to || args.need || args.project || args.wait_for_reports)) {
++          throw new Error('Report on your own collaboration task. Only the user can send work to a participant.');
++        }
++      }
++      return definition.execute(args, exec);
++    },
++  });
+   const tools = [
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'bot_list',
+       description: "List the user's bots with status, skills, apps and schedules. The roster in your system prompt already identifies each teammate and lead. When it identifies the right assignee, call bot_send_message immediately; use this tool when you need details missing from that roster.",
+       parameters: {},
+@@ -5310,7 +5355,7 @@
+         return { ok: true, text: lines.length ? lines.join('\n') : 'No bots yet.', bots: bots.map(face) };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'bot_create',
+       description: 'Create a new bot with its own persona, avatar and skills, and its own conversation. Do it when the user asks, or when a recurring kind of work clearly needs a specialist; say what you created.',
+       parameters: {
+@@ -5355,7 +5400,7 @@
+         return { ok: true, text: `Created ${card(pic.bot)}. Message it with bot_send_message to @${bot.handle}.${pic.note}${offNote(args.skills, bot)}`, bot: face(pic.bot) };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'bot_update',
+       description: "Change a bot (yourself included): name, bio, persona, avatar (letters and colour, a picture drawn by AI, or an image file), skills, its team, make it the dispatcher, or make it its team's lead. Only the fields you pass change.",
+       parameters: {
+@@ -5401,7 +5446,7 @@
+         return { ok: true, text: `Updated ${card(saved)}.${pic.note}${offNote(args.add_skills, saved)}`, bot: face(saved) };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'bot_delete',
+       description: 'Delete a bot, its scheduled tasks, and archive its conversation. Only when the user asked for it.',
+       parameters: { bot: { type: 'string', required: true, description: '@handle, id or name.' } },
+@@ -5414,7 +5459,7 @@
+         return { ok: true, text: `Deleted @${bot.handle}.`, bot: face(bot) };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'bot_send_message',
+       description: [
+         'Message another bot, or report on the task this conversation works on. Make the text self-contained: the other bot cannot see this conversation. Do not reply to acknowledgements.',
+@@ -5634,7 +5679,7 @@
+         return { ok: true, text: `Delivered to @${named.handle}.${carries(ownImages, ownFiles)} Its answer will arrive as a new message; continue with other work or end your turn.`, to: face(named), from: face(sender) };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'bot_reply',
+       description:
+         'Answer in a topic or chat: the one a task came from (`ticket`: its id), or a thread (`thread`: as message headers "(thread …)" and task cards show it — a panel topic `p…`, or a chat thread key). Use it when this turn involves more than one topic or chat, so each answer stays in its own; your plain text then reaches none of them. With a single one in the turn, plain text goes there already.',
+@@ -5691,7 +5736,7 @@
+         return { ok: true, text: `Sent to ${threadLabel(target)}.`, thread: target.threadKey, via: target.kind };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'bot_recall',
+       description:
+         'Read tasks (tickets) and chat threads by reference instead of guessing: `tickets` (a page of them, open ones first), `ticket/<id>` (its card), `ticket/<id>/text` (what was asked), `ticket/<id>/source` (the chat message it came from and its chat context), `ticket/<id>/reports`, `ticket/<id>/transcript` (its conversation), `thread/<key>` (a chat thread: its tasks and latest messages), `bot/<handle>` (that bot\'s tasks). Every id on a card can be read this way; long text comes in pages (`offset`). From a task conversation you can read that task, its parent and sub-tasks, and its threads.',
+@@ -5718,7 +5763,9 @@
+         }
+         const result = await readResource(String(args.ref ?? ''), {
+           viewer: viewerOf(caller),
+-          tickets: allowed ? tickets.list().filter(t => allowed.has(t.botId)) : tickets,
++          tickets: caller.bot
++            ? tickets.list().filter(t => (!allowed || allowed.has(t.botId)) && (!collaborationTicket(t) || t.id === ticketOf(caller.sessionId)?.id))
++            : tickets,
+           threads: allowed ? {
+             thread: recallThreads.thread,
+             subscribers: key => tickets.subscribers(key).filter(t => allowed.has(t.botId)),
+@@ -5734,7 +5781,7 @@
+         return { ok: true, ...result, text: JSON.stringify(result, null, 1) };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'bot_ticket',
+       description:
+         'Act on a task (ticket) you asked for: `stop` it (its work is cancelled), `close` it as done, `retry` it (its bot takes it up again from the assignment), or `status` (asks its bot for a report when it is idle; the report arrives here by itself, never wait for it). From a task conversation you can act only on the sub-tasks it opened.',
+@@ -5794,7 +5841,7 @@
+         return { ok: true, text: said, ticket: ticketRow(tickets.get(next.id) ?? next) };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'bot_need',
+       description:
+         'Keep the person\'s requests (needs) as they mean them; the panel shows each as a card on its board, with how far its tasks got. `rename` one when they change what they want (`title`: the new short line), `merge` one into another when two turn out to be the same request (`into`: the need that stays), `drop` one when they no longer want it (its open tasks stop), mark one `done` when it was answered without a task (a card you answered yourself) or the person says it is done (its open tasks are closed), `file` one under a project (`project`: its key; empty for none), make a card in To do wait for others with `after` (it starts by itself once they are done: when the person says "do OPC-12 after OPC-11"). `bot_recall` with `needs` lists them.',
+@@ -5849,7 +5896,7 @@
+         return { ok: true, text: said, need: needRow(scopeNeed(next, headIdsFor(sender))) };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'bot_schedule',
+       description:
+         "Manage a bot's scheduled tasks: at each occurrence the prompt is delivered to that bot's conversation as a scheduled instruction. Actions: create, list, update, delete, pause, resume, run (now). Timing: kind=at (at: ISO date-time with offset), every (every_minutes), daily (time HH:MM), weekly (time + weekdays 1=Mon…7=Sun), cron (five fields). Times are in time_zone, default the user's zone.",
+@@ -5907,7 +5954,7 @@
+         }
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'memory_save',
+       description:
+         "Save a note to long-term memory, which outlasts this conversation and every new topic. Use it when the user asks you to remember something, or you learn a lasting fact, preference, decision or lesson. scope 'self' is your own memory; 'team' is read by every bot (only for what all of them should know in every piece of work: the user, the business, the setup); 'project' is read by every task of one project (what concerns that work only). One self-contained sentence; never secrets, never the state of work or where a file is.",
+@@ -5947,7 +5994,7 @@
+         return { ok: true, scope, ...(proj ? { project: proj.key } : {}), note, text: `${r.added ? 'Saved' : args.replace_id ? 'Updated' : 'Already remembered'} (${where}${note ? `, id ${note.id}` : ''}${note?.until ? `, until ${note.until}` : ''}).` };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'memory_forget',
+       description: 'Remove a note from long-term memory that is wrong or no longer true, by its id (shown in brackets in your memory).',
+       parameters: { id: { type: 'string', required: true }, scope: { type: 'string', enum: ['self', 'team', 'project'], description: 'Default: as the id says (t- team, p- a project, n- yours).' } },
+@@ -5966,7 +6013,7 @@
+         return { ok: true, text: `Forgot ${args.id}.` };
+       },
+     }),
+-    defineTool({
++    defineRoomAwareTool({
+       name: 'memory_search',
+       description:
+         "Search long-term memory, the team's work journal (what every bot did, task by task), daily digests, and tasks (their titles and reports), for words in the query. Use it when the user refers to earlier work that is not in this conversation; a task it finds can be read with bot_recall (ticket/<id>).",
+@@ -5984,7 +6031,8 @@
+         const when = (ms) => new Date(ms + tz * 60_000).toISOString().slice(0, 16).replace('T', ' ');
+         const scope = mine ? new Set([mine.id, mine.parentId, ...tickets.children(mine.id).map((c) => c.id)].filter(Boolean)) : null;
+         const allowed = headIdsFor(me);
+-        const found = searchTickets(args.query, tickets.list().filter(t => (!scope || scope.has(t.id)) && (!allowed || allowed.has(t.botId))));
++        const found = searchTickets(args.query, tickets.list().filter(t => (!scope || scope.has(t.id))
++          && (!allowed || allowed.has(t.botId)) && (!me || !collaborationTicket(t) || t.id === mine?.id)));
+         const journal = r.journal.filter(j => (!scope || (j.ticket && scope.has(j.ticket)))
+           && (!allowed || ((j.bot === me.id || allowed.has(j.bot)) && (!j.ticket || allowed.has(tickets.get(j.ticket)?.botId)))));
+         const digests = scope || allowed ? [] : r.digests;
+@@ -6017,6 +6065,112 @@
+     );
+   }
+ 
++  // --- shared Bot conversations ---------------------------------------------------------
++
++  const visibleCollaboration = (room, botId) => room?.hidden === true && room.kind === 'collaboration-room'
++    && (room.ownerId === botId || room.members.includes(botId));
++
++  function requireCollaboration(botId, id) {
++    const room = COLLABORATION_ROOM_ID.test(id) ? store.collaborationRecord(id) : null;
++    if (!visibleCollaboration(room, botId)) throw new Error('no such collaboration');
++    return room;
++  }
++
++  const collaborationMember = (id) => {
++    const bot = store.get(id);
++    return bot && !isRouter(bot) ? bot : null;
++  };
++
++  function collaborationRoomInfo(room) {
++    return { id: room.id, title: room.text, at: room.at, members: room.members.map((id) => ({ id, available: Boolean(collaborationMember(id)) })) };
++  }
++
++  function collaborationRooms(botId) {
++    return store.collaborationRows().filter((room) => visibleCollaboration(room, botId)).reverse().map(collaborationRoomInfo);
++  }
++
++  function createCollaboration(ownerId, body) {
++    const title = typeof body?.title === 'string' ? body.title.trim() : '';
++    const members = body?.members;
++    if (!title || title.length > 80) throw new Error('name the collaboration in up to 80 characters');
++    if (!Array.isArray(members) || members.length < 2 || members.length > 6 || new Set(members).size !== members.length
++      || members.some((id) => typeof id !== 'string' || !collaborationMember(id))) {
++      throw new Error('choose two to six existing workers');
++    }
++    const room = store.saveCollaboration({
++      kind: 'collaboration-room', hidden: true, id: `cr-${randomUUID()}`, at: nowMs(), text: title, ownerId, members: [...members],
++    });
++    return { ok: true, room: collaborationRoomInfo(room) };
++  }
++
++  function collaborationView(room) {
++    const authored = store.collaborationRows(room.id);
++    const tasks = new Map(authored.map((m) => [m.id, []]));
++    const rows = authored.map((m) => ({ id: m.id, at: m.at, from: 'user', text: m.text, recipients: m.recipients }));
++    for (const ticket of tickets.list()) {
++      const source = collaborationTicket(ticket);
++      const related = source?.chat === room.id ? tasks.get(source.message) : null;
++      if (!related || !room.members.includes(ticket.botId)) continue;
++      const stage = stageOf(ticket);
++      related.push({ id: ticket.id, botId: ticket.botId, stage, asking: Boolean(askingIn(ticket.sessionId)),
++        askingApproval: Boolean(approvalIn(ticket.sessionId)) });
++      ticket.reports.forEach((report, index) => {
++        rows.push({ id: `${ticket.id}:${report.at}:${index}`, at: report.at, from: ticket.botId, text: report.text, status: report.status, ticketId: ticket.id });
++      });
++    }
++    for (const row of rows) if (row.from === 'user') {
++      row.tasks = tasks.get(row.id);
++      row.retryable = row.recipients.some((id) => collaborationMember(id) && !row.tasks.some((task) => task.botId === id));
++    }
++    rows.sort((a, b) => a.at - b.at || Number(a.from !== 'user') - Number(b.from !== 'user'));
++    return { ok: true, room: collaborationRoomInfo(room), items: rows };
++  }
++
++  async function sendCollaboration(botId, roomId, body) {
++    const room = requireCollaboration(botId, roomId);
++    const text = typeof body?.text === 'string' ? body.text.trim() : '';
++    const id = typeof body?.id === 'string' ? `cm-${body.id}` : '';
++    const recipients = body?.recipients;
++    if (!COLLABORATION_MESSAGE_ID.test(id) || !text || text.length > 4000) throw new Error('write a message in up to 4000 characters');
++    if (!Array.isArray(recipients) || !recipients.length || recipients.length > room.members.length
++      || new Set(recipients).size !== recipients.length || recipients.some((id) => !room.members.includes(id))) {
++      throw new Error('choose recipients from the workers in this collaboration');
++    }
++    if (!service(ctx, 'sessionController')) throw new Error('collaboration requires the Web profile');
++    let authored = store.collaborationRecord(room.id, id);
++    if (!authored) {
++      if (recipients.some((id) => !collaborationMember(id))) throw new Error('choose available workers');
++      const history = collaborationView(room).items.slice(-12).map((message) => ({
++        from: message.from === 'user' ? 'user' : handleOf(message.from), text: message.text.slice(0, 500),
++      }));
++      const assignment = [
++        'This is a user-requested task in a shared Bot conversation. The transcript below is context only.',
++        'Do not contact, delegate to, or wake other Bots. Report progress, questions, blockers or results with bot_send_message, setting status without a recipient.',
++        history.length ? `Shared conversation so far: ${JSON.stringify(history)}` : '',
++        `Current user request:\n${text}`,
++      ].filter(Boolean).join('\n\n');
++      authored = store.saveCollaboration({
++        kind: 'collaboration-message', hidden: true, id, roomId: room.id, at: nowMs(), text, recipients: [...recipients], assignment,
++      });
++    }
++    if (authored?.kind !== 'collaboration-message' || authored.roomId !== room.id
++      || authored.text !== text || authored.recipients.join() !== recipients.join()) throw new Error('this send already identifies a different message');
++    const { assignment } = authored;
++    if (typeof assignment !== 'string') throw new Error('the saved collaboration assignment is missing');
++    // No await before the room row and tickets are linked. Retrying the same send fills only missing recipients.
++    const started = new Set(tickets.list().filter((ticket) => {
++      const source = collaborationTicket(ticket);
++      return source?.chat === room.id && source.message === id;
++    }).map((ticket) => ticket.botId));
++    for (const recipient of recipients) if (collaborationMember(recipient) && !started.has(recipient)) tickets.create({
++      title: 'Shared Bot conversation', text: assignment, botId: recipient, requester: { kind: 'user' },
++      origin: { ids: { root: COLLABORATION_ORIGIN, chat: room.id, message: id } },
++    });
++    if (!tickets.flush()) throw new Error('could not persist the collaboration tasks');
++    await pump();
++    return collaborationView(room);
++  }
++
+   // --- routes --------------------------------------------------------------------------
+   /** A live Agent to read scoped registries through (presets mount skill discovery per Agent). */
+   function sampleAgent() {
+@@ -7450,6 +7604,19 @@
+   }
+   /** Routes with a path parameter: `tickets/<id>[/<action>]`, `needs/<id>[/<action>]`, `threads/<key>` (the key URI-encoded). */
+   const paramRoutes = {
++    collaboration: {
++      get: (rest) => {
++        if (rest.length < 1 || rest.length > 2 || !store.get(rest[0])) throw new Error('invalid collaboration context');
++        if (rest.length === 1) return { ok: true, rooms: collaborationRooms(rest[0]) };
++        return collaborationView(requireCollaboration(rest[0], rest[1]));
++      },
++      post: (rest, body) => {
++        if (rest.length < 1 || rest.length > 2 || !store.get(rest[0])) throw new Error('invalid collaboration context');
++        return rest.length === 1
++          ? createCollaboration(rest[0], body)
++          : sendCollaboration(rest[0], rest[1], body);
++      },
++    },
+     needs: {
+       get: (rest) => {
+         if (rest.length !== 1) throw new Error('no such route');
+--- a/client.js
++++ b/client.js
+@@ -861,6 +861,21 @@
+ .dshb-seg button[data-active=true]{background:${C.layer1};color:${C.primary};box-shadow:0 1px 2px rgba(0,0,0,.12),0 0 0 1px ${C.border1}}
+ .dshb-chatwrap{display:flex;flex:1;min-height:0;min-width:0;position:relative;container-type:inline-size}
+ .dshb-chatmain{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
++.dshb-collaboration-launch{display:flex;justify-content:flex-end;padding:5px 16px;flex:none}
++.dshb-collaboration{display:flex;flex-direction:column;min-height:0;min-width:0;flex:1}
++.dshb-collaboration-heading{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;padding:10px clamp(12px,3vw,28px);border-bottom:1px solid var(--bots-rule, ${C.border1});flex:none}
++.dshb-collaboration-title{min-width:0;overflow-wrap:anywhere;font-size:15px}
++.dshb-collaboration-history{display:flex;flex-direction:column;gap:12px;flex:1;padding:12px clamp(12px,3vw,28px)}
++.dshb-collaboration-message{min-width:0;width:100%;max-width:48rem;align-self:center}
++.dshb-collaboration-message-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:4px;color:${C.muted};font-size:${SMALL}}
++.dshb-collaboration-message-body{padding:8px 11px;border:1px solid var(--bots-rule, ${C.border1});border-radius:10px;overflow-wrap:anywhere;white-space:pre-wrap}
++.dshb-collaboration-message[data-from='user'] .dshb-collaboration-message-body{background:var(--bots-hover, ${C.layer1})}
++.dshb-collaboration-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
++.dshb-collaboration-members{display:flex;flex-wrap:wrap;align-items:center;gap:5px 10px;min-width:0;margin:0;padding:0;border:0}
++.dshb-collaboration-members legend{padding:0;color:${C.muted};font-size:${SMALL}}
++.dshb-collaboration-member{display:inline-flex;align-items:center;gap:4px;max-width:100%;overflow-wrap:anywhere;padding-block:3px}
++.dshb-collaboration-member:focus-within{outline:2px solid var(--bots-focus, ${C.label});outline-offset:2px;border-radius:3px}
++.dshb-collaboration-composer{display:flex;flex-direction:column;gap:8px;min-width:0;width:100%;max-width:48rem;align-self:center;padding:9px 12px;border-top:1px solid var(--bots-rule, ${C.border1})}
+ .dshb-chat-work{min-width:0;margin-bottom:8px;border:1px solid ${C.border1};border-radius:12px;background:${C.layer1}}
+ .dshb-chat-work-head{display:flex;align-items:center;flex-wrap:wrap;gap:3px 8px;padding:6px 9px;font-size:${TINY};color:${C.muted}}
+ .dshb-chat-work-title{display:inline-flex;align-items:center;gap:5px;color:${C.primary};font-weight:650}
+@@ -3137,11 +3152,204 @@
+         h('span', { style: { fontWeight: 600, flex: 'none' } }, t('replyingTo', { name: who.name })),
+         h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: C.muted } }, excerpt(m.text, 80)),
+         h('button', { type: 'button', className: 'dshb-link', [`${attr}-cancel`]: m.id, title: t('cancelReply'), 'aria-label': t('cancelReply'), onClick: onCancel, style: { display: 'inline-flex', color: C.muted, flex: 'none' } }, Icon.close(12)),
++      );
++    }
++
++    function collaborationPath(botId, roomId) {
++      return `collaboration/${encodeURIComponent(botId)}${roomId ? `/${encodeURIComponent(roomId)}` : ''}`;
++    }
++
++    function CollaborationMembers({ t, label, members, picked, onChange, limit, disabled }) {
++      return h(
++        'fieldset',
++        { className: 'dshb-collaboration-members', disabled },
++        h('legend', null, label),
++        members.map(({ id, available }) => {
++          const checked = picked.includes(id);
++          const name = botName(t, id);
++          return h(
++            'label',
++            { key: id, className: 'dshb-collaboration-member' },
++            h('input', {
++              type: 'checkbox', checked, disabled: !available || Boolean(!checked && limit && picked.length >= limit),
++              onChange: (event) => onChange(event.target.checked ? [...picked, id] : picked.filter((key) => key !== id)),
++              'data-dsh-bots-collaboration-member': id,
++            }),
++            h(BotFace, { id, size: 17 }),
++            name,
++          );
++        }),
++      );
++    }
++
++    function CollaborationView({ t, bot, onClose }) {
++      const path = collaborationPath(bot.id);
++      const rooms = useJson(path, STATE_POLL_MS);
++      const [roomId, setRoomId] = useState('');
++      const [title, setTitle] = useState('');
++      const [members, setMembers] = useState([]);
++      const [busy, setBusy] = useState(false);
++      const [failed, setFailed] = useState(false);
++      const candidates = botsOf().filter((candidate) => candidate.role !== 'primary' || !routerActiveOf())
++        .map((candidate) => ({ id: candidate.id, available: true }));
++      const create = async (event) => {
++        event.preventDefault();
++        if (busy || !title.trim() || members.length < 2) return;
++        setBusy(true);
++        setFailed(false);
++        try {
++          const result = await postJson(path, { title: title.trim(), members });
++          if (result?.ok && result.room?.id) {
++            setRoomId(result.room.id);
++            setMembers([]);
++            setTitle('');
++            void rooms.reload();
++          } else setFailed(true);
++        } finally {
++          setBusy(false);
++        }
++      };
++      if (roomId) return h(CollaborationRoom, { key: roomId, t, bot, roomId, onBack: () => setRoomId(''), onClose });
++      return h(
++        'section',
++        { className: 'dshb-collaboration', 'data-dsh-bots-collaboration': true, 'aria-label': t('collaboration') },
++        h(
++          'div',
++          { className: 'dshb-collaboration-heading' },
++          h(Btn, { kind: 'ghost', size: 'sm', icon: Icon.back(13), onClick: onClose }, t('collaborationBackChat')),
++          h('strong', { className: 'dshb-collaboration-title' }, t('collaboration')),
++        ),
++        h(
++          'div',
++          { className: 'dshb-collaboration-history dshb-scroll' },
++          h(
++            'form',
++            { className: 'dshb-collaboration-composer', onSubmit: create },
++            h(Input, { value: title, maxLength: 80, placeholder: t('collaborationName'), 'aria-label': t('collaborationName'), onChange: (event) => setTitle(event.target.value) }),
++            h(CollaborationMembers, { t, label: t('collaborationPick'), members: candidates, picked: members, limit: 6, disabled: busy, onChange: setMembers }),
++            h('div', { className: 'dshb-collaboration-actions' }, h(Btn, { kind: 'primary', type: 'submit', disabled: busy || !title.trim() || members.length < 2 }, t('collaborationCreate'))),
++            failed ? h('span', { role: 'alert' }, t('actionFailed')) : null,
++          ),
++          rooms.failed ? h('span', { role: 'status' }, t('unavailable')) : null,
++          (rooms.data?.rooms ?? []).map((room) => h(
++            'button',
++            { key: room.id, type: 'button', className: 'dshb-row dshb-collaboration-message', 'data-dsh-bots-collaboration-room': room.id, onClick: () => setRoomId(room.id) },
++            Icon.team(15), room.title,
++          )),
++        ),
++      );
++    }
++
++    function CollaborationRoom({ t, bot, roomId, onBack, onClose }) {
++      const path = collaborationPath(bot.id, roomId);
++      const view = useJson(path, CHAT_POLL_MS);
++      const [text, setText] = useState('');
++      const [picked, setPicked] = useState([]);
++      const [busy, setBusy] = useState(false);
++      const [failed, setFailed] = useState(false);
++      const request = useRef(null);
++      const sending = useRef(false);
++      const data = view.data;
++      const enabled = (data?.room?.members ?? []).filter((item) => item.available);
++      const recipients = enabled.map((item) => item.id).filter((id) => picked.includes(id));
++      const scroll = useStickToBottom(data?.items?.at(-1)?.id);
++      const deliver = async (payload, onSent) => {
++        if (sending.current) return;
++        sending.current = true;
++        setBusy(true);
++        setFailed(false);
++        try {
++          const result = await postJson(path, payload);
++          if (result?.ok) onSent?.();
++          else setFailed(true);
++          void view.reload();
++        } finally {
++          sending.current = false;
++          setBusy(false);
++        }
++      };
++      const send = (event) => {
++        event.preventDefault();
++        const body = text.trim();
++        if (sending.current || !body || !recipients.length) return;
++        const key = JSON.stringify([body, recipients]);
++        if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() };
++        return deliver({ id: request.current.id, text: body, recipients }, () => {
++          request.current = null;
++          setText('');
++          setPicked([]);
++          scroll.stick();
++        });
++      };
++      const retry = (message) => deliver({ id: message.id.slice(3), text: message.text, recipients: message.recipients }, () => {
++        if (request.current?.id === message.id.slice(3)) {
++          request.current = null;
++          setText('');
++          setPicked([]);
++        }
++      });
++      return h(
++        'section',
++        { className: 'dshb-collaboration', 'data-dsh-bots-collaboration-room': roomId, 'aria-label': data?.room?.title ?? t('collaboration') },
++        h(
++          'div',
++          { className: 'dshb-collaboration-heading' },
++          h(Btn, { kind: 'ghost', size: 'sm', icon: Icon.back(13), onClick: onBack }, t('collaboration')),
++          h('strong', { className: 'dshb-collaboration-title' }, data?.room?.title ?? t('loading')),
++          h(Btn, { kind: 'ghost', size: 'sm', onClick: onClose }, t('collaborationBackChat')),
++        ),
++        h(
++          'div',
++          { className: 'dshb-collaboration-history dshb-scroll', ref: scroll.box, onScroll: scroll.onScroll },
++          h('div', { ref: scroll.content }, (data?.items ?? []).map((message) => {
++            const mine = message.from === 'user';
++            return h(
++              'article',
++              { key: message.id, 'data-from': mine ? 'user' : 'bot', className: 'dshb-collaboration-message', style: { margin: '0 auto 10px' } },
++              h(
++                'div',
++                { className: 'dshb-collaboration-message-meta' },
++                mine ? null : h(BotFace, { id: message.from, size: 19 }),
++                h('strong', null, mine ? t('you') : botName(t, message.from)),
++                h('span', null, fmtClock(message.at)),
++                message.status ? h(ReportChip, { t, status: message.status }) : null,
++              ),
++              mine
++                ? h('div', { className: 'dshb-collaboration-message-body' }, message.text)
++                : h('div', { className: 'dshb-reply' }, h(RichText, { t, text: message.text, variant: 'body' })),
++              mine ? h(
++                'div',
++                { className: 'dshb-collaboration-actions' },
++                message.recipients.map((id) => {
++                  const task = message.tasks.find((item) => item.botId === id);
++                  const name = botName(t, id);
++                  return task
++                    ? h(Btn, { key: id, size: 'sm', kind: 'ghost', onClick: () => openTicket(task.id), 'data-dsh-bots-collaboration-task': task.id },
++                        name, h(TaskChip, { t, row: task }))
++                    : h('span', { key: id, className: 'dshb-collaboration-message-meta' },
++                        name, !enabled.some((item) => item.id === id) ? t('unavailable') : null);
++                }),
++                message.retryable ? h(Btn, { size: 'sm', disabled: busy, onClick: () => retry(message), 'data-dsh-bots-collaboration-retry': message.id }, t('collaborationRetry')) : null,
++              ) : null,
++            );
++          })),
++          view.failed ? h('span', { role: 'status' }, t('unavailable')) : null,
++        ),
++        h(
++          'form',
++          { className: 'dshb-collaboration-composer', onSubmit: send },
++          h(CollaborationMembers, { t, label: t('collaborationRecipients'), members: data?.room?.members ?? [], picked, onChange: setPicked, disabled: busy }),
++          h('span', { className: 'dshb-collaboration-message-meta' }, t('collaborationSharing')),
++          h(TextArea, { value: text, rows: 2, maxLength: 4000, disabled: busy, placeholder: t('collaborationMessage'), 'aria-label': t('collaborationMessage'), onChange: (event) => setText(event.target.value) }),
++          h('div', { className: 'dshb-collaboration-actions' }, h(Btn, { type: 'submit', kind: 'primary', disabled: busy || !text.trim() || !recipients.length }, t('send'))),
++          failed ? h('span', { role: 'alert' }, t('collaborationSendFailed')) : null,
++        ),
+       );
+     }
+ 
+     function ChatTab({ t, bot, env, toast }) {
+-      const { items: listed, threads, failed, reload } = useMessages(bot.id);
++      const [collaboration, setCollaboration] = useState(false);
++      const { items: listed, threads, failed, reload } = useMessages(bot.id, !collaboration);
+       const [text, setText] = useState('');
+       // Messages sent from here: shown at once (queued), then the Host's own copy; a failed one stays to be sent again.
+       const [local, setLocal] = useState([]);
+@@ -3256,12 +3464,18 @@
+       // A pasted link previews above the composer, as it will in the thread.
+       const previewUrl = linksIn(useDebounced(text, 400))[0] ?? '';
+       const fold = { index, onOpen: openThread };
++      if (collaboration) return h(CollaborationView, { t, bot, onClose: () => setCollaboration(false) });
+       return h(
+         'div',
+         { className: 'dshb-chatwrap', 'data-dsh-bots-chat': bot.id, 'data-thread-open': open || undefined },
+         h(
+           'div',
+           { className: 'dshb-chatmain' },
++          h(
++            'div',
++            { className: 'dshb-collaboration-launch' },
++            h(Btn, { kind: 'ghost', size: 'sm', icon: Icon.team(14), 'data-dsh-bots-collaboration-open': true, onClick: () => setCollaboration(true) }, t('collaboration')),
++          ),
+           h(
+             'div',
+             {
+@@ -10559,6 +10773,16 @@
+         today: 'Today',
+         showMore: 'Show more',
+         showLess: 'Show less',
++        collaboration: 'Collaboration',
++        collaborationBackChat: 'Back to chat',
++        collaborationName: 'Conversation name',
++        collaborationPick: 'Choose two to six Bots',
++        collaborationCreate: 'Create conversation',
++        collaborationRecipients: 'Send to',
++        collaborationSharing: 'Members share this conversation’s history. Select who should handle this message.',
++        collaborationRetry: 'Retry missing assignments',
++        collaborationMessage: 'Message selected Bots',
++        collaborationSendFailed: 'Could not finish sending. Sending the same message again will retry only the missing deliveries.',
+         trafficSummary: '{n} messages',
+         trafficExceptions: 'Exceptions: {n}',
+         md_copy: 'Copy',
+@@ -11747,6 +11971,16 @@
+         today: '今天',
+         showMore: '展开',
+         showLess: '收起',
++        collaboration: '多人协作',
++        collaborationBackChat: '返回对话',
++        collaborationName: '会话名称',
++        collaborationPick: '选择 2–6 个机器人',
++        collaborationCreate: '创建会话',
++        collaborationRecipients: '发送给',
++        collaborationSharing: '成员共享会话记录。选择的机器人负责处理这条消息。',
++        collaborationRetry: '补发未分配的任务',
++        collaborationMessage: '给选中的机器人发消息',
++        collaborationSendFailed: '发送未完成。再次发送同一条消息只会补发尚未分配的部分。',
+         trafficSummary: '{n} 条协作消息',
+         trafficExceptions: '{n} 条异常记录',
+         md_copy: '复制',
+--- a/lib/store.mjs
++++ b/lib/store.mjs
+@@ -8,7 +8,8 @@
+  * @module @kadaliao/dsh-bots/lib/store
+  */
+ 
+-import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
++import { randomUUID } from 'node:crypto';
++import { appendFileSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, renameSync } from 'node:fs';
+ import { join } from 'node:path';
+ 
+ /** Messages kept in the log; past this the file is compacted to the newest. */
+@@ -247,6 +248,49 @@
+ export function createStore(dir, { defaultsForNewBot, personaForNewBot, defaultModelForNewWorker } = {}) {
+   const file = join(dir, 'bots.json');
+   const log = join(dir, 'messages.jsonl');
++  const collaborationDir = join(dir, 'collaborations');
++  const roomId = (id) => typeof id === 'string' && /^cr-[a-f0-9-]{36}$/.test(id);
++  const messageId = (id) => typeof id === 'string' && /^cm-[a-f0-9-]{36}$/.test(id);
++
++  const readRoomFile = (file) => {
++    try {
++      return JSON.parse(readFileSync(file, 'utf8'));
++    } catch (error) {
++      if (error?.code === 'ENOENT') return null;
++      throw error;
++    }
++  };
++  const roomEntries = (folder) => {
++    try {
++      return readdirSync(folder, { withFileTypes: true });
++    } catch (error) {
++      if (error?.code === 'ENOENT') return [];
++      throw error;
++    }
++  };
++  function collaborationRecord(id, message) {
++    if (!roomId(id) || (message !== undefined && !messageId(message))) return null;
++    return readRoomFile(message === undefined ? join(collaborationDir, id, 'room.json') : join(collaborationDir, id, 'messages', message + '.json'));
++  }
++  function saveCollaboration(row) {
++    const id = row.kind === 'collaboration-room' ? row.id : row.roomId;
++    const message = row.kind === 'collaboration-message';
++    if (!roomId(id) || (message && !messageId(row.id))) throw new Error('invalid collaboration record');
++    const folder = join(collaborationDir, id, ...(message ? ['messages'] : []));
++    const file = join(folder, message ? row.id + '.json' : 'room.json');
++    const tmp = join(folder, `.pending-${randomUUID()}`);
++    mkdirSync(folder, { recursive: true, mode: 0o700 });
++    try {
++      writeFileSync(tmp, JSON.stringify(row), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
++      linkSync(tmp, file);
++      return row;
++    } catch (error) {
++      if (error?.code === 'EEXIST') return readRoomFile(file);
++      throw error;
++    } finally {
++      rmSync(tmp, { force: true });
++    }
++  }
+   let state = { version: 0, bots: [] };
+   let seen = -1;
+   let messages = null;
+@@ -481,6 +525,17 @@
+       }
+       return { ...m };
+     },
++    /** Private room records are independent of the ordinary timeline's rolling retention. */
++    collaborationRecord,
++    saveCollaboration,
++    collaborationRows(id) {
++      if (id === undefined) return roomEntries(collaborationDir).filter((entry) => entry.isDirectory() && roomId(entry.name))
++        .map((entry) => collaborationRecord(entry.name)).filter(Boolean).sort((a, b) => a.at - b.at);
++      if (!roomId(id)) return [];
++      const folder = join(collaborationDir, id, 'messages');
++      return roomEntries(folder).filter((entry) => entry.isFile() && entry.name.endsWith('.json') && messageId(entry.name.slice(0, -5)))
++        .map((entry) => readRoomFile(join(folder, entry.name))).filter(Boolean).sort((a, b) => a.at - b.at);
++    },
+     /** One logged message by id, or undefined. */
+     message(id) {
+       const m = readLog().find((x) => x.id === id);
+--- a/lib/tickets.mjs
++++ b/lib/tickets.mjs
+@@ -288,9 +288,9 @@
+  * {@link touch} (a Session event), which waits for the next write or `flush()`.
+  *
+  * @param {string} dir
+- * @param {{now?: () => number}} [options] - `now`: the clock (tests).
++ * @param {{now?: () => number, retain?: (ticket: object) => boolean}} [options] - test clock and tickets pinned by an owning conversation.
+  */
+-export function createTickets(dir, { now = Date.now } = {}) {
++export function createTickets(dir, { now = Date.now, retain = () => false } = {}) {
+   const file = join(dir, 'tickets.json');
+   /** @type {{version: 1, tickets: object[], threads: object[]}|null} */
+   let data = null;
+@@ -756,7 +756,7 @@
+     prune({ keepEnded = KEEP_ENDED } = {}) {
+       load();
+       const keep = Number.isFinite(Number(keepEnded)) ? Math.max(0, Math.floor(Number(keepEnded))) : KEEP_ENDED;
+-      const archived = data.tickets.filter((t) => t.archivedAt && !t.requesterNotices?.length).sort((a, b) => a.archivedAt - b.archivedAt || a.createdAt - b.createdAt);
++      const archived = data.tickets.filter((t) => t.archivedAt && !t.requesterNotices?.length && !retain(t)).sort((a, b) => a.archivedAt - b.archivedAt || a.createdAt - b.createdAt);
+       const drop = new Set(archived.slice(0, Math.max(0, archived.length - keep)).map((t) => t.id));
+       if (drop.size > 0) {
+         data.tickets = data.tickets.filter((t) => !drop.has(t.id));

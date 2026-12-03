@@ -1,0 +1,117 @@
+--- a/src/channels/shared/harness-client.mjs
++++ b/src/channels/shared/harness-client.mjs
+@@ -2104,6 +2104,7 @@
+     const baselineSeq = Math.max(-1, ...(before.events ?? []).map(({ event }) => event.seq ?? -1));
+     const promptRpcId = transferredPromptRpcId ?? `${this.#rpcIdPrefix}-${randomUUID()}`;
+     diagnostic.promptRpcId = promptRpcId;
++    options.onPromptIdentity?.(sessionId, promptRpcId);
+     const releasePromptInputOrigin = registerImInputOrigin(this.#interactionRegistry, promptRpcId);
+     const tracker = new HarnessReplyTracker({
+       promptRpcId,
+--- a/src/channels/weixin/harness-client.mjs
++++ b/src/channels/weixin/harness-client.mjs
+@@ -9,11 +9,18 @@
+ } from '../shared/harness-client.mjs';
+ 
+ export class HarnessClient extends SharedHarnessClient {
++  #dispatchLookup;
++
+   constructor(options) {
+     super({
+       ...options,
+       rpcIdPrefix: 'weixin',
+       logPrefix: 'dsh-weixin',
+     });
++    this.#dispatchLookup = options.weixinDispatchRecipients;
++  }
++
++  weixinDispatchRecipients(sessionId, rpcId, botId, sender) {
++    return this.#dispatchLookup?.(sessionId, rpcId, botId, sender) ?? [];
+   }
+ }
+--- a/src/channels/weixin/weixin-bridge.mjs
++++ b/src/channels/weixin/weixin-bridge.mjs
+@@ -88,6 +88,7 @@
+   evaluateInboundAccess,
+ } from '../shared/inbound-access.mjs';
+ import { t } from '../shared/i18n.mjs';
++import { dispatchReceiptOnly, weixinAnswerText } from './reply-text.mjs';
+ 
+ const INTERACTION_RESOLVED_TEXT = () => t('这个问题已在其他客户端处理，无需再次回答。');
+ const DEFAULT_TYPING_KEEPALIVE_MS = 5_000;
+@@ -713,8 +714,26 @@
+     return task;
+   }
+ 
++  #visibleAnswer(answer, sender, sessionId, rpcId, hasArtifacts = false) {
++    const text = weixinAnswerText(answer);
++    let recipients = [];
++    if (sender === this.#ownerUserId && sessionId && rpcId) {
++      try { recipients = this.#harness.weixinDispatchRecipients?.(sessionId, rpcId, this.#botId, sender) ?? []; }
++      catch { this.#logger.warn?.('[dsh-weixin] dispatch receipt lookup unavailable'); }
++    }
++    if (text && !dispatchReceiptOnly(text, recipients)) return text;
++    if (text && !recipients.length && !hasArtifacts) return t('我还没有查到这条微信对应的派单记录。你可以回复“查进度”，让我核对这条请求。');
++    if (hasArtifacts) return t('结果文件已生成。');
++    if (recipients.length) return null;
++    return t('这次没有收到可回复的结果。你可以回复“查进度”，让我核对这条请求。');
++  }
++
+   async #deliverDeferredOutcome(entry, outcome) {
+-    await this.#send(entry.target.toUserId, deferredOutcomeText(outcome), undefined, undefined, { stopTyping: false });
++    const sender = entry.target.toUserId;
++    const text = outcome.reason === 'completed'
++      ? this.#visibleAnswer(outcome.text, sender, entry.sessionId, entry.promptRpcId)
++      : deferredOutcomeText(outcome);
++    if (text !== null) await this.#send(sender, text, undefined, undefined, { stopTyping: false });
+     return true;
+   }
+ 
+@@ -919,7 +938,7 @@
+         return;
+       }
+ 
+-      let answer;
++      let answer, answerSessionId, answerRpcId;
+       let artifacts = [];
+       // Dispatch immediately; the advisory typing request owns its own error handling.
+       void this.#startTyping(sender, contextToken);
+@@ -960,6 +979,10 @@
+             timeoutMs: this.#replyTimeoutMs,
+             signal: this.#signal,
+             inputOrigin: this.#inputOrigin(sender),
++            onPromptIdentity: (sessionId, rpcId) => {
++              answerSessionId = sessionId;
++              answerRpcId = rpcId;
++            },
+             control: { owner: this, key },
+             onUpdate: () => this.#resumeTyping(key, sender, contextToken),
+             onInteraction: (interaction) => this.#handleInteraction(interaction, {
+@@ -987,9 +1010,13 @@
+           this.#approvals.closeRoute(key),
+         ]);
+       }
+-      const answerText = typeof answer === 'string' && answer.trim()
+-        ? answer
+-        : artifacts.length > 0 ? t('结果文件已生成。') : answer;
++      const answerText = this.#visibleAnswer(answer, sender, answerSessionId, answerRpcId, artifacts.length > 0);
++      // The durable ticket sender owns the dispatch receipt and its final report.
++      // There is no direct message to send or mark as delivered on this path.
++      if (answerText === null) {
++        if (!promptRecorded) await this.#state.markSeen(messageId);
++        return;
++      }
+       let textDeliveryError = null;
+       let textReceipt = null;
+       try {
+--- a/plugin-src/host/channels/weixin/production.mjs
++++ b/plugin-src/host/channels/weixin/production.mjs
+@@ -157,6 +157,8 @@
+   });
+   const harness = new Harness({
+     ...connection,
++    weixinDispatchRecipients: (sessionId, rpcId, botId, sender) =>
++      ctx.get?.('botWeixinTicketDelivery')?.dispatchRecipients?.(sessionId, rpcId, botId, sender),
+     workspace: defaultWorkspace,
+     ungroupedWorkspace,
+     autostart: false,

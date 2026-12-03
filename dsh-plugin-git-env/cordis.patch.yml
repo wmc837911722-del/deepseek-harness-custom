@@ -1,0 +1,6 @@
+- id: subprocess
+  name: '@deepseek-ai/dsh-subprocess-local'
+  disabled: true
+- insert:
+    - id: git-env-subprocess
+      name: dsh-plugin-git-env

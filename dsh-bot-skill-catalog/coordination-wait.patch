@@ -1,0 +1,129 @@
+--- a/index.js
++++ b/index.js
+@@ -3165,22 +3165,42 @@
+    * `jobs.list`) and its subagents still running (`subagents.listChildren`, or `listDescendants` as
+    * Harness 0.2.2 has it). Nothing is waited for; a service that is missing counts nothing.
+    */
+-  async function backgroundOf(sessionId) {
++  async function backgroundOf(sessionId, requireKnown = false) {
+     let n = 0;
+-    const jobs = service(ctx, 'jobs');
+-    try {
+-      if (typeof jobs?.list === 'function') n += (jobs.list(sessionId) ?? []).filter((j) => j?.owner === sessionId && (j.status === 'running' || j.status === 'stopping')).length;
+-    } catch {
+-      // No job registry view for this Session.
+-    }
+     const subagents = service(ctx, 'subagents');
+     try {
+       const list = typeof subagents?.listChildren === 'function' ? subagents.listChildren.bind(subagents) : typeof subagents?.listDescendants === 'function' ? subagents.listDescendants.bind(subagents) : null;
+       if (list) n += ((await list(sessionId, AbortSignal.timeout(5000))) ?? []).filter((c) => c && c.kind !== 'diagnostic' && c.activity === 'running').length;
+     } catch {
+-      // A catalog that cannot be read counts nothing.
++      if (requireKnown) return Infinity;
++    }
++    const jobs = service(ctx, 'jobs');
++    try {
++      if (typeof jobs?.list === 'function') n += (jobs.list(sessionId) ?? []).filter((j) => j?.owner === sessionId && (j.status === 'running' || j.status === 'stopping')).length;
++    } catch {
++      if (requireKnown) return Infinity;
+     }
+     return n;
++  }
++
++  // Ending this model turn leaves its ticket open. The durable child-report relay wakes it.
++  function canWaitForChild(t, exec) {
++    const agent = exec.agent;
++    const sid = agent?.session?.id;
++    const parentId = t.requester?.ticketId;
++    const parent = parentId && tickets.get(parentId);
++    const archived = service(ctx, 'workspaceRegistry')?.archivedSessionIds;
++    const children = tickets.children(t.id).filter(child => !child.ended);
++    const batch = retryReportCalls.get(agent?.session);
++    return agent?.status === 'running' && !exec.signal?.aborted && !exec.parent && Boolean(exec.callId) && (soleReportCalls.get(agent?.session) === exec.callId ||
++        (batch?.report === exec.callId && batch.committed && children.some(c => c.id === batch.child))) &&
++      sid === t.sessionId && agents()?.get?.(sid) === agent && ticketOf(sid)?.id === t.id &&
++      !t.ended && !t.archivedAt && !archived?.includes(sid) && stageOf(t) === 'working' &&
++      (!parentId || (parent && !parent.ended && !parent.archivedAt)) &&
++      !pendingOf(agent).length && !parkedOf(t).length &&
++      children.length > 0 && children.every(child => child.requester?.kind === 'session' && child.requester.ticketId === t.id &&
++        child.requester.sessionId === sid && !child.archivedAt && !archived?.includes(child.sessionId) &&
++        ['working', 'queued'].includes(stageOf(child)));
+   }
+ 
+   /** The time a bot's home last spoke to a person (a reply in the timeline), for reminders. */
+@@ -3772,6 +3792,8 @@
+   const lastSeq = new Map();
+   // A terminal report can finish its own model step. A batch may have other results to act on.
+   const soleReportCalls = new WeakMap();
++  // A matched retry is safe only after its own successful tool/result is already committed.
++  const retryReportCalls = new WeakMap();
+   ctx.on('session/event', (session, event) => {
+     if (event?.type === 'turn/end') turnMedia.delete(session?.id);
+     if (Number.isSafeInteger(event?.seq) && session?.id) lastSeq.set(session.id, event.seq);
+@@ -3795,12 +3817,22 @@
+         tickets.touch(ticket.id);
+         if (event.type === 'assistant/message') {
+           const calls = (event.data?.message?.content ?? []).filter(block => block.type === 'tool-call');
++          retryReportCalls.delete(session);
++          if (calls.length === 2 && calls[0].name === 'bot_ticket' && calls[1].name === 'bot_send_message' &&
++              calls[0].id && calls[1].id && calls[0].id !== calls[1].id) {
++            retryReportCalls.set(session, { retry: calls[0].id, report: calls[1].id });
++          }
+           if (calls.length === 1 && calls[0].name === 'bot_send_message' && calls[0].id) {
+             soleReportCalls.set(session, calls[0].id);
+           } else {
+             soleReportCalls.delete(session);
+           }
++        } else if (event.type === 'tool/result') {
++          const batch = retryReportCalls.get(session);
++          const result = event.data?.message;
++          if (batch?.child && result?.toolCallId === batch.retry) batch.committed = result.isError === false;
+         } else if (event.type === 'step/end' || event.type === 'turn/end') {
++          retryReportCalls.delete(session);
+           soleReportCalls.delete(session);
+         }
+         if (event.type === 'user/message') {
+@@ -4967,6 +4999,7 @@
+         text: { type: 'string', required: true, description: 'The whole message or report.' },
+         ticket: { type: 'string', description: 'Id of an open task to add this message to.' },
+         status: { type: 'string', enum: REPORT_STATUSES, description: 'Required when reporting from a task conversation: progress (an update worth keeping), done (with the result), blocked, question.' },
++        wait_for_reports: { type: 'boolean', description: 'Only on your own progress report. When you have delegated and your only remaining work is to await child reports, set true on this call alone, or as the last call after retrying your child task, to end this turn; normal child reports resume this task. Omit if you still have work to do.' },
+         title: { type: 'string', description: 'A short title for a new task; taken from the first line of text when left out.' },
+         thread: { type: 'string', description: 'Only when this turn involves several topics or chats (the panel and a chat count as two): the thread (as the message header "(thread …)" shows it, or `panel` for the panel itself) the new task, or the message added to a task, is for. A new task then answers there, and follow-ups there reach it. Left out then, a new task is refused with the choices.' },
+         report_to: { type: 'string', enum: ['thread', 'me'], description: 'For a new task: "thread" (default) — its bot answers the person in the topic or chat the request came from; "me" — its reports come back to you.' },
+@@ -5012,6 +5045,8 @@
+             if (!waits && status !== 'progress' && !exec.parent && exec.callId &&
+                 exec.agent?.session?.id === sessionId && soleReportCalls.get(exec.agent.session) === exec.callId) {
+               exec.concludeTurn?.();
++            } else if (status === 'progress' && args.wait_for_reports === true && !unread && canWaitForChild(ticket, exec)) {
++              if (!await backgroundOf(sessionId, true) && canWaitForChild(ticket, exec) && tickets.flush()) exec.concludeTurn?.();
+             }
+             return { ok: true, text: said, ticket: row(ticket), to: face(to), from: face(sender) };
+           }
+@@ -5267,6 +5302,8 @@
+           said = action === 'stop' ? `Stopped task ${t.id} (${bot}).` : `Closed task ${t.id} (${bot}) as done.`;
+         } else if (action === 'retry') {
+           next = await retryTicket(t, sender ? { sender, senderSessionId: sessionId } : {});
++          const batch = retryReportCalls.get(exec.agent?.session);
++          if (!exec.parent && mine && batch && batch.retry === exec.callId) batch.child = next.id;
+           said = `Task ${t.id} (${bot}) is ${stageOf(next)} again; its report will arrive here by itself.`;
+         } else if (t.ended) {
+           said = `Task ${t.id} (${bot}) is ${stageOf(t)}; there is no work to report on. bot_recall reads its reports.`;
+--- a/lib/tickets.mjs
++++ b/lib/tickets.mjs
+@@ -762,10 +762,11 @@
+       return gone;
+     },
+ 
+-    /** Write what plain touches left in memory. */
++    /** Flush pending writes; return whether the complete current state reached its backing file. */
+     flush() {
+       load();
+       if (dirty) save();
+-    },
+-  };
+-}
++      return !dirty;
++    },
++  };
++}

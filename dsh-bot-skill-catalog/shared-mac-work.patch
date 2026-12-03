@@ -1,0 +1,315 @@
+--- a/client.js
++++ b/client.js
+@@ -892,6 +892,10 @@
+ 
+ .dshb-work-preview{display:flex;flex:0 0 clamp(266px,35%,350px);flex-direction:column;min-width:0;min-height:0;background:${C.base};border-left:1px solid ${C.border1}}
+ .dshb-work-preview-head{display:flex;align-items:center;gap:8px;padding:12px;border-bottom:1px solid ${C.border1}}
++.dshb-work-preview-title{flex:1;min-width:0;font-size:${FONT}}
++.dshb-work-preview-device,.dshb-work-preview-scope{color:${C.muted};font-size:${TINY};line-height:1.5}
++.dshb-work-preview-scope{margin:0;overflow-wrap:anywhere}
++.dshb-work-preview-head>button{flex:none}
+ .dshb-work-preview-body{display:flex;flex:1;flex-direction:column;min-height:0;gap:14px;padding:12px}
+ .dshb-work-preview-section{display:flex;flex-direction:column;gap:6px;min-width:0}
+ /* Keep only the selected, already retained guest paintable while its native sidebar stays hidden. */
+@@ -4257,6 +4261,7 @@
+     ];
+     /** Kinds of tool whose words name what they work on, when the Host sent it. */
+     const ACT_DETAIL = new Set(['run', 'read', 'edit', 'write', 'find', 'search', 'fetch', 'helper', 'skill', 'memory', 'recall']);
++    const DESKTOP_ACTIVITY_ACTIONS = new Set(['observe', 'click', 'type', 'key', 'scroll', 'drag']);
+     /** An activity as words: its dictionary key, the detail set off in it, and whether that detail is code. */
+     function activityWords(a) {
+       if (!a || typeof a !== 'object') return null;
+@@ -4265,6 +4270,12 @@
+       const tool = str(a.tool);
+       const short = tool.toLowerCase().split('__').pop();
+       const detail = str(a.detail).trim();
++      if (tool === 'codex_desktop_use') {
++        const [action, app] = detail.split(':');
++        if (!DESKTOP_ACTIVITY_ACTIONS.has(action)) return { key: 'act_desktop', detail: '' };
++        const label = app === 'chrome' || app === 'calculator' ? app : 'generic';
++        return { key: `act_desktop_${action}`, detail, detailKey: `act_desktop_app_${label}` };
++      }
+       const act = (ACT_TOOLS.find(([re]) => re.test(short)) ?? [null, 'tool'])[1];
+       if (act === 'send') return detail.startsWith('@') ? { key: 'act_delegate', detail } : detail.startsWith('#') ? { key: 'act_followup', detail: detail.slice(1) } : { key: 'act_report', detail: '' };
+       if (act === 'tool') return { key: 'act_tool', detail: tool.split('__').pop() || tool || '?', code: true };
+@@ -4274,7 +4285,7 @@
+     /** The activity in plain words (a title, a row of text). */
+     function activityLine(t, a) {
+       const w = activityWords(a);
+-      return w ? t(w.key, { detail: w.detail }) : '';
++      return w ? t(w.key, { detail: w.detailKey ? t(w.detailKey) : w.detail }) : '';
+     }
+     /** The activity in words, its detail set off (a command in code type). */
+     function ActivityWords({ t, a }) {
+@@ -4282,7 +4293,7 @@
+       if (!w) return null;
+       if (!w.detail) return h('span', { 'data-dsh-bots-act': w.key }, t(w.key));
+       const [before, after = ''] = t(w.key, { detail: '\u0000' }).split('\u0000');
+-      return h('span', { 'data-dsh-bots-act': w.key }, before, h('span', { className: w.code ? 'dshb-act-code' : 'dshb-act-detail' }, w.detail), after);
++      return h('span', { 'data-dsh-bots-act': w.key }, before, h('span', { className: w.code ? 'dshb-act-code' : 'dshb-act-detail' }, w.detailKey ? t(w.detailKey) : w.detail), after);
+     }
+     /** The Host's clock now, as far as this page can tell (its answers carry their time). */
+     const hostNow = () => Date.now() + (Number.isFinite(store.skew) ? store.skew : 0);
+@@ -9163,23 +9174,46 @@
+       );
+     }
+ 
+-    function workScreenChoice(choices, selected, env) {
++    function workScreenChoice(choices, selected, env, activity) {
+       if (selected) return choices.find((choice) => choice.key === selected);
++      if (activity?.tool === NATIVE_WORK_TOOL) {
++        const [action, app] = str(activity.detail).split(':');
++        if (!DESKTOP_ACTIVITY_ACTIONS.has(action) || app !== 'calculator') return undefined;
++        return choices.find((choice) => !choice.tabId && choice.ticketId === (activity.ticket ?? ''));
++      }
+       return choices.find((choice) => choice.tabId && env.workBrowserGuest?.(choice.sessionId, choice.tabId)) ??
+-        choices.find((choice) => !choice.tabId) ?? choices[0];
++        choices.find((choice) => choice.tabId);
+     }
+ 
+-    function BotWorkScreen({ t, bot, rows, env }) {
++    function BotWorkScreen({ t, bot, rows, activity, working, env }) {
+       const [, update] = useState(0);
+       const [selected, setSelected] = useState('');
+       useEffect(() => env.watchWorkBrowserTabs?.(() => update((count) => count + 1)), [env]);
+       const choices = workPreviewSources(env, bot, rows, t);
+-      const current = workScreenChoice(choices, selected, env);
+-      const pickSource = choices.length > 1 || (selected && !current && choices.length > 0);
++      const automatic = workScreenChoice(choices, '', env, activity);
++      const [recentNative, setRecentNative] = useState('');
++      const toolActive = activity?.kind === 'tool';
++      const activeNative = automatic && !automatic.tabId ? automatic.key : '';
++      const recentSource = choices.find((choice) => choice.key === recentNative);
++      const recentAvailable = Boolean(recentSource);
++      // The tool result settles the live action before its approved image expires.
++      useEffect(() => {
++        if (toolActive || !recentAvailable) {
++          setRecentNative(activeNative);
++          return;
++        }
++        const expiry = setTimeout(() => setRecentNative(''), NATIVE_WORK_FRAME_TTL_MS);
++        return () => clearTimeout(expiry);
++      }, [toolActive, activeNative, recentAvailable]);
++      const current = selected ? choices.find((choice) => choice.key === selected)
++        : (!toolActive ? recentSource : null) ?? automatic;
++      const pickSource = choices.length > 1 || (!current && choices.length > 0);
++      const emptyState = selected ? 'workPreviewSourceEnded' : working ? 'workPreviewScreenNoSource' : 'workPreviewScreenIdle';
+       return h(
+         'section',
+         { className: 'dshb-work-preview-section', 'aria-label': t('workPreviewScreen') },
+         h('h3', null, t('workPreviewScreen')),
++        env.isLocalMac?.() ? h('p', { className: 'dshb-work-preview-scope' }, t('workPreviewMacFrameScope')) : null,
+         pickSource ? h(
+           'select',
+           { className: 'dshb-input dshb-work-source', 'aria-label': t('workPreviewScreenSource'), value: current?.key ?? '', onChange: (event) => setSelected(event.target.value) },
+@@ -9191,12 +9225,13 @@
+               key: current.key, t, source: current, openSessionFeed: env.openWorkSessionFeed,
+               isActive: ({ sessionId, ticketId }) => env.canWatchNativeWork(bot.id) && activeWorkSession(bot.id, ticketId) === sessionId,
+             })
+-          : h('span', { className: 'dshb-work-frame-idle', role: 'status' }, t(selected ? 'workPreviewSourceEnded' : 'workPreviewScreenIdle')),
++          : h('span', { className: 'dshb-work-frame-idle', role: 'status' }, t(emptyState)),
+       );
+     }
+ 
+     const NATIVE_WORK_TOOL = 'codex_desktop_use';
+     const MAX_NATIVE_FRAME_BYTES = 8 * 1024 * 1024;
++    const NATIVE_WORK_FRAME_TTL_MS = 8000;
+     const NATIVE_WORK_MEDIA = ['image/png', 'image/jpeg', 'image/webp'];
+ 
+     function nativeWorkAttachment(message) {
+@@ -9311,7 +9346,7 @@
+                 data?.byteLength !== attachment.bytes || data.byteLength > MAX_NATIVE_FRAME_BYTES) return;
+               currentUrl = URL.createObjectURL(new Blob([data], { type: attachment.mediaType }));
+               setFrame(currentUrl);
+-              expires = setTimeout(clear, 8000);
++              expires = setTimeout(clear, NATIVE_WORK_FRAME_TTL_MS);
+             }).catch(() => {});
+           }, clear);
+         };
+@@ -9340,7 +9375,8 @@
+       useEffect(() => { closeButton.current?.focus(); }, []);
+       const { data, failed } = useJson(`tickets?bot=${encodeURIComponent(bot.id)}&archived=0&limit=30`, STATE_POLL_MS * 2);
+       const { open, recent } = botWorkRows(bot.id, Array.isArray(data?.items) ? data.items : [], liveTasks(), store.state?.attention ?? []);
+-      const working = live.status === 'running' || Boolean(live.activity);
++      const activity = live.activity ?? botTaskActivity(bot.id);
++      const working = live.status === 'running' || Boolean(activity) || open.some((row) => row.stage === 'working');
+       const showSession = (sessionId) => {
+         if (!sessionId || env.openSession?.(sessionId) !== true) toast(t('openFailed'), 'error');
+       };
+@@ -9381,13 +9417,13 @@
+           'div',
+           { className: 'dshb-work-preview-head' },
+           Icon.eye(15),
+-          h('strong', { style: { flex: 1, fontSize: FONT } }, t('workPreview')),
++          h('strong', { className: 'dshb-work-preview-title' }, t('workPreview')),
++          env.isLocalMac?.() ? h('span', { className: 'dshb-work-preview-device' }, t('workPreviewSharedMac')) : null,
+           h('button', { ref: closeButton, type: 'button', className: 'dshb-btn dshb-btn-ghost dshb-btn-sm dshb-btn-icon', title: t('workPreviewClose'), 'aria-label': t('workPreviewClose'), onClick: onClose }, Icon.close(14)),
+         ),
+         h(
+           'div',
+           { className: 'dshb-work-preview-body dshb-scroll' },
+-          h(BotWorkScreen, { t, bot, rows: open, env }),
+           h(
+             'section',
+             { className: 'dshb-work-preview-section' },
+@@ -9396,9 +9432,10 @@
+               'div',
+               { className: 'dshb-work-preview-live', 'data-dsh-bots-work-preview-home': true },
+               h(StatusDot, { status: working ? 'running' : live.status ?? 'offline', size: 7 }),
+-              live.activity ? h(LiveLine, { t, a: live.activity }) : working ? t('workingPlain') : t('workPreviewIdle'),
++              activity ? h(LiveLine, { t, a: activity }) : working ? t('workingPlain') : t('workPreviewIdle'),
+             ),
+           ),
++          h(BotWorkScreen, { t, bot, rows: open, activity, working, env }),
+           h(
+             'section',
+             { className: 'dshb-work-preview-section' },
+@@ -12069,6 +12106,16 @@
+         act_plan: 'Updating its plan',
+         act_job: 'Checking a background job',
+         act_office: 'Working on a document',
++        act_desktop: 'Mac desktop action requested',
++        act_desktop_app_chrome: 'Chrome',
++        act_desktop_app_calculator: 'Calculator',
++        act_desktop_app_generic: 'a Mac app',
++        act_desktop_observe: 'Request to inspect {detail}',
++        act_desktop_click: 'Click requested in {detail}',
++        act_desktop_type: 'Text entry requested in {detail}',
++        act_desktop_key: 'Keyboard action requested in {detail}',
++        act_desktop_scroll: 'Scroll requested in {detail}',
++        act_desktop_drag: 'Drag requested in {detail}',
+         act_tool: 'Using {detail}',
+         composer: 'Message @{handle}',
+         composerHint: 'Enter to send · Shift+Enter for a new line · paste or drop images',
+@@ -12127,27 +12174,30 @@
+         workPreview: 'Work preview',
+         workPreviewClose: 'Close work preview',
+         workPreviewActivity: 'Current activity',
+-        workPreviewIdle: 'No activity in the main conversation',
++        workPreviewIdle: 'No action in progress',
+         workPreviewOpen: 'Open tasks',
+         workPreviewRecent: 'Recently closed',
+         workPreviewNative: 'Open original conversation',
+         workPreviewOpenTask: 'Open original conversation for {title}',
+-        workPreviewBrowser: 'Open browser',
+-        workPreviewBrowserTask: 'Open the browser for {title}',
++        workPreviewBrowser: 'Open Harness browser',
++        workPreviewBrowserTask: 'Open the Harness browser for {title}',
+         workPreviewBrowserUnavailable: 'The workspace browser is no longer available.',
+-        workPreviewScreen: 'Live view',
+-        workPreviewScreenIdle: 'No browser view is active for this Bot.',
++        workPreviewScreen: 'Picture preview',
++        workPreviewScreenIdle: 'A view appears during supported actions.',
+         workPreviewScreenSource: 'Choose a view',
+         workPreviewSourceEnded: 'The selected view has ended.',
+         workPreviewMainSession: 'Main conversation',
+-        workPreviewNamedBrowser: '{name} · Browser',
+-        workPreviewNativeChoice: '{name} · Calculator snapshot',
++        workPreviewNamedBrowser: '{name} · Harness browser live view',
++        workPreviewNativeChoice: '{name} · Approved Calculator snapshot',
+         workPreviewNativeFrame: 'Latest authorized Calculator view',
+         workPreviewNativeWaiting: 'Waiting for an approved Calculator screenshot…',
+-        workPreviewBrowserChoice: '{name} · Tab {index}',
+-        workPreviewBrowserFrame: 'Live view of the conversation browser',
++        workPreviewBrowserChoice: '{name} · Harness browser tab {index}',
++        workPreviewBrowserFrame: 'Live view of the Harness browser',
+         workPreviewFrameWaiting: 'Waiting for the browser view…',
+         workPreviewFrameUnavailable: 'This tab has no view available right now.',
++        workPreviewSharedMac: 'Shared Mac',
++        workPreviewMacFrameScope: 'Preview shows the Harness browser or approved Calculator snapshots.',
++        workPreviewScreenNoSource: 'Work is in progress. There is no view for the current action.',
+         setDispatcher: 'Set as dispatcher',
+         nowDispatcher: '{name} is now the dispatcher.',
+         more: 'More',
+@@ -13330,6 +13380,16 @@
+         act_plan: '更新计划',
+         act_job: '查看后台任务',
+         act_office: '处理文档',
++        act_desktop: '请求操作这台 Mac',
++        act_desktop_app_chrome: 'Chrome',
++        act_desktop_app_calculator: '计算器',
++        act_desktop_app_generic: '本机应用',
++        act_desktop_observe: '请求查看 {detail}',
++        act_desktop_click: '请求在 {detail} 中点按',
++        act_desktop_type: '请求在 {detail} 中输入',
++        act_desktop_key: '请求在 {detail} 中按键',
++        act_desktop_scroll: '请求在 {detail} 中滚动',
++        act_desktop_drag: '请求在 {detail} 中拖动',
+         act_tool: '使用 {detail}',
+         composer: '给 @{handle} 发消息',
+         composerHint: 'Enter 发送 · Shift+Enter 换行 · 可粘贴或拖入图片',
+@@ -13388,27 +13448,30 @@
+         workPreview: '工作现场',
+         workPreviewClose: '关闭工作现场',
+         workPreviewActivity: '当前动作',
+-        workPreviewIdle: '主会话暂无正在执行的动作',
++        workPreviewIdle: '当前没有正在执行的动作',
+         workPreviewOpen: '手头任务',
+         workPreviewRecent: '最近结束',
+         workPreviewNative: '打开原会话',
+         workPreviewOpenTask: '打开任务「{title}」的原会话',
+-        workPreviewBrowser: '打开浏览器',
+-        workPreviewBrowserTask: '打开任务「{title}」的浏览器',
++        workPreviewBrowser: '打开 Harness 浏览器',
++        workPreviewBrowserTask: '打开任务「{title}」的 Harness 浏览器',
+         workPreviewBrowserUnavailable: '这个工作区的浏览器已不可用。',
+-        workPreviewScreen: '实时画面',
+-        workPreviewScreenIdle: '这个 Bot 暂无可预览的画面。',
++        workPreviewScreen: '画面预览',
++        workPreviewScreenIdle: '有可预览的操作时，画面会显示在这里。',
+         workPreviewScreenSource: '选择要查看的画面',
+         workPreviewSourceEnded: '所选画面已结束。',
+         workPreviewMainSession: '主会话',
+-        workPreviewNamedBrowser: '{name} · 会话浏览器',
+-        workPreviewNativeChoice: '{name} · 计算器操作快照',
++        workPreviewNamedBrowser: '{name} · Harness 浏览器实时画面',
++        workPreviewNativeChoice: '{name} · 已授权的计算器快照',
+         workPreviewNativeFrame: '计算器最近一次已授权的操作画面',
+         workPreviewNativeWaiting: '等待计算器返回已授权的画面…',
+-        workPreviewBrowserChoice: '{name} · 标签 {index}',
+-        workPreviewBrowserFrame: '会话浏览器实时画面',
++        workPreviewBrowserChoice: '{name} · Harness 浏览器标签 {index}',
++        workPreviewBrowserFrame: 'Harness 内嵌浏览器实时画面',
+         workPreviewFrameWaiting: '等待浏览器画面…',
+         workPreviewFrameUnavailable: '当前标签暂时没有可预览的画面。',
++        workPreviewSharedMac: '共用此 Mac',
++        workPreviewMacFrameScope: '画面来自 Harness 内嵌浏览器，或已授权的计算器操作快照。',
++        workPreviewScreenNoSource: 'Bot 正在工作，当前动作暂无可预览的画面。',
+         setDispatcher: '设为调度者',
+         nowDispatcher: '{name} 现在是调度者。',
+         more: '更多',
+@@ -15289,6 +15352,7 @@
+           },
+           /** Show a Harness conversation (a task's own one); false when it cannot. */
+           openSession: (id) => openSession(id),
++          isLocalMac: () => globalThis.dshDesktop?.protocolVersion === 1 && document.documentElement.dataset.platform === 'darwin',
+           workBrowserTab: (id) => botWorkBrowserTab(service('sidebarRight'), id),
+           workBrowserTabs: (id) => {
+             if (globalThis.dshDesktop?.protocolVersion !== 1) return [];
+--- a/lib/activity.mjs
++++ b/lib/activity.mjs
+@@ -76,6 +76,11 @@
+ const FIND = new Set(['grep', 'glob', 'ls', 'find', 'search_files', 'list_files', 'list_directory', 'ripgrep']);
+ const SEARCH = new Set(['web_search', 'search', 'websearch', 'tavily_search', 'exa_search', 'brave_search', 'google_search']);
+ const FETCH = new Set(['web_fetch', 'fetch', 'webfetch', 'browse', 'open_url']);
++const DESKTOP_ACTIONS = new Set(['observe', 'click', 'type', 'key', 'scroll', 'drag']);
++const DESKTOP_APP_LABELS = new Map([
++  ['com.google.chrome', 'chrome'],
++  ['com.apple.calculator', 'calculator'],
++]);
+ 
+ /**
+  * A tool call as the panel shows it: `{tool, detail}`, `tool` the call's name (clipped) and
+@@ -91,6 +96,12 @@
+ export function summarizeCall(name, rawArgs, opts = {}) {
+   const tool = clipLine(String(name ?? 'tool'), 60) || 'tool';
+   const args = argsOf(rawArgs);
++  if (name === 'codex_desktop_use') {
++    if (!DESKTOP_ACTIONS.has(args.action)) return { tool };
++    const app = typeof args.app === 'string' ? DESKTOP_APP_LABELS.get(args.app.toLowerCase()) : undefined;
++    // Publish action and app categories only, never the original desktop tool arguments.
++    return { tool, detail: `${args.action}:${app ?? 'app'}` };
++  }
+   const short = tool.toLowerCase().split('__').pop();
+   let detail = '';
+   if (SHELL.has(short)) detail = firstLine(first(args, ['command', 'cmd', 'script', 'commands']));

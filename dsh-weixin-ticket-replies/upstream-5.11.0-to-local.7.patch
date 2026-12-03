@@ -1,0 +1,1720 @@
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@xmanrui/dsh-im",
+-  "version": "5.11.0",
++  "version": "5.11.0+local.weixintickets.7",
+   "icon": "./assets/logo-plugin-message-link-gradient.webp",
+   "description": "把微信、飞书、企微、钉钉、QQ、Telegram、WhatsApp、Slack、Discord、Matrix接入DSH。 Connect Telegram, WhatsApp, Slack, Discord, Matrix, WeChat, Feishu, WeCom, DingTalk, and QQ to DSH.",
+   "keywords": [
+--- a/plugin-src/host/channels/shared/binding-events.mjs
++++ b/plugin-src/host/channels/shared/binding-events.mjs
+@@ -89,10 +89,12 @@
+     const setSession = state.setSession;
+     if (typeof setSession !== 'function') return state;
+ 
+-    state.setSession = async (key, sessionId) => {
++    state.setSession = async (key, sessionId, ...options) => {
+       const previous = previousSession(state, key);
+-      const result = await setSession.call(state, key, sessionId);
++      const result = await setSession.call(state, key, sessionId, ...options);
+       if (result === false) return result;
++      // Refreshing an existing Atlas route only updates its persisted provenance or navigation.
++      if (options[0]?.atlasBotId && (previous === sessionId || previousSession(state, key) !== sessionId)) return result;
+       if (previous !== null && previous !== sessionId) unbind(botId, key, previous);
+       bind(botId, key, sessionId);
+       return result;
+--- a/plugin-src/host/channels/weixin/production.mjs
++++ b/plugin-src/host/channels/weixin/production.mjs
+@@ -29,6 +29,7 @@
+ import { createHarnessCommandExecutor } from '../../harness-command-executor.mjs';
+ import { harnessConnection } from '../../harness-connection.mjs';
+ import { createHarnessSessionExecutors } from '../../harness-session-coordinator.mjs';
++import { installTicketReplies } from '../../weixin-ticket-replies/install.mjs';
+ import {
+   getInboundTtlRuntime,
+   registerInboundTtlWorkspaces,
+@@ -156,6 +157,8 @@
+   });
+   const harness = new Harness({
+     ...connection,
++    weixinDispatchRecipients: (sessionId, rpcId, botId, sender) =>
++      ctx.get?.('botWeixinTicketDelivery')?.dispatchRecipients?.(sessionId, rpcId, botId, sender),
+     workspace: defaultWorkspace,
+     ungroupedWorkspace,
+     autostart: false,
+@@ -217,6 +220,17 @@
+         }
+       }
+     },
++  });
++  ctx.inject?.(['sessions', 'dshIm'], async (ticketCtx) => {
++    try {
++      await installTicketReplies(ticketCtx, {
++        dshHome: config.dshHome,
++        currentOwner: (botId) => coreController.readyTicketOwner(botId),
++        send: (botId, toUserId, text) => coreController.sendTicketResult(botId, toUserId, text),
++      });
++    } catch (error) {
++      logger.error?.('[dsh-weixin] ticket replies were not activated:', error?.code ?? error?.name);
++    }
+   });
+   const workspaceController = createWorkspaceAwareController(coreController, {
+     harness,
+--- a/plugin-src/host/harness-session-coordinator.mjs
++++ b/plugin-src/host/harness-session-coordinator.mjs
+@@ -116,8 +116,8 @@
+   };
+ }
+ 
+-function createFileIngressExecutor(agents, { inboundTtlService } = {}) {
+-  return ({ sessionId, workspace, files, signal }) => {
++function createFileIngressExecutor(ctx, agents, { inboundTtlService } = {}) {
++  return ({ sessionId, workspace, files, signal, nativeFiles }) => {
+     const agent = agents.get(sessionId);
+     const attachedWorkspace = agent?.session?.header?.cwd;
+     const exactWorkspace = typeof attachedWorkspace === 'string' && attachedWorkspace
+@@ -129,7 +129,11 @@
+         'The Harness Session workspace is unavailable for inbound files.',
+       );
+     }
++    const uploads = nativeFiles ? ctx?.get?.('fileUploads') : null;
+     const staged = stageInboundFiles({ files }, {
++      ...(typeof uploads?.uploadStream === 'function'
++        ? { uploadFile: request => uploads.uploadStream({ ...request, sessionId }) }
++        : {}),
+       workspace: exactWorkspace,
+       signal,
+       ...(inboundTtlService ? { retention: inboundTtlService.stagingRetention() } : {}),
+@@ -178,6 +182,6 @@
+     sessionMaintenanceExecutor: sessionMaintenanceExecutor
+       ?? (agents ? createSessionMaintenanceExecutor(agents) : undefined),
+     fileIngressExecutor: fileIngressExecutor
+-      ?? createFileIngressExecutor(agents ?? { get: () => undefined }, { inboundTtlService }),
++      ?? createFileIngressExecutor(ctx, agents ?? { get: () => undefined }, { inboundTtlService }),
+   };
+ }
+--- a/plugin-src/host/index.mjs
++++ b/plugin-src/host/index.mjs
+@@ -1,4 +1,5 @@
+ import { installGroupHistoryTools } from '../../src/channels/shared/group-history-access.mjs';
++import { describeDshImInputOrigin } from '../../src/channels/shared/harness-client.mjs';
+ import { apply as applyDingtalk } from './channels/dingtalk/index.mjs';
+ import { apply as applyDiscord } from './channels/discord/index.mjs';
+ import { apply as applyOffice } from './channels/office/index.mjs';
+@@ -149,6 +150,7 @@
+           // Prompt assembly is synchronous, so a caller that needs the identity
+           // before the first step cannot await the async variant.
+           describeConversationSync: (sessionId) => deliveryService.describeConversationSync(sessionId),
++          describeInputOrigin: (sessionId, rpcId) => describeDshImInputOrigin(ctx.root ?? ctx, sessionId, rpcId),
+           describeBot: (botId) => deliveryService.describeBot(botId),
+           sendChecked: (botId, targetId, text, options) => deliveryService.sendChecked(botId, targetId, text, options),
+           send: (botId, targetId, text, options) => (
+--- /dev/null
++++ b/plugin-src/host/weixin-ticket-replies/capture.mjs
+@@ -0,0 +1,131 @@
++import { createHash } from 'node:crypto';
++
++function digest(content) {
++  const keysInOrder = (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
++    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value;
++  return createHash('sha256').update(JSON.stringify(content, keysInOrder)).digest('hex');
++}
++
++const contextKinds = new Set(['runtime-context', 'skill-catalog', 'time-context']);
++const nonempty = value => typeof value === 'string' && value.trim().length > 0;
++
++function isContext(message) {
++  const source = message.source;
++  // Harness serializes these native notices and resolved skill instructions as
++  // user/message. Their structured origin distinguishes them from a new input.
++  return contextKinds.has(source?.kind) ||
++    (source?.kind === 'model-selection' && source.form === 'notice') ||
++    (source?.kind === 'skill-invocation' && source.form === 'instructions') || (
++    source?.kind === 'agent-message' && source.form === 'relay' &&
++    /^bots:shown:/.test(message.id)
++  );
++}
++
++function dispatchArgs(raw, sessionId) {
++  try {
++    const args = typeof raw === 'string' ? JSON.parse(raw) : raw;
++    const thread = String(args?.thread ?? '').trim().replace(/^thread\//, '');
++    const ownPanel = 'panel:' + sessionId.replace(/%/g, '%25').replace(/:/g, '%3A');
++    return nonempty(args?.to) && !args.status && !args.ticket &&
++      (!thread || thread.toLowerCase() === 'panel' || thread === ownPanel);
++  } catch {
++    return false;
++  }
++}
++
++// The existing return route consumes its proof once. Allow both listeners to use
++// that verified message in either order without exposing channel identities.
++export function createMediaOrigins(peekOrigin, getBinding) {
++  const verified = new WeakMap();
++  function scope(origin) {
++    return nonempty(origin?.botId) && nonempty(origin?.sender)
++      ? 'weixin:' + digest([origin.botId, origin.sender]) : undefined;
++  }
++  return {
++    remember(sessionId, message, hash, origin) {
++      verified.set(message, { sessionId, rpcId: message.source.rpcId, messageId: message.id, hash, scope: scope(origin) });
++    },
++    forTicket(id) {
++      const bound = getBinding?.(id);
++      return scope(bound && { botId: bound.botId, sender: bound.toUserId });
++    },
++    forMessage(sessionId, message) {
++      const rpc = message?.source?.kind === 'user' && !message.source.principal && message.source.rpcId;
++      if (!nonempty(sessionId) || !nonempty(rpc) || !nonempty(message.id) || !Array.isArray(message.content)) return;
++      const hash = digest(message.content);
++      const record = verified.get(message);
++      if (record?.sessionId === sessionId && record.rpcId === rpc && record.messageId === message.id && record.hash === hash) return record.scope;
++      return scope(peekOrigin(sessionId, rpc, message.id, hash));
++    },
++  };
++}
++
++export function captureTickets({ describeInputOrigin, admitInput, admittedOrigin, bindTicket, rememberMediaOrigin }) {
++  const turns = new Map();
++  return (session, event) => {
++    const id = session?.id;
++    if (!nonempty(id) || id.startsWith('ticket-') || !event) return false;
++    const d = event.data ?? {};
++    // The desktop queue editor preserves source.rpcId and message.id when changing content.
++    // Attest the initially enqueued message before a turn can pick it up or anybody can edit it.
++    if (event.type === 'agent/inbox/spliced' && !d.removedCount) {
++      for (const message of d.inserted ?? []) {
++        const rpc = message.source?.kind === 'user' && !message.source.principal && message.source.rpcId;
++        if (!nonempty(rpc) || !nonempty(message.id) || !Array.isArray(message.content)) continue;
++        const origin = describeInputOrigin(id, rpc);
++        if (origin?.channel === 'weixin' && origin.isOwner === true && origin.sessionId === id &&
++            origin.rpcId === rpc && nonempty(origin.botId) && nonempty(origin.sender)) {
++          admitInput(origin, message.id, digest(message.content));
++        }
++      }
++      return false;
++    }
++    if (event.type === 'turn/start') {
++      turns.set(id, { turn: d.turn, origin: null, rpcIds: new Set(), mixed: false, calls: new Map() });
++      return false;
++    }
++    if (event.type === 'turn/end') {
++      if (turns.get(id)?.turn === d.turn) turns.delete(id);
++      return false;
++    }
++    const state = turns.get(id);
++    if (!state || state.mixed) return false;
++    if (event.type === 'user/message') {
++      if (isContext(d)) return false;
++      const rpc = d.source?.kind === 'user' && !d.source.principal && d.source.rpcId;
++      const hash = nonempty(rpc) && nonempty(d.id) && Array.isArray(d.content) && digest(d.content);
++      const origin = hash && admittedOrigin(id, rpc, d.id, hash);
++      if (origin) rememberMediaOrigin?.(id, d, hash, origin);
++      if (!origin ||
++          (state.origin && (state.origin.botId !== origin.botId || state.origin.sender !== origin.sender))) {
++        state.mixed = true;
++        state.calls.clear();
++      } else {
++        state.origin = origin;
++        state.rpcIds.add(rpc);
++      }
++      return false;
++    }
++    if (!state.origin || d.turn !== state.turn || !Number.isSafeInteger(event.time)) return false;
++    if (event.type === 'tool/call' && d.name === 'bot_send_message' && nonempty(d.callId) && dispatchArgs(d.arguments, id)) {
++      state.calls.set(d.callId, { started: event.time, rpcIds: [...state.rpcIds] });
++    }
++    if (event.type !== 'tool/result') return false;
++    const message = d.message;
++    const call = state.calls.get(message?.toolCallId);
++    if (!call) return false;
++    state.calls.delete(message.toolCallId);
++    const ticket = d.meta?.ticket;
++    // Bots' tool presentation summarizes the requester as a bot. The durable ticket
++    // stores its full requester Session and is checked again before delivery.
++    if (message.isError !== false || !nonempty(ticket?.id) || ticket.requester?.kind !== 'bot' ||
++        !nonempty(ticket.requester.botId) || ticket.requester.botId !== d.meta?.from?.id ||
++        ticket.botId !== d.meta?.to?.id || !nonempty(ticket.botId) || ticket.via || ticket.board ||
++        !Number.isSafeInteger(ticket.createdAt) || ticket.createdAt < call.started || ticket.createdAt > event.time) return false;
++    return bindTicket({
++      ticketId: ticket.id, sessionId: id, botId: state.origin.botId,
++      toUserId: state.origin.sender, boundAt: ticket.createdAt,
++      rpcIds: call.rpcIds, assignee: d.meta.to.name || d.meta.to.handle,
++    });
++  };
++}
+--- /dev/null
++++ b/plugin-src/host/weixin-ticket-replies/install.mjs
+@@ -0,0 +1,83 @@
++import { homedir } from 'node:os';
++import { join } from 'node:path';
++import { captureTickets, createMediaOrigins } from './capture.mjs';
++import { openLedger } from './ledger.mjs';
++import { createDelivery, readBotReports } from './delivery.mjs';
++import { weixinAnswerText } from './reply-text.mjs';
++
++export function installTicketReplies(ctx, { dshHome, currentOwner, send }) {
++  const home = dshHome || process.env.DSH_HOME || join(homedir(), '.dsh');
++  const logger = typeof ctx.logger === 'function' ? ctx.logger('weixin-ticket-replies') : (ctx.logger ?? console);
++  ctx.effect(() => {
++    const ledger = openLedger(join(home, 'integrations', 'weixin-ticket-replies'));
++    const recovered = ledger.recoverInterrupted();
++    if (recovered) logger.warn?.(`Weixin ticket replies: ${recovered} interrupted deliveries require verification`);
++    const lifecycle = new AbortController();
++    const delivery = createDelivery({ ledger, signal: lifecycle.signal, ...readBotReports(join(home, 'cache', 'bots')), currentOwner, send });
++    const origins = createMediaOrigins(ledger.peekOrigin, ledger.getBinding);
++    ctx.provide?.('botMediaOrigins', Object.freeze({ forMessage: origins.forMessage, forTicket: origins.forTicket }));
++    ctx.provide?.('botWeixinTicketDelivery', Object.freeze({
++      hasDispatch: ledger.hasDispatch,
++      dispatchRecipients: ledger.dispatchRecipients,
++      hasReplyText: text => Boolean(weixinAnswerText(text)),
++      state(ticketId, sessionId, messageId, reportedAt) {
++        if (ledger.getBinding(ticketId)?.sessionId !== sessionId) return null;
++        const row = ledger.getDelivery(messageId);
++        return row?.ticketId === ticketId && row.reportedAt === reportedAt && row.reportKey ? row.state : null;
++      },
++    }));
++    const capture = captureTickets({
++      rememberMediaOrigin: origins.remember,
++      describeInputOrigin: (id, rpc) => ctx.dshIm.describeInputOrigin(id, rpc),
++      admitInput: ledger.admitInput,
++      admittedOrigin: ledger.admittedOrigin,
++      bindTicket: ledger.bindTicket,
++    });
++    let dirty = false;
++    let stopped = false;
++    let running;
++    function schedule() {
++      if (stopped) return;
++      dirty = true;
++      if (running) return;
++      running = Promise.resolve().then(async () => {
++        while (dirty && !stopped) {
++          dirty = false;
++          if (ledger.listBindings().length === 0) continue;
++          const { uncertain, sent } = await delivery.reconcile();
++          if (uncertain) logger.warn?.(`Weixin ticket replies: ${uncertain} deliveries require verification`);
++          if (sent) logger.info?.(`Weixin ticket replies: ${sent} reports accepted`);
++          if (sent || uncertain) ctx.emit?.('dsh-im/weixin-ticket-deliveries-updated');
++        }
++      }).catch(() => logger.warn?.('Weixin ticket replies: reconciliation failed, will recheck'))
++        .finally(() => {
++          running = undefined;
++          if (dirty && !stopped) schedule();
++        });
++    }
++    const unsubscribe = ctx.on('session/event', (session, event) => {
++      if (stopped) return;
++      try {
++        const bound = capture(session, event);
++        const ticketSession = session?.id?.startsWith('ticket-');
++        if (bound || (ticketSession && (event?.type === 'turn/end' || (event?.type === 'tool/result' && event.data?.meta?.ticket)))) schedule();
++      } catch {
++        logger.warn?.('Weixin ticket replies: could not process a session event');
++      }
++    }, { global: true });
++    const unsubscribeSummary = ctx.on('bots/weixin-summary-ready', schedule, { global: true });
++    const timer = setInterval(schedule, 60_000);
++    timer.unref?.();
++    logger.info?.('Weixin ticket replies ready');
++    schedule();
++    return () => {
++      stopped = true;
++      lifecycle.abort();
++      clearInterval(timer);
++      if (typeof unsubscribe === 'function') unsubscribe();
++      if (typeof unsubscribeSummary === 'function') unsubscribeSummary();
++      if (running) return running.finally(() => ledger.close());
++      ledger.close();
++    };
++  }, 'weixin-ticket-replies');
++}
+--- /dev/null
++++ b/plugin-src/host/weixin-ticket-replies/ledger.mjs
+@@ -0,0 +1,252 @@
++import { randomUUID } from 'node:crypto';
++import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync } from 'node:fs';
++import { join } from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++
++const schema = `
++  CREATE TABLE IF NOT EXISTS admitted_inputs (
++    session_id TEXT NOT NULL, rpc_id TEXT NOT NULL, message_id TEXT NOT NULL,
++    bot_id TEXT NOT NULL, sender TEXT NOT NULL, content_hash TEXT NOT NULL,
++    admitted_at INTEGER NOT NULL,
++    PRIMARY KEY (session_id, rpc_id)
++  ) STRICT;
++
++  CREATE TABLE IF NOT EXISTS ticket_bindings (
++    ticket_id TEXT PRIMARY KEY,
++    session_id TEXT NOT NULL,
++    bot_id TEXT NOT NULL,
++    to_user_id TEXT NOT NULL,
++    bound_at INTEGER NOT NULL CHECK (bound_at >= 0)
++  ) STRICT;
++
++  CREATE TABLE IF NOT EXISTS deliveries (
++    message_id TEXT PRIMARY KEY,
++    ticket_id TEXT NOT NULL REFERENCES ticket_bindings (ticket_id),
++    reported_at INTEGER NOT NULL CHECK (reported_at >= 0),
++    report_key TEXT,
++    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'sending', 'sent', 'uncertain')),
++    claim_token TEXT,
++    CHECK ((state = 'pending') = (claim_token IS NULL))
++  ) STRICT;
++
++  CREATE INDEX IF NOT EXISTS deliveries_by_state ON deliveries (state, reported_at, message_id);
++
++  CREATE TABLE IF NOT EXISTS dispatch_receipts (
++    ticket_id TEXT PRIMARY KEY REFERENCES ticket_bindings(ticket_id),
++    message_id TEXT NOT NULL UNIQUE REFERENCES deliveries(message_id),
++    assignee TEXT NOT NULL
++  ) STRICT;
++  CREATE TABLE IF NOT EXISTS dispatch_inputs (
++    ticket_id TEXT NOT NULL REFERENCES dispatch_receipts(ticket_id),
++    rpc_id TEXT NOT NULL,
++    PRIMARY KEY(ticket_id, rpc_id)
++  ) STRICT;
++`;
++
++const bindingColumns = 'ticket_id AS ticketId, session_id AS sessionId, bot_id AS botId, to_user_id AS toUserId, bound_at AS boundAt';
++const deliveryColumns = 'message_id AS messageId, ticket_id AS ticketId, reported_at AS reportedAt, report_key AS reportKey, state, claim_token AS claimToken';
++
++function nonempty(value) {
++  return typeof value === 'string' && value.trim().length > 0;
++}
++
++function validTime(value) {
++  return Number.isSafeInteger(value) && value >= 0;
++}
++
++function plain(row) {
++  return row ? { ...row } : null;
++}
++
++function privateDatabaseFile(directory) {
++  mkdirSync(directory, { recursive: true, mode: 0o700 });
++  if (!lstatSync(directory).isDirectory()) throw new Error('Invalid ticket reply ledger directory');
++  chmodSync(directory, 0o700);
++
++  const path = join(directory, 'deliveries.sqlite3');
++  const file = openSync(path, constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
++  try {
++    const stat = fstatSync(file);
++    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Invalid ticket reply ledger file');
++    fchmodSync(file, 0o600);
++  } finally {
++    closeSync(file);
++  }
++  return path;
++}
++
++export function openLedger(directory) {
++  const db = new DatabaseSync(privateDatabaseFile(directory), { timeout: 3_000 });
++  try {
++    db.exec('BEGIN IMMEDIATE');
++    db.exec(schema);
++    if (!db.prepare('PRAGMA table_info(deliveries)').all().some((column) => column.name === 'report_key')) {
++      db.exec('ALTER TABLE deliveries ADD COLUMN report_key TEXT');
++    }
++    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS deliveries_by_report ON deliveries (ticket_id, report_key)');
++    db.exec('COMMIT');
++    return ledgerMethods(db);
++  } catch (error) {
++    db.close();
++    throw error;
++  }
++}
++
++function ledgerMethods(db) {
++  const admit = db.prepare(`INSERT INTO admitted_inputs VALUES (?, ?, ?, ?, ?, ?, ?)
++    ON CONFLICT (session_id, rpc_id) DO NOTHING`);
++  const consumeOrigin = db.prepare(`DELETE FROM admitted_inputs
++    WHERE session_id = ? AND rpc_id = ? AND message_id = ? AND content_hash = ? AND admitted_at >= ?
++    RETURNING bot_id AS botId, sender`);
++  const peekOrigin = db.prepare(`SELECT bot_id AS botId, sender FROM admitted_inputs
++    WHERE session_id = ? AND rpc_id = ? AND message_id = ? AND content_hash = ? AND admitted_at >= ?`);
++  const prune = db.prepare('DELETE FROM admitted_inputs WHERE admitted_at < ?');
++  const oldestInput = () => Date.now() - 7 * 24 * 60 * 60 * 1000;
++  prune.run(oldestInput());
++  const insertBinding = db.prepare(`
++    INSERT INTO ticket_bindings (ticket_id, session_id, bot_id, to_user_id, bound_at)
++    VALUES (?, ?, ?, ?, ?) ON CONFLICT (ticket_id) DO NOTHING
++  `);
++  const readBinding = db.prepare(`SELECT ${bindingColumns} FROM ticket_bindings WHERE ticket_id = ?`);
++  const readBindings = db.prepare(`SELECT ${bindingColumns} FROM ticket_bindings ORDER BY bound_at, ticket_id`);
++  const insertReceipt = db.prepare('INSERT INTO dispatch_receipts (ticket_id, message_id, assignee) VALUES (?, ?, ?)');
++  const insertInput = db.prepare('INSERT INTO dispatch_inputs (ticket_id, rpc_id) VALUES (?, ?)');
++  const dispatchNames = db.prepare(`SELECT DISTINCT r.assignee FROM ticket_bindings b
++    JOIN dispatch_inputs i USING (ticket_id) JOIN dispatch_receipts r USING (ticket_id)
++    WHERE session_id = ? AND rpc_id = ? AND bot_id = ? AND to_user_id = ? ORDER BY r.assignee`);
++  const dispatchForTicket = db.prepare('SELECT assignee FROM dispatch_receipts WHERE ticket_id = ?');
++  const rpcIdsForTicket = db.prepare('SELECT rpc_id FROM dispatch_inputs WHERE ticket_id = ? ORDER BY rpc_id');
++  const pendingDispatches = db.prepare(`SELECT r.message_id AS messageId, r.assignee, b.bot_id AS botId, b.to_user_id AS toUserId
++    FROM dispatch_receipts r JOIN deliveries d ON r.message_id = d.message_id JOIN ticket_bindings b ON b.ticket_id = r.ticket_id
++    WHERE d.state = 'pending' ORDER BY d.reported_at, d.message_id`);
++  const insertDone = db.prepare(`
++    INSERT INTO deliveries (message_id, ticket_id, reported_at, report_key)
++    SELECT ?, ticket_id, ?, ? FROM ticket_bindings WHERE ticket_id = ? AND bound_at <= ?
++    ON CONFLICT DO NOTHING
++  `);
++  const attachReportKey = db.prepare(`
++    UPDATE OR IGNORE deliveries SET report_key = ?
++    WHERE message_id = ? AND ticket_id = ? AND reported_at = ? AND report_key IS NULL
++  `);
++  const pending = db.prepare(`
++    SELECT deliveries.ticket_id AS ticketId, message_id AS messageId, reported_at AS reportedAt,
++           state, session_id AS sessionId, bot_id AS botId, to_user_id AS toUserId
++    FROM deliveries JOIN ticket_bindings USING (ticket_id)
++    WHERE state = 'pending' ORDER BY reported_at, message_id LIMIT ?
++  `);
++  const claimPending = db.prepare(`
++    UPDATE deliveries SET state = 'sending', claim_token = ?
++    WHERE message_id = ? AND state = 'pending'
++    AND NOT EXISTS (SELECT 1 FROM dispatch_receipts r JOIN deliveries ack ON ack.message_id = r.message_id
++      WHERE (r.ticket_id = deliveries.ticket_id OR r.ticket_id IN (SELECT value FROM json_each(?)))
++      AND r.message_id <> deliveries.message_id
++      AND ack.state IN ('pending','sending'))
++    RETURNING ${deliveryColumns}
++  `);
++  const complete = db.prepare(`
++    UPDATE deliveries SET state = 'sent'
++    WHERE message_id = ? AND claim_token = ? AND state IN ('sending', 'uncertain')
++  `);
++  const quarantine = db.prepare(`
++    UPDATE deliveries SET state = 'uncertain'
++    WHERE message_id = ? AND claim_token = ? AND state = 'sending'
++  `);
++  const release = db.prepare(`
++    UPDATE deliveries SET state = 'pending', claim_token = NULL
++    WHERE message_id = ? AND claim_token = ? AND state IN ('sending', 'uncertain')
++  `);
++  const recover = db.prepare(`UPDATE deliveries SET state = 'uncertain' WHERE state = 'sending'`);
++  const readDelivery = db.prepare(`SELECT ${deliveryColumns} FROM deliveries WHERE message_id = ?`);
++
++  return {
++    admitInput({ sessionId, rpcId, botId, sender }, messageId, hash) {
++      // Only keep transient proofs for messages still awaiting a turn. No input text is stored.
++      prune.run(oldestInput());
++      admit.run(sessionId, rpcId, messageId, botId, sender, hash, Date.now());
++    },
++    peekOrigin(sessionId, rpcId, messageId, hash) {
++      return plain(peekOrigin.get(sessionId, rpcId, messageId, hash, oldestInput()));
++    },
++    admittedOrigin(sessionId, rpcId, messageId, hash) {
++      return plain(consumeOrigin.get(sessionId, rpcId, messageId, hash, oldestInput()));
++    },
++    bindTicket({ ticketId, sessionId, botId, toUserId, boundAt, rpcIds, assignee }) {
++      if (![ticketId, sessionId, botId, toUserId].every(nonempty) || !validTime(boundAt)) return false;
++      db.exec('BEGIN IMMEDIATE');
++      try {
++        const created = insertBinding.run(ticketId, sessionId, botId, toUserId, boundAt).changes === 1;
++        // Only a fresh, attested dispatch creates a receipt. Reopening a historical
++        // binding must never produce a late, spurious "just assigned" message.
++        if (created && Array.isArray(rpcIds) && rpcIds.some(nonempty) && nonempty(assignee)) {
++          const messageId = 'dispatch:' + ticketId;
++          const name = assignee.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim().slice(0, 100);
++          insertDone.run(messageId, boundAt, 'dispatch', ticketId, boundAt);
++          insertReceipt.run(ticketId, messageId, name);
++          for (const rpc of new Set(rpcIds.filter(nonempty))) insertInput.run(ticketId, rpc);
++        }
++        const existing = readBinding.get(ticketId);
++        db.exec('COMMIT');
++        return existing.sessionId === sessionId && existing.botId === botId && existing.toUserId === toUserId;
++      } catch (error) {
++        db.exec('ROLLBACK');
++        throw error;
++      }
++    },
++    hasDispatch(sessionId, rpcId, botId, toUserId) {
++      return [sessionId, rpcId, botId, toUserId].every(nonempty) && !!dispatchNames.get(sessionId, rpcId, botId, toUserId);
++    },
++    dispatchRecipients(sessionId, rpcId, botId, toUserId) {
++      return [sessionId, rpcId, botId, toUserId].every(nonempty)
++        ? dispatchNames.all(sessionId, rpcId, botId, toUserId).map(row => row.assignee) : [];
++    },
++    dispatchAssignee(ticketId) {
++      return dispatchForTicket.get(ticketId)?.assignee;
++    },
++    dispatchRpcs(ticketId) {
++      return rpcIdsForTicket.all(ticketId).map(row => row.rpc_id);
++    },
++    pendingDispatches() {
++      return pendingDispatches.all().map(plain);
++    },
++    getBinding(ticketId) {
++      return plain(readBinding.get(ticketId));
++    },
++    listBindings() {
++      return readBindings.all().map(plain);
++    },
++    recordDone({ ticketId, messageId, reportedAt, reportKey = null }) {
++      if (![ticketId, messageId].every(nonempty) || !validTime(reportedAt) || (reportKey !== null && !nonempty(reportKey))) return false;
++      if (insertDone.run(messageId, reportedAt, reportKey, ticketId, reportedAt).changes === 1) return true;
++      if (reportKey !== null) attachReportKey.run(reportKey, messageId, ticketId, reportedAt);
++      return false;
++    },
++    listPending(limit = 100) {
++      if (!Number.isSafeInteger(limit) || limit <= 0) return [];
++      return pending.all(limit).map(plain);
++    },
++    claim(messageId, summaryTickets = []) {
++      const row = claimPending.get(randomUUID(), messageId, JSON.stringify(summaryTickets));
++      if (!row) return null;
++      const { sessionId, botId, toUserId } = readBinding.get(row.ticketId);
++      return { ...row, sessionId, botId, toUserId };
++    },
++    markSent(messageId, claimToken) {
++      return complete.run(messageId, claimToken).changes === 1;
++    },
++    markUncertain(messageId, claimToken) {
++      return quarantine.run(messageId, claimToken).changes === 1;
++    },
++    releaseUnsent(messageId, claimToken) {
++      return release.run(messageId, claimToken).changes === 1;
++    },
++    recoverInterrupted() {
++      return recover.run().changes;
++    },
++    getDelivery(messageId) {
++      return plain(readDelivery.get(messageId));
++    },
++    close() {
++      db.close();
++    },
++  };
++}
+--- /dev/null
++++ b/plugin-src/host/weixin-ticket-replies/reply-text.mjs
+@@ -0,0 +1 @@
++export { weixinAnswerText } from '../../../src/channels/weixin/reply-text.mjs';
+--- /dev/null
++++ b/plugin-src/host/weixin-ticket-replies/summary.mjs
+@@ -0,0 +1,59 @@
++import { weixinAnswerText } from './reply-text.mjs';
++
++const present = value => typeof value === 'string' && value.trim().length > 0;
++const time = value => Number.isSafeInteger(value) && value > 0;
++const escape = value => value.replace(/%/g, '%25').replace(/:/g, '%3A');
++
++export function matchingSummary(row, evidence) {
++  const pending = row?.weixinSummaryPending;
++  return pending && Number.isSafeInteger(pending.start) && pending.start >= 0 && pending.sessionId === evidence?.sessionId &&
++    pending.fullText === evidence.fullText && Array.isArray(pending.reports) && Array.isArray(evidence.reports) &&
++    pending.reports.length === evidence.reports.length && pending.reports.every((r,i) =>
++      r?.ticketId === evidence.reports[i]?.ticketId && r?.index === evidence.reports[i]?.index && r?.at === evidence.reports[i]?.at);
++}
++
++export function visibleSummary(row) {
++  const evidence = row?.weixinSummary;
++  return matchingSummary(row, evidence) && row?.kind === 'reply' && row.to === 'user' && row.from === row.chat && present(row.from) &&
++    !row.via && !row.topic && !row.patch && !row.hidden && !row.notSent && !row.error && !row.movedTo &&
++    !row.ticket && present(row.id) && time(row.at) && present(row.text) && row.text.trim() !== 'NO_REPLY' &&
++    present(evidence?.sessionId) && row.thread === 'panel:' + escape(evidence.sessionId) &&
++    Array.isArray(evidence.reports) && evidence.reports.length > 0 &&
++    evidence.reports.every(r => present(r?.ticketId) && Number.isSafeInteger(r.index) && r.index >= 0 && time(r.at));
++}
++
++/** A public manager reply can combine reports from several tickets. Every
++ * report must resolve back to the same set of attested Weixin submissions. */
++export function summaryReports(messages, tickets, bindings, ledger) {
++  const tasks = new Map(tickets.map(t => [t.id, t]));
++  const routes = new Map(bindings.map(b => [b.ticketId, b]));
++  const candidates = [];
++  for (const message of messages.filter(visibleSummary)) {
++    const { sessionId, reports, fullText } = message.weixinSummary;
++    const sorted = [...reports].sort((a,b) => a.ticketId.localeCompare(b.ticketId) || a.index - b.index);
++    const binding = routes.get(sorted[0].ticketId);
++    if (!binding || binding.sessionId !== sessionId) continue;
++    const rpcIds = new Set(ledger.dispatchRpcs(binding.ticketId));
++    if (!rpcIds.size || ![...rpcIds].every(present)) continue;
++    const sameRequest = sorted.every(({ticketId, index, at}) => {
++      const task = tasks.get(ticketId), route = routes.get(ticketId);
++      if (!task || !route || at < route.boundAt || at > message.at) return false;
++      const report = task.reports?.[index];
++      const rpcs = ledger.dispatchRpcs(ticketId);
++      return task.relay === true && !task.parentId && task.requester?.kind === 'session' && !task.requester.ticketId &&
++        task.requester.sessionId === sessionId && task.requester.botId === message.from && !task.origin?.via &&
++        task.origin?.threadKey === message.thread && (!task.showIn || task.showIn === message.thread) &&
++        task.createdAt === route.boundAt && route.sessionId === sessionId &&
++        route.botId === binding.botId && route.toUserId === binding.toUserId &&
++        rpcs.length === rpcIds.size && rpcs.every(id => rpcIds.has(id)) && report?.at === at &&
++        ['done','blocked','question'].includes(report.status);
++    });
++    if (!sameRequest) continue;
++    if (fullText !== undefined && (!present(fullText) || fullText.length <= 8000 || fullText.slice(0,8000) !== message.text)) continue;
++    const text = weixinAnswerText(fullText ?? message.text);
++    if (!text) continue;
++    const reportKey = 'summary:' + JSON.stringify(sorted.map(r => [r.ticketId, r.index, r.at]));
++    candidates.push({ binding, message: { ...message, ticket: binding.ticketId }, reportKey, text });
++  }
++  return candidates;
++}
+--- a/src/channels/shared/busy-message-dispatcher.mjs
++++ b/src/channels/shared/busy-message-dispatcher.mjs
+@@ -21,7 +21,7 @@
+ 
+   dispatch({
+     key, messageId, text, commandText = text, eligible, harness, state, status,
+-    control, signal, enhancement, pendingInteraction, acceptedMessageIds,
++    control, signal, enhancement, inputOrigin, pendingInteraction, acceptedMessageIds,
+     mode = harness.currentBusyMessageMode?.(), onFailure,
+     enqueue, isQueued, send, logger = console, onSteered, onError, steerReceipt = true,
+   }) {
+@@ -57,7 +57,7 @@
+       status.lastMessageAt = new Date().toISOString();
+       signal?.throwIfAborted();
+       const submitted = await steerMessage(text, harness, state, key, {
+-        signal, control, enhancement, pendingInteraction: pendingInteraction(),
++        signal, control, enhancement, inputOrigin, pendingInteraction: pendingInteraction(),
+       });
+       if (!submitted) return queue(true);
+       // Submission is final even if its receipt fails.
+--- a/src/channels/shared/control-command.mjs
++++ b/src/channels/shared/control-command.mjs
+@@ -39,7 +39,7 @@
+ // Shared by explicit /steer and ordinary messages configured to steer. A false
+ // result guarantees no submission; exceptions must never trigger a second ask.
+ export async function steerMessage(text, harness, state, key, {
+-  signal, control, enhancement, pendingInteraction = false,
++  signal, control, enhancement, inputOrigin, pendingInteraction = false,
+ } = {}) {
+   if (pendingInteraction) return false;
+   const session = boundSession(harness, state, key);
+@@ -50,7 +50,10 @@
+   const steering = enhancement
+     ? enhanceContextContent(text, enhancement.snapshot, enhancement.source)
+     : text;
+-  return session.steerActiveTurn(steering, control, requestOptions(signal));
++  return session.steerActiveTurn(steering, control, {
++    ...requestOptions(signal),
++    ...(inputOrigin ? { inputOrigin } : {}),
++  });
+ }
+ 
+ export async function runControlCommand(text, harness, state, key, {
+--- a/src/channels/shared/deferred-delivery-coordinator.mjs
++++ b/src/channels/shared/deferred-delivery-coordinator.mjs
+@@ -27,6 +27,7 @@
+   harness, state, deliver, signal, logger = console,
+   retryDelayMs = 1_000, pollDelayMs = 30_000, watch = true,
+   finalAnswerOnly = false,
++  preferFinalAnswer,
+ } = {}) {
+   const enabled = ['deferredEntries', 'putDeferred', 'patchDeferred', 'removeDeferred']
+     .every((name) => typeof state?.[name] === 'function');
+@@ -110,7 +111,8 @@
+           turn: targetTurn,
+           // A turn registered by a bot that hides process prose keeps that
+           // choice when it is delivered from the background.
+-          finalAnswerOnly: entry.finalAnswerOnly === true || finalAnswerOnly,
++          finalAnswerOnly: entry.finalAnswerOnly === true || finalAnswerOnly
++            || (typeof preferFinalAnswer === 'function' && preferFinalAnswer(entry) === true),
+         });
+       const hasStart = ordered.some((event) => event.type === 'turn/start' && event.data?.turn === targetTurn);
+       if (!history.hasMore || hasStart) return { ...outcome, turn: targetTurn };
+--- a/src/channels/shared/harness-client.mjs
++++ b/src/channels/shared/harness-client.mjs
+@@ -135,6 +135,7 @@
+       claims: new Map(),
+       controls: new WeakMap(),
+       imInputOrigins: new Map(),
++      weixinInputOrigins: new Map(),
+       nextOrder: 0,
+     };
+     registries.set(scope, registry);
+@@ -143,7 +144,7 @@
+ }
+ 
+ function pruneImInputOrigins(origins, now = Date.now()) {
+-  for (const [rpcId, expiresAt] of origins) {
++  for (const [rpcId, { expiresAt }] of origins) {
+     if (expiresAt > now) continue;
+     origins.delete(rpcId);
+   }
+@@ -156,7 +157,7 @@
+   const origins = registry.imInputOrigins;
+   pruneImInputOrigins(origins);
+   origins.delete(rpcId);
+-  origins.set(rpcId, Date.now() + IM_INPUT_ORIGIN_TTL_MS);
++  origins.set(rpcId, { expiresAt: Date.now() + IM_INPUT_ORIGIN_TTL_MS });
+   pruneImInputOrigins(origins);
+   return () => origins.delete(rpcId);
+ }
+@@ -185,6 +186,36 @@
+   const origins = interactionRegistry(scope).imInputOrigins;
+   pruneImInputOrigins(origins);
+   return origins.has(rpcId);
++}
++
++function rememberWeixinInputOrigin(registry, sessionId, rpcId, input) {
++  if (input?.channel !== 'weixin' || typeof input.botId !== 'string' || !input.botId
++    || typeof input.sender !== 'string' || !input.sender || typeof input.isOwner !== 'boolean') return;
++  const origins = registry.weixinInputOrigins;
++  if (!origins.has(rpcId)) {
++    const now = Date.now();
++    origins.set(rpcId, {
++      expiresAt: now + IM_INPUT_ORIGIN_TTL_MS,
++      origin: Object.freeze({
++        channel: 'weixin', botId: input.botId, sender: input.sender, isOwner: input.isOwner, sessionId, rpcId,
++      }),
++    });
++    pruneImInputOrigins(origins, now);
++  }
++  return () => origins.delete(rpcId);
++}
++
++/** Submission provenance. Call only for an admitted Harness user/message with the same RPC ID. */
++export function describeDshImInputOrigin(scope, sessionId, rpcId) {
++  const origins = hostInteractionRegistries.get(scope)?.weixinInputOrigins;
++  if (!origins) return null;
++  const entry = origins.get(rpcId);
++  if (!entry) return null;
++  if (entry.expiresAt <= Date.now()) {
++    origins.delete(rpcId);
++    return null;
++  }
++  return entry.origin.sessionId === sessionId ? entry.origin : null;
+ }
+ 
+ // A Host RPC may not accept cancellation itself. Bound the caller's wait
+@@ -1882,6 +1913,9 @@
+     if (this.#activeControlOwnership(sessionId, control) !== ownership) return false;
+     const inputRpcId = `${this.#rpcIdPrefix}-steer-${randomUUID()}`;
+     const releaseInputOrigin = registerImInputOrigin(this.#interactionRegistry, inputRpcId);
++    const discardWeixinOrigin = this.#apiProxy
++      ? rememberWeixinInputOrigin(this.#interactionRegistry, sessionId, inputRpcId, options.inputOrigin)
++      : undefined;
+     try {
+       if (this.#controlExecutor) {
+         const accepted = this.#controlExecutor({
+@@ -1899,7 +1933,10 @@
+           if (typeof accepted !== 'boolean') {
+             throw new TypeError('controlExecutor must return a boolean or undefined');
+           }
+-          if (!accepted) releaseInputOrigin();
++          if (!accepted) {
++            releaseInputOrigin();
++            discardWeixinOrigin?.();
++          }
+           return accepted;
+         }
+       }
+@@ -1955,7 +1992,7 @@
+   }
+ 
+   /** Stage inbound file sources into the Session workspace via the Host executor. */
+-  async #stageWorkspaceFiles(sessionId, files, signal) {
++  async #stageWorkspaceFiles(sessionId, files, signal, nativeFiles = false) {
+     if (!this.#fileIngressExecutor) {
+       throw new InboundFileError(
+         'inbound-file-ingress-unavailable',
+@@ -1974,6 +2011,7 @@
+     return this.#fileIngressExecutor({
+       sessionId,
+       workspace: sessionWorkspace,
++      ...(nativeFiles ? { nativeFiles: true } : {}),
+       files,
+       signal,
+     });
+@@ -2066,15 +2104,20 @@
+     const baselineSeq = Math.max(-1, ...(before.events ?? []).map(({ event }) => event.seq ?? -1));
+     const promptRpcId = transferredPromptRpcId ?? `${this.#rpcIdPrefix}-${randomUUID()}`;
+     diagnostic.promptRpcId = promptRpcId;
++    options.onPromptIdentity?.(sessionId, promptRpcId);
+     const releasePromptInputOrigin = registerImInputOrigin(this.#interactionRegistry, promptRpcId);
++    const preferFinalAnswer = options.preferFinalAnswer;
++    const finalAnswerOnly = options.finalAnswerOnly === true || replyContent.narration === false;
+     const tracker = new HarnessReplyTracker({
+       promptRpcId,
+       afterSeq: baselineSeq,
+       reasoning,
+       // Hiding the assistant's process prose also means the delivered answer
+       // must not carry it: keep only the text after the last tool call.
+-      finalAnswerOnly: options.finalAnswerOnly === true || replyContent.narration === false,
++      finalAnswerOnly: finalAnswerOnly || typeof preferFinalAnswer === 'function',
+     });
++    const confirmedFinalAnswer = () => typeof preferFinalAnswer === 'function'
++      && preferFinalAnswer({ sessionId, promptRpcId }) === true;
+     let checkedBlockedSeq = baselineSeq;
+     let lastProgressAt = Date.now();
+     let lastPollSeq = tracker.lastSeq;
+@@ -2184,7 +2227,7 @@
+     try {
+       const basePrompt = prompt;
+       if (inboundFiles.length > 0) {
+-        const staged = await this.#stageWorkspaceFiles(sessionId, inboundFiles, signal);
++        const staged = await this.#stageWorkspaceFiles(sessionId, inboundFiles, signal, options.inputOrigin?.channel === 'weixin');
+         stagedBatches.push(staged);
+         prompt = appendInboundFilesToPrompt(prompt, staged);
+       }
+@@ -2204,9 +2247,7 @@
+         const images = await imageContentFromStaged(staged, limits, { signal });
+         const originalContent = typeof basePrompt === 'string'
+           ? [{ type: 'text', text: basePrompt }] : basePrompt;
+-        prompt = appendInboundFilesToPrompt([...originalContent, ...images], {
+-          files: stagedBatches.flatMap((batch) => batch.files),
+-        });
++        prompt = appendInboundFilesToPrompt([...originalContent, ...images], ...stagedBatches);
+       }
+       if (interactionSignal) {
+         diagnostic.stage = 'interaction.open';
+@@ -2254,6 +2295,8 @@
+         }
+         const timeZoneFields = clientTimeZoneFields();
+         const sendPrompt = (promptContent) => {
++          // Record before the RPC: the Host can publish user/message before its acknowledgement.
++          if (this.#apiProxy) rememberWeixinInputOrigin(this.#interactionRegistry, sessionId, promptRpcId, options.inputOrigin);
+           diagnostic.stage = 'prompt.submit';
+           diagnostic.submissionState = 'unknown';
+           return this.#sessionRpc('session.prompt', {
+@@ -2318,7 +2361,7 @@
+           const fallbackPrompt = appendInboundFilesToPrompt([
+             ...contentWithoutImages(baseContent),
+             { type: 'text', text: t(isModelImageRejection(error) ? IMAGE_FILE_FALLBACK_PROMPT : IMAGE_HOST_LIMIT_FALLBACK_PROMPT) },
+-          ], { files: stagedBatches.flatMap((batch) => batch?.files ?? []) });
++          ], ...stagedBatches);
+           await submitPrompt(fallbackPrompt);
+         }
+       }
+@@ -2357,7 +2400,9 @@
+             const artifactCount = ownership?.stopRequested
+               ? 0
+               : await deliverArtifacts();
+-            const answer = ownership?.stopRequested ? tracker.answer : tracker.finalAnswer;
++            const confirmed = confirmedFinalAnswer();
++            const useFinal = confirmed || (!ownership?.stopRequested && finalAnswerOnly);
++            const answer = useFinal ? tracker.finalAnswer : tracker.answer;
+             if (answer) return answer;
+             if (artifactCount > 0) return '';
+             if (ownership?.stopRequested) throw turnStoppedError();
+@@ -2427,9 +2472,8 @@
+         // Once cancellation was accepted, transport/poll failures and timeouts
+         // describe the convergence of that stop, not an unrelated ask failure.
+         if (!ownership?.stopRequested) throw error;
+-        if (tracker.answer) {
+-          return tracker.answer;
+-        }
++        const partial = confirmedFinalAnswer() ? tracker.finalAnswer : tracker.answer;
++        if (partial) return partial;
+         if (error?.code === 'turn-stopped') throw error;
+         throw turnStoppedError();
+       }
+--- a/src/channels/shared/i18n-en/shared-a.mjs
++++ b/src/channels/shared/i18n-en/shared-a.mjs
+@@ -124,8 +124,8 @@
+     'Only text, image, and file messages are supported at the moment.',
+   '目前支持文字、图片、文件和语音转写消息。':
+     'Only text, image, file, and voice-transcription messages are supported at the moment.',
+-  '目前支持文字、图片、文件，以及微信已转成文字的语音消息。':
+-    'Only text, image, file, and voice messages already transcribed to text by WeChat are supported at the moment.',
++  '这条微信消息没有可读取的文字或附件，请直接发送原图、录音、视频或文件。':
++    'This WeChat message contains no readable text or attachment. Please send the original image, audio, video, or file.',
+   '直接发送文字或图片即可继续当前会话。': 'Send text or an image directly to continue the current session.',
+   '直接发送文字、图片或文件即可继续当前会话。':
+     'Send text, an image, or a file directly to continue the current session.',
+--- a/src/channels/shared/i18n-ru/shared-a.mjs
++++ b/src/channels/shared/i18n-ru/shared-a.mjs
+@@ -122,8 +122,8 @@
+   '目前支持文字、图片和文件消息。': 'Пока поддерживаются только текстовые сообщения, изображения и файлы.',
+   '目前支持文字、图片、文件和语音转写消息。':
+     'Пока поддерживаются только текстовые сообщения, изображения, файлы и расшифровка голоса.',
+-  '目前支持文字、图片、文件，以及微信已转成文字的语音消息。':
+-    'Пока поддерживаются только текстовые сообщения, изображения, файлы и голосовые сообщения, которые WeChat уже превратил в текст.',
++  '这条微信消息没有可读取的文字或附件，请直接发送原图、录音、视频或文件。':
++    'В этом сообщении WeChat нет доступного текста или вложения. Отправьте исходное изображение, аудио, видео или файл.',
+   '直接发送文字或图片即可继续当前会话。': 'Отправьте текст или изображение, чтобы продолжить текущую сессию.',
+   '直接发送文字、图片或文件即可继续当前会话。':
+     'Отправьте текст, изображение или файл, чтобы продолжить текущую сессию.',
+--- a/src/channels/shared/inbound-file.mjs
++++ b/src/channels/shared/inbound-file.mjs
+@@ -1,7 +1,5 @@
+-import { createWriteStream } from 'node:fs';
+-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
++import { mkdir, mkdtemp, open, readdir, realpath, rm } from 'node:fs/promises';
+ import { isAbsolute, join, relative, resolve } from 'node:path';
+-import { pipeline } from 'node:stream/promises';
+ 
+ import { t } from './i18n.mjs';
+ 
+@@ -128,6 +126,7 @@
+   signal,
+   retention = 'turn',
+   onStagedDirectory = null,
++  uploadFile = null,
+ } = {}) {
+   if (!RETENTIONS.has(retention)) {
+     throw new InboundFileError(
+@@ -155,6 +154,7 @@
+   // sweep can never observe the directory as untracked mid-staging.
+   onStagedDirectory?.(directory);
+   const files = [];
++  const receiptIds = [];
+ 
+   try {
+     for (const [index, source] of sources.entries()) {
+@@ -183,17 +183,12 @@
+       }
+       const name = displayName(loaded.name ?? source?.name, `file-${index + 1}`);
+       const path = join(directory, storageName(name, index));
+-      if (loaded.data) {
+-        await writeFile(path, loaded.data, { mode: 0o600, signal });
+-      } else {
++      const file = await open(path, 'wx+', 0o600);
++      try {
+         try {
+-          await pipeline(
+-            loaded.stream,
+-            createWriteStream(path, { flags: 'wx', mode: 0o600 }),
+-            { signal },
+-          );
++          await file.writeFile(loaded.data ?? loaded.stream, { signal });
+         } catch (error) {
+-          if (signal?.aborted) throw error;
++          if (signal?.aborted || loaded.data) throw error;
+           throw new InboundFileError(
+             'inbound-file-download-failed',
+             `Unable to stream inbound file ${index + 1}: ${error?.message ?? String(error)}`,
+@@ -201,6 +196,20 @@
+             { cause: error },
+           );
+         }
++        if (uploadFile) {
++          // Keep this inode pinned: neither a filename from the sender nor a later
++          // replacement of the workspace path can supply bytes to a native upload.
++          const stream = file.createReadStream({ start: 0, autoClose: false, signal });
++          try {
++            const { receiptId } = await uploadFile({ name, data: stream, signal });
++            if (typeof receiptId !== 'string' || !receiptId) throw new Error('Invalid Harness file upload receipt');
++            receiptIds.push(receiptId);
++          } finally {
++            stream.destroy();
++          }
++        }
++      } finally {
++        await file.close();
+       }
+       const relativePath = relative(resolve(workspace), path);
+       if (!relativePath || relativePath.startsWith('..') || isAbsolute(relativePath)) {
+@@ -220,6 +229,7 @@
+     }
+     return Object.freeze({
+       files: Object.freeze(files),
++      ...(receiptIds.length ? { receiptIds: Object.freeze(receiptIds) } : {}),
+       directory,
+       retention,
+       async cleanup() {
+@@ -302,18 +312,24 @@
+   return { deleted };
+ }
+ 
+-export function appendInboundFilesToPrompt(prompt, staged) {
+-  if (!staged?.files?.length) return prompt;
++export function appendInboundFilesToPrompt(prompt, ...batches) {
++  const files = batches.flatMap(batch => batch?.files ?? []);
++  if (!files.length) return prompt;
+   const manifest = [
+     '<dsh_im_files>',
+     JSON.stringify({
+       description: 'Files uploaded with this user message. Paths are relative to the current Harness workspace.',
+-      files: staged.files,
++      files,
+     }),
+     '</dsh_im_files>',
+   ].join('\n');
+ 
+-  if (Array.isArray(prompt)) return [...prompt, { type: 'text', text: manifest }];
++  const native = batches.flatMap(batch => (batch?.receiptIds ?? []).map(receiptId => ({ type: 'file', receiptId })));
++  if (Array.isArray(prompt)) return [...prompt, { type: 'text', text: manifest }, ...native];
++  if (native.length) {
++    const text = typeof prompt === 'string' ? prompt.trim() : '';
++    return [{ type: 'text', text: text ? `${text}\n\n${manifest}` : manifest }, ...native];
++  }
+   const text = typeof prompt === 'string' ? prompt.trim() : '';
+   return text ? `${text}\n\n${manifest}` : manifest;
+ }
+--- a/src/channels/shared/workspace-session.mjs
++++ b/src/channels/shared/workspace-session.mjs
+@@ -102,6 +102,7 @@
+   titleText,
+   sourceGuidance,
+   contextEnhanced = false,
++  resolveBotHome,
+   createOptions,
+   existsOptions,
+   askOptions,
+@@ -118,6 +119,7 @@
+   const renameSignal = createOptions?.signal
+     ?? (typeof askOptions === 'object' ? askOptions?.signal : undefined);
+   const renameOptions = renameSignal ? { signal: renameSignal } : undefined;
++  const resolveManagedSession = async () => (await harness.resolveDsBotSession?.(key)) || await resolveBotHome?.();
+   let unreadableSessionId;
+   while (true) {
+     const diagnostic = { stage: 'session.prepare', submissionState: 'not-submitted' };
+@@ -125,7 +127,7 @@
+     try {
+       const binding = await withSessionBindingLock(state, key, async () => {
+         await awaitPendingConversationSwitch(harness, key);
+-        const dsBotSessionId = await harness.resolveDsBotSession?.(key);
++        const dsBotSessionId = await resolveManagedSession();
+         dsBotSession = Boolean(dsBotSessionId);
+         let sessionId = dsBotSessionId || state.sessionFor(key);
+         diagnostic.sessionId = sessionId;
+@@ -274,11 +276,14 @@
+       };
+     } catch (error) {
+       const failure = messageDiagnosticError(error, diagnostic);
+-      if (dsBotSession && error?.code === 'session-archived'
++      if (dsBotSession && error?.code === 'session-archived' && error.promptAccepted !== true
+         && extractConnectionEvidence(failure).details.submissionState === 'not-submitted') {
+         let freshSessionId = null;
+         for (let attempt = 0; attempt < 6; attempt += 1) {
+-          freshSessionId = await harness.resolveDsBotSession?.(key).catch(() => null);
++          freshSessionId = await withSessionBindingLock(state, key, async () => {
++            await awaitPendingConversationSwitch(harness, key);
++            return resolveManagedSession();
++          }).catch(() => null);
+           if (freshSessionId && freshSessionId !== diagnostic.sessionId) break;
+           await new Promise((resolve) => setTimeout(resolve, 200));
+         }
+--- /dev/null
++++ b/src/channels/weixin/atlas-home.mjs
+@@ -0,0 +1,60 @@
++import { readFile } from 'node:fs/promises';
++import { homedir } from 'node:os';
++import { isAbsolute, join, resolve } from 'node:path';
++
++async function readJson(path) {
++  try {
++    return JSON.parse(await readFile(path, 'utf8'));
++  } catch (error) {
++    if (error.code === 'ENOENT' || error instanceof SyntaxError) return null;
++    throw error;
++  }
++}
++
++// Called inside the channel's per-conversation binding lock, after native DS Bot
++// bindings have had the first chance to resolve. Never infer membership by title.
++export async function resolveWeixinAtlasHome({
++  state, harness, key, ownerUserId, signal,
++  home = process.env.DSH_HOME || join(homedir(), '.dsh'),
++}) {
++  if (!ownerUserId || key !== `p2p:${ownerUserId}` || typeof state.atlasHomeFor !== 'function') return null;
++  const previous = state.sessionFor(key);
++  const workspace = harness.currentConversationWorkspace?.(key);
++  if (!previous || typeof workspace !== 'string' || !isAbsolute(workspace)) return null;
++  const [roster, topics, registry] = await Promise.all([
++    readJson(join(home, 'cache/bots/bots.json')),
++    readJson(join(home, 'cache/bots/topics.json')),
++    readJson(join(home, 'storages/workspace.json')),
++  ]);
++  signal?.throwIfAborted();
++  if (!Array.isArray(roster?.bots) || !Array.isArray(registry?.global?.archivedSessionIds)) return null;
++  const primaries = roster.bots.filter(bot => bot?.role === 'primary');
++  const bot = primaries[0];
++  if (primaries.length !== 1 || !bot.id || !bot.sessionId) return null;
++  const topic = topics?.bots?.[bot.id];
++  const enrolledBotId = state.atlasHomeFor(key);
++  // A verified enrollment names one Bot. Changing the dispatcher never
++  // transfers it to another Bot; manual session binding clears the stamp.
++  if (enrolledBotId && enrolledBotId !== bot.id) return null;
++  const ownsPrevious = enrolledBotId === bot.id
++    || topic?.current?.sessionId === previous
++    || (Array.isArray(topic?.history) && topic.history.some(item => item?.sessionId === previous));
++  if (!ownsPrevious) return null;
++  if (state.sessionFor(key) !== previous || harness.currentConversationWorkspace(key) !== workspace) {
++    throw Object.assign(new Error('微信会话绑定已变更。'), { code: 'workspace-session-stale' });
++  }
++  const archived = registry.global.archivedSessionIds;
++  const next = bot.sessionId;
++  // Bot store, workspace registry and topic history commit separately during a
++  // rotation. Keep the old binding while the new topic is being published.
++  if (topic?.current?.sessionId !== next || archived.includes(next)) return previous;
++  const spaces = Object.values(registry.tables?.workspaces ?? {});
++  const owners = spaces.filter(space => Array.isArray(space?.sessionIds) && space.sessionIds.includes(next));
++  if (owners.length !== 1 || typeof owners[0].path !== 'string' || !isAbsolute(owners[0].path)
++    || resolve(owners[0].path) !== resolve(workspace)) return null;
++  // A concurrent /new, /go or workspace switch must win. The persisted stamp
++  // only applies to this exact binding, even after Bots trims its 50-topic history.
++  const saved = await state.setSession(key, next, { expectedSessionId: previous, atlasBotId: bot.id, title: bot.name });
++  if (saved === false) throw Object.assign(new Error('微信会话绑定已变更。'), { code: 'workspace-session-stale' });
++  return next;
++}
+--- a/src/channels/weixin/harness-client.mjs
++++ b/src/channels/weixin/harness-client.mjs
+@@ -9,11 +9,18 @@
+ } from '../shared/harness-client.mjs';
+ 
+ export class HarnessClient extends SharedHarnessClient {
++  #dispatchLookup;
++
+   constructor(options) {
+     super({
+       ...options,
+       rpcIdPrefix: 'weixin',
+       logPrefix: 'dsh-weixin',
+     });
++    this.#dispatchLookup = options.weixinDispatchRecipients;
++  }
++
++  weixinDispatchRecipients(sessionId, rpcId, botId, sender) {
++    return this.#dispatchLookup?.(sessionId, rpcId, botId, sender) ?? [];
+   }
+ }
+--- a/src/channels/weixin/state-store.mjs
++++ b/src/channels/weixin/state-store.mjs
+@@ -1,3 +1,4 @@
++import { appendSessionRing, createEmptySessionRing, ensureSessionRingEntry, sessionRingEntryBySessionId } from '../shared/session-ring.mjs';
+ import { weixinStageError } from './connection-error.mjs';
+ import { deferredStateAccess, normalizeDeferredState } from '../shared/deferred-state.mjs';
+ import { createSessionRingSupport, normalizePendingTitles, normalizeSessionRings } from '../shared/session-ring-support.mjs';
+@@ -97,6 +98,11 @@
+       }
+     }
+   }
++  const atlasHomes = {};
++  for (const [key, record] of Object.entries(value.atlasHomes ?? {})) {
++    if (key.startsWith('p2p:') && record?.sessionId === sessions[key]
++      && nonEmptyString(record?.sessionId) && nonEmptyString(record?.botId)) atlasHomes[key] = record;
++  }
+   const contextTokens = normalizeContextTokens(value.contextTokens);
+   // A file written before the navigation ring existed loads unchanged: the keys
+   // are only added when they hold something.
+@@ -105,6 +111,7 @@
+   return {
+     version: 1,
+     sessions,
++    ...(Object.keys(atlasHomes).length ? { atlasHomes } : {}),
+     ...(value.deferred ? { deferred: normalizeDeferredState(value.deferred) } : {}),
+     seenMessageIds: Array.isArray(value.seenMessageIds)
+       ? value.seenMessageIds.filter((id) => typeof id === 'string').slice(-1_000)
+@@ -121,6 +128,7 @@
+   #path;
+   #state = structuredClone(EMPTY_STATE);
+   #writeQueue = Promise.resolve();
++  #unpersistedAtlasHomes = new Set();
+   #deferred = deferredStateAccess(() => this.#state, () => this.#persist());
+ 
+   constructor(path) {
+@@ -182,18 +190,44 @@
+     return this.#state.sessions[key] ?? null;
+   }
+ 
+-  async setSession(key, sessionId) {
++  atlasHomeFor(key) {
++    const record = this.#state.atlasHomes?.[key];
++    return record && record.sessionId === this.sessionFor(key) ? record.botId : null;
++  }
++
++  async setSession(key, sessionId, { expectedSessionId, atlasBotId, title } = {}) {
++    if (expectedSessionId !== undefined && this.sessionFor(key) !== expectedSessionId) return false;
++    if (atlasBotId) {
++      const rings = this.#state.rings ??= {};
++      const ring = rings[key] ??= createEmptySessionRing();
++      const currentEntry = sessionRingEntryBySessionId(ring, sessionId);
++      if (this.atlasHomeFor(key) === atlasBotId && this.sessionFor(key) === sessionId
++        && currentEntry && ring.visits[ring.visitIndex] === currentEntry.n && !this.#unpersistedAtlasHomes.has(key)) {
++        return true;
++      }
++      const { entry } = ensureSessionRingEntry(ring, sessionId, { title });
++      appendSessionRing(ring, entry.n);
++      (this.#state.atlasHomes ??= {})[key] = { botId: atlasBotId, sessionId };
++      this.#unpersistedAtlasHomes.add(key);
++    } else if (this.#state.atlasHomes) {
++      delete this.#state.atlasHomes[key];
++    }
+     this.#state.sessions[key] = sessionId;
+     await this.#persist();
++    this.#unpersistedAtlasHomes.delete(key);
+   }
+ 
+   async clearSession(key) {
+     delete this.#state.sessions[key];
++    this.#unpersistedAtlasHomes.delete(key);
++    if (this.#state.atlasHomes) delete this.#state.atlasHomes[key];
+     await this.#persist();
+   }
+ 
+   async clearSessions() {
+     this.#state.sessions = {};
++    this.#unpersistedAtlasHomes.clear();
++    delete this.#state.atlasHomes;
+     await this.#persist();
+   }
+ 
+--- a/src/channels/weixin/weixin-api.mjs
++++ b/src/channels/weixin/weixin-api.mjs
+@@ -6,6 +6,7 @@
+   randomUUID,
+ } from 'node:crypto';
+ 
++import { fetchFileStream } from '../shared/file-download.mjs';
+ import { fetchImageBuffer } from '../shared/image-prompt.mjs';
+ 
+ export const WEIXIN_QR_BASE_URL = 'https://ilinkai.weixin.qq.com/';
+@@ -181,15 +182,66 @@
+   return url.toString();
+ }
+ 
++function hasDownload(media) {
++  return Boolean(nonEmptyString(media?.encrypt_query_param) || nonEmptyString(media?.full_url));
++}
++
++// Match extractWeixinReplyReference: only the single quote selected on this message.
++function* messageMedia(message) {
++  const items = Array.isArray(message?.item_list) ? message.item_list : [];
++  for (const item of items) yield { item, quoted: false };
++  const quote = items.find(item => item?.ref_msg && typeof item.ref_msg === 'object')?.ref_msg.message_item;
++  if (quote) yield { item: quote, quoted: true };
++}
++
++function imageSource(item, quoted) {
++  const image = item?.image_item;
++  if (image && typeof image === 'object') {
++    if (hasDownload(image.media)) return { asset: image, name: 'image' };
++    if (hasDownload(image.thumb_media)) {
++      const thumbnail = { media: image.thumb_media };
++      if (!nonEmptyString(thumbnail.media.aes_key)) thumbnail.aeskey = image.aeskey;
++      return { asset: thumbnail, name: 'image-preview' };
++    }
++    if (!quoted) return { asset: image, name: 'image' };
++  }
++  if (hasDownload(item?.video_item?.thumb_media)) {
++    return { asset: { media: item.video_item.thumb_media }, name: 'video-preview' };
++  }
++}
++
++function voiceOrVideo(item) {
++  if (hasDownload(item?.video_item?.media)) return { asset: item.video_item, name: 'video-original' };
++  const voice = item?.voice_item;
++  if (!hasDownload(voice?.media)) return;
++  const extensions = ['bin', 'pcm', 'adpcm', 'bin', 'spx', 'amr', 'silk', 'mp3', 'ogg'];
++  return { asset: voice, name: 'voice.' + (extensions[voice.encode_type] ?? 'bin') };
++}
++
++// Access policy, pending approvals and control commands must all see these as media.
++export function hasWeixinImageItems(message) {
++  for (const { item, quoted } of messageMedia(message)) if (imageSource(item, quoted)) return true;
++  return false;
++}
++
++export function hasWeixinFileItems(message) {
++  for (const { item, quoted } of messageMedia(message)) {
++    if ((item?.file_item && (!quoted || hasDownload(item.file_item.media))) || voiceOrVideo(item)) return true;
++  }
++  return false;
++}
++
+ /** Convert iLink image items into lazily downloaded, decrypted image references. */
+ export function extractWeixinImages(message, { fetchImpl = fetch } = {}) {
+   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+   const images = [];
+-  for (const item of message?.item_list ?? []) {
+-    const imageItem = item?.image_item;
+-    if (!imageItem || typeof imageItem !== 'object') continue;
++  for (const { item, quoted } of messageMedia(message)) {
++    const source = imageSource(item, quoted);
++    if (!source) continue;
++    const imageItem = source.asset;
++    const label = (quoted ? 'quoted-' : '') + source.name;
+     images.push({
+-      name: images.length === 0 ? 'image' : `image-${images.length + 1}`,
++      name: images.length === 0 ? label : `${label}-${images.length + 1}`,
+       load: async ({ signal, maxBytes }) => {
+         const key = parseWeixinImageAesKey(imageItem);
+         const url = weixinImageDownloadUrl(imageItem.media);
+@@ -227,9 +279,33 @@
+ export function extractWeixinFiles(message, { fetchImpl = fetch } = {}) {
+   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+   const files = [];
+-  for (const item of message?.item_list ?? []) {
++  for (const { item, quoted } of messageMedia(message)) {
++    const recording = voiceOrVideo(item);
++    if (recording) {
++      files.push({
++        name: (quoted ? 'quoted-' : '') + recording.name,
++        async load({ signal } = {}) {
++          signal?.throwIfAborted();
++          const { asset } = recording;
++          const decipher = createDecipheriv('aes-128-ecb', parseWeixinImageAesKey(asset), null);
++          const { stream } = await fetchFileStream(weixinImageDownloadUrl(asset.media), {
++            fetchImpl, signal, allowedHosts: [WEIXIN_CDN_HOST],
++          });
++          async function* decrypted() {
++            for await (const chunk of stream) {
++              signal?.throwIfAborted();
++              yield decipher.update(chunk);
++            }
++            signal?.throwIfAborted();
++            yield decipher.final();
++          }
++          return { stream: decrypted() };
++        },
++      });
++      continue;
++    }
+     const fileItem = item?.file_item;
+-    if (!fileItem || typeof fileItem !== 'object') continue;
++    if (!fileItem || typeof fileItem !== 'object' || (quoted && !hasDownload(fileItem.media))) continue;
+     const declaredSize = Number(fileItem.len);
+     files.push({
+       name: nonEmptyString(fileItem.file_name) ?? (files.length === 0 ? 'file' : `file-${files.length + 1}`),
+@@ -503,13 +579,14 @@
+ // `timeout`, `http-error` and `send-rejected` may already have been delivered. iLink does not
+ // deduplicate by `client_id`, so the caller keeps one id for every attempt of the same chunk and
+ // accepts that a request which reached the service just before the socket died can still arrive twice.
+-async function requestTextSend(fetchImpl, createRequest, { signal }) {
++async function requestTextSend(fetchImpl, createRequest, { signal, singleAttempt }) {
+   for (let attempt = 0; ; attempt += 1) {
+     try {
+       return await requestJson(fetchImpl, createRequest());
+     } catch (error) {
+       const retryDelayMs = WEIXIN_TEXT_SEND_RETRY_DELAYS_MS[attempt];
+-      if (retryDelayMs === undefined || error?.code !== 'network-error' || signal?.aborted) throw error;
++      if (singleAttempt === true || retryDelayMs === undefined
++        || error?.code !== 'network-error' || signal?.aborted) throw error;
+       await new Promise((resolve) => { setTimeout(resolve, retryDelayMs); });
+       signal?.throwIfAborted?.();
+     }
+@@ -755,7 +832,7 @@
+       return true;
+     },
+ 
+-    async sendText({ baseUrl, token, toUserId, text, contextToken, runId, signal }) {
++    async sendText({ baseUrl, token, toUserId, text, contextToken, runId, signal, singleAttempt }) {
+       const recipient = nonEmptyString(toUserId);
+       const content = nonEmptyString(text);
+       if (!recipient || !content) throw new TypeError('toUserId and text are required');
+@@ -779,7 +856,12 @@
+           },
+           base_info: baseInfo(),
+         },
+-      }), { signal });
++      }), { signal, singleAttempt });
++      if (singleAttempt === true && (response === null || typeof response !== 'object'
++        || Object.getPrototypeOf(response) !== Object.prototype
++        || ['ret', 'errcode'].some((field) => Object.hasOwn(response, field) && typeof response[field] !== 'number'))) {
++        throw new WeixinApiError('invalid-response', '微信服务没有返回有效的发送确认。');
++      }
+       const sendRejection = rejectedProviderResponse(response);
+       if (sendRejection) {
+         throw new WeixinApiError(
+--- a/src/channels/weixin/weixin-bridge.mjs
++++ b/src/channels/weixin/weixin-bridge.mjs
+@@ -1,9 +1,12 @@
++import { resolveWeixinAtlasHome } from './atlas-home.mjs';
+ import { BusyMessageDispatcher, canAutomaticallySteer } from '../shared/busy-message-dispatcher.mjs';
+ import { SESSION_NAV_HELP_LINES } from '../shared/command-catalog.mjs';
+ import { createDeferredDeliveryCoordinator, deferredOutcomeText } from '../shared/deferred-delivery-coordinator.mjs';
+ import {
+   DEFAULT_WEIXIN_MAX_MESSAGE_CHARS,
+   extractWeixinFiles,
++  hasWeixinImageItems,
++  hasWeixinFileItems,
+   extractWeixinImages,
+   extractWeixinReplyReference,
+   extractWeixinText,
+@@ -85,6 +88,7 @@
+   evaluateInboundAccess,
+ } from '../shared/inbound-access.mjs';
+ import { t } from '../shared/i18n.mjs';
++import { dispatchReceiptOnly, weixinAnswerText } from './reply-text.mjs';
+ 
+ const INTERACTION_RESOLVED_TEXT = () => t('这个问题已在其他客户端处理，无需再次回答。');
+ const DEFAULT_TYPING_KEEPALIVE_MS = 5_000;
+@@ -247,16 +251,6 @@
+   };
+ }
+ 
+-function hasWeixinImageItems(message) {
+-  return Array.isArray(message?.item_list)
+-    && message.item_list.some((item) => item?.image_item && typeof item.image_item === 'object');
+-}
+-
+-function hasWeixinFileItems(message) {
+-  return Array.isArray(message?.item_list)
+-    && message.item_list.some((item) => item?.file_item && typeof item.file_item === 'object');
+-}
+-
+ function isNativeWeixinText(message) {
+   return Array.isArray(message?.item_list)
+     && message.item_list.length > 0
+@@ -315,6 +309,7 @@
+   #api;
+   #baseUrl;
+   #token;
++  #botId;
+   #ownerUserId;
+   #harness;
+   #state;
+@@ -350,6 +345,7 @@
+     api,
+     baseUrl,
+     token,
++    botId,
+     ownerUserId,
+     harness,
+     state,
+@@ -371,6 +367,7 @@
+     this.#api = api;
+     this.#baseUrl = baseUrl;
+     this.#token = token;
++    this.#botId = botId;
+     this.#ownerUserId = ownerUserId;
+     this.#harness = harness;
+     this.#state = state;
+@@ -384,12 +381,20 @@
+     this.#signal = signal;
+     this.#deferred = createDeferredDeliveryCoordinator({ harness, state, signal, logger,
+       deliver: (entry, outcome) => this.#deliverDeferredOutcome(entry, outcome),
++      preferFinalAnswer: (entry) =>
++        this.#dispatchRecipients(entry.target?.toUserId, entry.sessionId, entry.promptRpcId).length > 0,
+     });
+     this.#approvals = new HarnessApprovalQueue({ label: 'weixin', logger });
+   }
+ 
+   get status() {
+     return structuredClone(this.#status);
++  }
++
++  #inputOrigin(sender) {
++    return this.#botId
++      ? { channel: 'weixin', botId: this.#botId, sender, isOwner: sender === this.#ownerUserId }
++      : undefined;
+   }
+ 
+   accept(message) {
+@@ -569,6 +574,7 @@
+       acceptedMessageIds: this.#acceptedMessageIds,
+       pendingInteraction: () => this.#pendingInteractions.has(key) || this.#approvals.hasPending(key),
+       enhancement: this.#acceptedMessageIds.get(messageId),
++      inputOrigin: this.#inputOrigin(sender),
+       isQueued: () => this.#queues.has(key),
+       enqueue: (options) => this.#enqueueMessage(message, messageId, key, options),
+       send: (reply) => this.#sendOutOfBand(key, sender, reply, contextToken, runId),
+@@ -710,8 +716,32 @@
+     return task;
+   }
+ 
++  #dispatchRecipients(sender, sessionId, rpcId) {
++    if (sender !== this.#ownerUserId || !sessionId || !rpcId) return [];
++    try {
++      return this.#harness.weixinDispatchRecipients?.(sessionId, rpcId, this.#botId, sender) ?? [];
++    } catch {
++      this.#logger.warn?.('[dsh-weixin] dispatch receipt lookup unavailable');
++      return [];
++    }
++  }
++
++  #visibleAnswer(answer, sender, sessionId, rpcId, hasArtifacts = false) {
++    const text = weixinAnswerText(answer);
++    const recipients = this.#dispatchRecipients(sender, sessionId, rpcId);
++    if (text && !dispatchReceiptOnly(text, recipients)) return text;
++    if (text && !recipients.length && !hasArtifacts) return t('我还没有查到这条微信对应的派单记录。你可以回复“查进度”，让我核对这条请求。');
++    if (hasArtifacts) return t('结果文件已生成。');
++    if (recipients.length) return null;
++    return t('这次没有收到可回复的结果。你可以回复“查进度”，让我核对这条请求。');
++  }
++
+   async #deliverDeferredOutcome(entry, outcome) {
+-    await this.#send(entry.target.toUserId, deferredOutcomeText(outcome), undefined, undefined, { stopTyping: false });
++    const sender = entry.target.toUserId;
++    const text = outcome.reason === 'completed'
++      ? this.#visibleAnswer(outcome.text, sender, entry.sessionId, entry.promptRpcId)
++      : deferredOutcomeText(outcome);
++    if (text !== null) await this.#send(sender, text, undefined, undefined, { stopTyping: false });
+     return true;
+   }
+ 
+@@ -815,7 +845,7 @@
+       const hasFiles = hasInboundFiles(promptMessage);
+       const hasReply = hasReplyReference(promptMessage);
+       if (!text && !hasImages && !hasFiles && !hasReply) {
+-        await this.#send(sender, t('目前支持文字、图片、文件，以及微信已转成文字的语音消息。'), contextToken, runId);
++        await this.#send(sender, t('这条微信消息没有可读取的文字或附件，请直接发送原图、录音、视频或文件。'), contextToken, runId);
+         await this.#state.markSeen(messageId);
+         return;
+       }
+@@ -916,9 +946,10 @@
+         return;
+       }
+ 
+-      let answer;
++      let answer, answerSessionId, answerRpcId;
+       let artifacts = [];
+-      await this.#startTyping(sender, contextToken);
++      // Dispatch immediately; the advisory typing request owns its own error handling.
++      void this.#startTyping(sender, contextToken);
+       try {
+         let content = hasImages || hasReply
+           ? await promptContentForInboundMessage(promptMessage, { signal: this.#signal, deferImages: true })
+@@ -936,6 +967,10 @@
+         await this.#state.markSeen(messageId);
+         promptRecorded = true;
+         ({ answer, artifacts = [] } = await askInWorkspaceSession({
++          resolveBotHome: sender === this.#ownerUserId
++            ? () => resolveWeixinAtlasHome({ key, ownerUserId: this.#ownerUserId, harness: this.#harness,
++                state: this.#state, signal: this.#signal })
++            : undefined,
+           onNotice: (notice) => this.#send(sender, notice, contextToken, runId, { stopTyping: false }),
+           deferredDelivery: () => ({ coordinator: this.#deferred, target: { toUserId: sender } }),
+           harness: this.#harness,
+@@ -951,6 +986,15 @@
+           askOptions: {
+             timeoutMs: this.#replyTimeoutMs,
+             signal: this.#signal,
++            inputOrigin: this.#inputOrigin(sender),
++            // A committed ticket already has a receipt. Select only the work
++            // answer after the tool boundary, even if the model narrates a handoff.
++            preferFinalAnswer: ({ sessionId, promptRpcId }) =>
++              this.#dispatchRecipients(sender, sessionId, promptRpcId).length > 0,
++            onPromptIdentity: (sessionId, rpcId) => {
++              answerSessionId = sessionId;
++              answerRpcId = rpcId;
++            },
+             control: { owner: this, key },
+             onUpdate: () => this.#resumeTyping(key, sender, contextToken),
+             onInteraction: (interaction) => this.#handleInteraction(interaction, {
+@@ -972,22 +1016,26 @@
+           batchSettled = true;
+         }
+       } finally {
++        void this.#stopTyping();
+         await Promise.allSettled([
+-          this.#stopTyping(),
+           this.#cancelPendingInteraction(key),
+           this.#approvals.closeRoute(key),
+         ]);
+       }
+-      const answerText = typeof answer === 'string' && answer.trim()
+-        ? answer
+-        : artifacts.length > 0 ? t('结果文件已生成。') : answer;
++      const answerText = this.#visibleAnswer(answer, sender, answerSessionId, answerRpcId, artifacts.length > 0);
++      // The durable ticket sender owns the dispatch receipt and its final report.
++      // There is no direct message to send or mark as delivered on this path.
++      if (answerText === null) {
++        if (!promptRecorded) await this.#state.markSeen(messageId);
++        return;
++      }
+       let textDeliveryError = null;
+       let textReceipt = null;
+       try {
+         textReceipt = createDeliveryReceipt({
+           deliveryId: messageId,
+           presentation: 'weixin-text',
+-          providerMessageIds: await this.#send(sender, answerText, contextToken, runId),
++          providerMessageIds: await this.#send(sender, answerText, contextToken, runId, { stopTyping: false }),
+         });
+       } catch (error) {
+         textDeliveryError = channelDeliveryFailure(error);
+@@ -1511,10 +1559,9 @@
+     const ticket = this.#typingTicket;
+     const stale = this.#typingTicketStale;
+     this.#typingTarget = null;
+-    if (typeof this.#api.sendTyping !== 'function') return false;
++    if (!target || !ticket || typeof this.#api.sendTyping !== 'function') return false;
+     try {
+       return await this.#queueTyping(async () => {
+-        if (!target || !ticket) return false;
+         try {
+           await this.#api.sendTyping({
+             baseUrl: this.#baseUrl,
+--- a/src/channels/weixin/weixin-controller.mjs
++++ b/src/channels/weixin/weixin-controller.mjs
+@@ -68,6 +68,7 @@
+   #deleteState;
+   #diagnostics;
+   #runtimes = new Map();
++  #runtimeOwners = new WeakMap();
+   #errors = new Map();
+   #attempts = new Map();
+   #activeAttemptId = null;
+@@ -286,6 +287,33 @@
+         throw error;
+       }
+       return runtime.sendProactiveText(target, text, options);
++    });
++  }
++
++  #ticketRoute(botId) {
++    if (this.#closed) return null;
++    const owner = cleanString(this.#configStore.get(botId)?.ownerUserId);
++    const runtime = this.#runtimes.get(botId);
++    return owner && runtime?.status?.ready && this.#runtimeOwners.get(runtime) === owner
++      && typeof runtime.sendProactiveText === 'function' ? { owner, runtime } : null;
++  }
++
++  readyTicketOwner(botId) {
++    if (this.#transitions.has(botId)) return null;
++    return this.#ticketRoute(botId)?.owner ?? null;
++  }
++
++  sendTicketResult(botId, toUserId, text) {
++    return this.#withBotTransition(botId, async () => {
++      const route = this.#ticketRoute(botId);
++      if (!route || route.owner !== toUserId) {
++        throw Object.assign(new Error('The original Weixin owner is unavailable'), { code: 'ticket-route-unavailable' });
++      }
++      return route.runtime.sendProactiveText(
++        { kind: 'user', route: { toUserId } },
++        text,
++        { format: 'plain', singleAttempt: true },
++      );
+     });
+   }
+ 
+@@ -615,6 +643,7 @@
+     }
+     try {
+       await runtime.start({ ...context, botId: config.botId });
++      this.#runtimeOwners.set(runtime, cleanString(config.ownerUserId));
+       this.#runtimes.set(config.botId, runtime);
+     } catch (error) {
+       await runtime.stop().catch(() => undefined);
+--- a/src/channels/weixin/weixin-runtime.mjs
++++ b/src/channels/weixin/weixin-runtime.mjs
+@@ -197,6 +197,7 @@
+         api: this.#api,
+         baseUrl: this.#config.baseUrl,
+         token: this.#token,
++        botId: this.#config.botId,
+         ownerUserId: this.#config.ownerUserId,
+         harness: this.#harness,
+         state: this.#state,
+@@ -351,7 +352,7 @@
+     return { sent: true };
+   }
+ 
+-  async #sendTrackedText({ toUserId, text, signal, fullText = text, chunkIndex = 0, chunkCount = 1 }) {
++  async #sendTrackedText({ toUserId, text, signal, fullText = text, chunkIndex = 0, chunkCount = 1, singleAttempt }) {
+     const sentAt = Date.now();
+     const contextToken = this.#state.contextTokenFor?.(toUserId);
+     let result;
+@@ -363,6 +364,7 @@
+         text,
+         contextToken,
+         signal,
++        ...(singleAttempt === true ? { singleAttempt: true } : {}),
+       });
+     } catch (cause) {
+       if (signal?.aborted) throw cause;
+@@ -403,7 +405,7 @@
+     }, options);
+   }
+ 
+-  async sendProactiveText(target, text, { signal, format = 'plain' } = {}) {
++  async sendProactiveText(target, text, { signal, format = 'plain', singleAttempt } = {}) {
+     const toUserId = typeof target?.route?.toUserId === 'string'
+       ? target.route.toUserId.trim() : '';
+     if (target?.kind !== 'user' || !toUserId) {
+@@ -425,7 +427,7 @@
+       sendSignal.throwIfAborted();
+       await this.#sendTrackedText({
+         toUserId, text: chunk, signal: sendSignal,
+-        fullText: text, chunkIndex, chunkCount: chunks.length,
++        fullText: text, chunkIndex, chunkCount: chunks.length, singleAttempt,
+       });
+     }
+     return { sent: true };

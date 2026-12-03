@@ -1,0 +1,160 @@
+--- a/client.js
++++ b/client.js
+@@ -840,6 +840,11 @@
+ .dshb-reply [data-dsh-bots-md] p{margin:0 0 9px}
+ .dshb-reply [data-dsh-bots-md] :is(ul,ol){margin:0 0 9px}
+ .dshb-reply [data-dsh-bots-md] li{margin:3px 0}
++.dshb-worker-task-link{display:inline-flex;align-self:flex-start;align-items:center;flex-wrap:wrap;gap:3px 6px;max-width:100%;min-height:28px;padding:3px 6px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--bots-muted, ${C.muted});font:inherit;font-size:${TINY};text-align:start;cursor:pointer}
++.dshb-worker-task-link:hover{background:var(--bots-hover, ${C.hover});color:${C.primary}}
++.dshb-worker-task-link:focus-visible{outline:2px solid var(--bots-focus, ${C.label});outline-offset:1px}
++.dshb-worker-task-status,.dshb-worker-task-open{display:inline-flex;align-items:center;gap:4px}
++.dshb-worker-task-status{font-weight:600}
+ .dshb-seg{display:inline-flex;padding:2px;border-radius:9px;background:${C.layer2};border:1px solid ${C.border1};flex:none}
+ .dshb-seg button{height:26px;padding:0 11px;border:none;border-radius:7px;background:transparent;color:${C.muted};font:inherit;font-size:${SMALL};font-weight:550;cursor:pointer;white-space:nowrap}
+ .dshb-seg button:hover{color:${C.primary}}
+@@ -1528,6 +1533,8 @@
+       const rows = [];
+       let lastDay = '';
+       const added = addedToTasks(items);
++      // Count only completion replies with their own entry in this visible list.
++      const lastTaskCompletion = new Map();
+       const shown = (fold ? fold.index.main : items).filter((m) => !selfTalk(m));
+       shown.forEach((m, i) => {
+         const at = toMs(m.at);
+@@ -1568,16 +1575,30 @@
+         const prevBar = fold && prev && threadBarShows(fold, prev.id);
+         // A reply in a thread quotes the message it answers, unless that is the thread's message just above.
+         const quote = quoteOf ? quoteOf(m, prev) : null;
++        const ticket = messageTicket(m);
++        const report = messageReport(m);
++        const workerTask = m.kind === 'reply' && m.from !== 'user' && m.from !== botId && ticket;
++        const changedWorkerReport = workerTask && (messageReport(prev) !== report || Boolean(prev?.error) !== Boolean(m.error) || threadOfMsg(prev) !== threadOfMsg(m));
+         // Answers to two chats of one turn keep their own headers (where each went), and so do two tasks; a quoted reply starts a run.
+-        const grouped = !quote && !prevBar && prev && !isTraffic(prev) && prev.from === m.from && prev.to === m.to && prev.kind === m.kind && prev.via === m.via && prev.thread === m.thread && messageTicket(prev) === messageTicket(m) && at - toMs(prev.at) < 5 * 60_000;
+-        rows.push(h(MessageRow, { key: m.id ?? i, t, m, botId, grouped, names, onReply, onRetry, moved: movedIn ? movedIn(m) : false, quote, onQuote }));
++        const grouped = !quote && !prevBar && !changedWorkerReport && prev && !isTraffic(prev) && prev.from === m.from && prev.to === m.to && prev.kind === m.kind && prev.via === m.via && prev.thread === m.thread && messageTicket(prev) === ticket && at - toMs(prev.at) < 5 * 60_000;
++        const taskReplyKey = workerTask ? JSON.stringify([ticket, m.from, m.to, m.via, m.thread, threadOfMsg(m)]) : null;
++        if (taskReplyKey && !grouped && !m.error && isCompletionReply(report)) lastTaskCompletion.set(taskReplyKey, i);
++        rows.push({
++          taskReplyKey, index: i,
++          message: { key: m.id ?? i, t, m, botId, grouped, names, onReply, onRetry, moved: movedIn ? movedIn(m) : false, quote, onQuote },
++        });
+         if (fold && threadBarShows(fold, m.id)) rows.push(h(ThreadBar, { key: `tb${m.id}`, t, m, fold }));
+       });
+       const level = botMessagesLevel();
+       return h(
+         'div',
+         { style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 0', maxWidth: 880, margin: '0 auto' } },
+-        rows.map((r) => (r && r.traffic ? h(BotTraffic, { key: r.key, t, items: r.items, level, botId, onToggle: onActivityToggle }) : r)),
++        rows.map((r) => {
++          if (r.traffic) return h(BotTraffic, { key: r.key, t, items: r.items, level, botId, onToggle: onActivityToggle });
++          if (!r.message) return r;
++          const laterCompletion = r.taskReplyKey !== null && lastTaskCompletion.get(r.taskReplyKey) > r.index;
++          return h(MessageRow, { ...r.message, laterCompletion });
++        }),
+       );
+     }
+     /** Whether a message shows its thread's link: it is answering there, or its replies are not all right under it. */
+@@ -1862,7 +1883,7 @@
+       return null;
+     }
+ 
+-    function MessageRow({ t, m, botId, grouped, names, onReply, onRetry, moved = false, quote = null, onQuote }) {
++    function MessageRow({ t, m, botId, grouped, names, onReply, onRetry, moved = false, quote = null, onQuote, laterCompletion }) {
+       if (m.kind === 'topic') {
+         const at = toMs(m.at);
+         return h(
+@@ -1972,7 +1993,7 @@
+                 // A finished answer is just the answer; a question or a block says so.
+                 report && report !== 'done' ? h(ReportChip, { t, status: report }) : null,
+                 notice ? h(StageChip, { t, stage: notice }) : null,
+-                ticketId ? h('button', { type: 'button', className: 'dshb-link', 'data-dsh-bots-report-task': ticketId, onClick: () => openTicket(ticketId), style: { fontSize: TINY } }, t('openTask')) : null,
++                ticketId && !worker ? h('button', { type: 'button', className: 'dshb-link', 'data-dsh-bots-report-task': ticketId, onClick: () => openTicket(ticketId), style: { fontSize: TINY } }, t('openTask')) : null,
+               ),
+           quote ? h(QuoteLine, { t, q: quote, onOpen: onQuote ? () => onQuote(m) : null }) : null,
+           // A turn the model could not finish: the Host's notice, in the error colour.
+@@ -1994,7 +2015,7 @@
+               )
+             : null,
+           h(LinkCards, { t, text: m.text }),
+-          worker && !grouped ? h('div', { 'data-dsh-bots-worker-task': ticketId }, h(TaskCard, { t, id: ticketId, botId: m.from })) : null,
++          worker && !grouped ? h(TaskCard, { t, id: ticketId, botId: m.from, workerReply: { report, laterCompletion, failed: Boolean(m.error) } }) : null,
+         ),
+       );
+     }
+@@ -3394,6 +3415,8 @@
+       const v = m?.report && typeof m.report === 'object' ? m.report.status : (m?.report ?? m?.status);
+       return REPORT_STATUSES.includes(v) ? v : '';
+     }
++    // Older replies may link to a completed task without carrying a report status.
++    const isCompletionReply = (report) => !report || report === 'done';
+     /** The stage a watchdog notice on a timeline message tells of (a task stuck, or failed for good), or ''. */
+     const messageNotice = (m) => (m?.kind === 'dm' && messageTicket(m) && (m.status === 'stalled' || m.status === 'failed') ? m.status : '');
+     function StageChip({ t, stage }) {
+@@ -3620,9 +3643,34 @@
+ 
+     /** A task in a timeline or a tool card: title, the bot doing it and its stage; it opens the detail. */
+     // Its seat (the panel, or a tool view) is subscribed to the store and re-renders it when the task loads.
+-    function TaskCard({ t, id, botId, title, stage, face, onOpen = openTicket }) {
++    function TaskCard({ t, id, botId, title, stage, face, onOpen = openTicket, workerReply }) {
+       usePoll(() => loadTicket(id), 10_000, [id]);
+       const v = store.tickets.get(id)?.view ?? null;
++      const name = str(v?.title).trim() || str(title).trim() || t('untitledTask');
++      const open = (event) => {
++        event?.stopPropagation?.();
++        onOpen(id);
++      };
++      if (workerReply && !workerReply.failed && v?.stage === 'done' && !v.asking) {
++        const completion = isCompletionReply(workerReply.report);
++        if (!completion && workerReply.laterCompletion) return null;
++        return h(
++          'button',
++          {
++            type: 'button',
++            className: 'dshb-worker-task-link',
++            'data-dsh-bots-task-card': id,
++            'data-dsh-bots-worker-task': id,
++            'data-dsh-bots-worker-task-complete': completion ? id : undefined,
++            'aria-label': completion ? `${t('openTask')} · ${name} · ${t('stage_done')}` : `${t('openTask')} · ${name}`,
++            title: name,
++            onClick: open,
++          },
++          completion ? h('span', { className: 'dshb-worker-task-status' }, Icon.check(12), t('stage_done')) : null,
++          completion ? h('span', { 'aria-hidden': 'true' }, '·') : null,
++          h('span', { className: 'dshb-worker-task-open' }, t('openTask'), Icon.arrow(11)),
++        );
++      }
+       const bot = botById(v?.botId ?? botId) ?? (face && typeof face === 'object' && (face.name || face.handle) ? face : null);
+       return h(
+         'button',
+@@ -3630,18 +3678,16 @@
+           type: 'button',
+           className: 'dshb-row',
+           'data-dsh-bots-task-card': id,
++          'data-dsh-bots-worker-task': workerReply ? id : undefined,
+           title: t('openTask'),
+-          onClick: (e) => {
+-            e?.stopPropagation?.();
+-            onOpen(id);
+-          },
++          onClick: open,
+           style: { border: `1px solid ${C.border1}`, background: C.layer1, padding: '7px 10px', gap: 9, maxWidth: 560 },
+         },
+         h('span', { style: { width: 26, height: 26, borderRadius: 8, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: tint(C.label, 14), color: C.label, flex: 'none' } }, Icon.tasks(14)),
+         h(
+           'span',
+           { style: { display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0, flex: 1 } },
+-          h('span', { style: { fontWeight: 600, fontSize: SMALL, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, str(v?.title).trim() || str(title).trim() || t('untitledTask')),
++          h('span', { style: { fontWeight: 600, fontSize: SMALL, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, name),
+           h(
+             'span',
+             { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: TINY, color: C.muted, minWidth: 0 } },
+@@ -3649,7 +3695,7 @@
+             h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('taskOf', { name: bot ? bot.name || `@${bot.handle}` : t('removedBot') })),
+           ),
+         ),
+-        h(StageChip, { t, stage: v?.stage ?? stage }),
++        workerReply && v?.asking ? h(TaskChip, { t, row: v }) : h(StageChip, { t, stage: v?.stage ?? stage }),
+         h('span', { style: { color: C.faint, display: 'inline-flex' } }, Icon.arrow(11)),
+       );
+     }

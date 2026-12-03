@@ -1,0 +1,92 @@
+--- a/index.js
++++ b/index.js
+@@ -37,6 +37,8 @@
+ import { randomUUID } from 'node:crypto';
+ 
+ import { installSkillPreload } from './lib/skill-preload.mjs';
++import { DESKTOP_TOOL, desktopInput, desktopOperatorOf, desktopTool } from './lib/desktop-operator.mjs';
++import { createDesktopClient, desktopRuntimeAvailable } from './lib/desktop-client.mjs';
+ import { createStore, initialsOf, slugify, SKILL_RE, PALETTE, MAX_SKILLS, MAX_SKILLS_ON } from './lib/store.mjs';
+ import { addRolePersonaDefaults, addRoleSkillDefaults, isAstraSpecialist } from './lib/role-skill-defaults.mjs';
+ import { catalog as appCatalog, CATEGORIES, IMAGES_PLUGIN, mcpConfigFor } from './lib/apps.mjs';
+@@ -255,6 +257,23 @@
+       reasoningEffort: 'high',
+     }),
+   });
++  const desktopDefinition = mcpClient?.createMcpToolDefinition;
++  const desktopOperator = (roster = store.list()) =>
++    desktopDefinition && desktopRuntimeAvailable() ? desktopOperatorOf(dir, roster) : undefined;
++  const desktop = desktopTool({
++    authorized: exec => {
++      const operator = desktopOperator();
++      return Boolean(operator && botOfSession(exec.agent?.session?.id)?.id === operator.id);
++    },
++    requestApproval: async (exec, reason, signal) => {
++      const approval = service(ctx, 'approval');
++      return await approval?.request({
++        agent: exec.agent, toolName: DESKTOP_TOOL, callId: exec.callId, signal,
++        reason, displayReason: { zh: reason, en: reason },
++      }) === 'allowed-once';
++    },
++    createClient: createDesktopClient,
++  });
+   const ledger = createLedger(dir);
+   const memory = createMemory(join(dir, 'memory'));
+   const topics = createTopics(dir);
+@@ -434,6 +453,9 @@
+   }
+ 
+   const isChannel = (app) => Boolean(channelEntry(app, templates()));
++  // Interactive browser/desktop apps follow the shared Codex desktop route.
++  // Playwright CLI and test libraries still run in normal test environments.
++  const interactiveUiApp = (app) => ['open-computer-use', 'playwright'].includes(app.template);
+   // Chat channels run outside the Agent; changing one does not restart the bot's MCP clients.
+   // A linked local skill counts by what its SKILL.md is now, so an edit there re-installs it.
+   // A router home also changes with the dispatcher mode and the role (its tool limits and guard).
+@@ -444,7 +466,7 @@
+   const noSubagents = (bot) => bot?.role === 'primary' && inTeam();
+   const SUBAGENT_TOOLS = ABILITIES.find((a) => a.id === 'delegate')?.tools ?? [];
+   const signatureOf = (bot, sessionId) =>
+-    JSON.stringify({ s: bot.skills, l: bot.skills.filter((s) => s.linked && s.enabled).map((s) => readLinkedSkill(s.dir)?.stamp ?? ''), a: bot.apps.filter((a) => !isChannel(a)), t: bot.tools, h: bot.handle, r: isRouterHome(bot, sessionId) ? 1 : 0, m: noSubagents(bot) ? 1 : 0 });
++    JSON.stringify({ s: bot.skills, l: bot.skills.filter((s) => s.linked && s.enabled).map((s) => readLinkedSkill(s.dir)?.stamp ?? ''), a: bot.apps.filter((a) => !isChannel(a)), t: bot.tools, h: bot.handle, r: isRouterHome(bot, sessionId) ? 1 : 0, m: noSubagents(bot) ? 1 : 0, desktop: desktopOperator()?.id === bot.id });
+   /** The chat apps the team can be reached from ('Telegram'), for the persona. */
+   const channelNames = (bots) => {
+     const tpl = templates();
+@@ -509,8 +531,18 @@
+         }
+       } else skillsInline = true;
+     }
+-    const apps = bot.apps.filter((a) => a.enabled && !isChannel(a));
++    const apps = bot.apps.filter((a) => a.enabled && !isChannel(a) && !interactiveUiApp(a));
+     const appNames = [];
++    if (desktopOperator()?.id === bot.id) {
++      const tools = service(actx, 'tools');
++      if (typeof tools?.register === 'function') {
++        disposers.push(tools.register(desktopDefinition(actx, {
++          name: DESKTOP_TOOL, rawName: DESKTOP_TOOL, inputSchema: desktopInput,
++          description: 'Use the connected Codex Desktop Computer Use runtime to inspect or operate one exact local macOS app. Ask for an authorized, specific action and verify the resulting app state.',
++          call: desktop.execute,
++        })));
++      }
++    }
+     if (apps.length > 0 && mcpClient && typeof actx.plugin === 'function') {
+       for (const app of apps) {
+         try {
+@@ -538,7 +570,7 @@
+               const roster = store.list();
+               const ticket = ticketId ? tickets.get(ticketId) : undefined;
+               return now
+-                ? personaText(now, roster, { skillsInline, skillNames, apps: appNames, channels: channelNames(roster), dispatcher: routerActive() ? 'router' : 'hands-on', tickets: true, teamNames: teamNamesForPrompt(), ...projectsForPersona(ticket), ...(ticket ? { ticket } : {}) })
++                ? personaText(now, roster, { skillsInline, skillNames, apps: appNames, channels: channelNames(roster), dispatcher: routerActive() ? 'router' : 'hands-on', tickets: true, teamNames: teamNamesForPrompt(), desktopOperator: desktopOperator(roster), ...projectsForPersona(ticket), ...(ticket ? { ticket } : {}) })
+                 : '';
+             },
+           }),
+@@ -4571,7 +4603,7 @@
+     if (!bot) return next();
+     const ticket = ticketOf(sessionId);
+     const tool = typeof request.toolName === 'string' ? request.toolName.trim() : '';
+-    if (bot.autoApprove === true) {
++    if (bot.autoApprove === true && tool !== DESKTOP_TOOL) {
+       if (request.signal instanceof AbortSignal && request.signal.aborted) return Promise.resolve('cancelled');
+       ctx.logger?.info?.(`bots: allowed ${tool || 'a tool'} for @${bot.handle} without asking (approves tools automatically)${ticket ? ` in task ${ticket.id}` : ''}`);
+       return Promise.resolve('allowed-once');

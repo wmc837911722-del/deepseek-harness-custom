@@ -1,0 +1,377 @@
+--- a/src/channels/shared/harness-client.mjs
++++ b/src/channels/shared/harness-client.mjs
+@@ -135,6 +135,7 @@
+       claims: new Map(),
+       controls: new WeakMap(),
+       imInputOrigins: new Map(),
++      weixinInputOrigins: new Map(),
+       nextOrder: 0,
+     };
+     registries.set(scope, registry);
+@@ -143,7 +144,7 @@
+ }
+ 
+ function pruneImInputOrigins(origins, now = Date.now()) {
+-  for (const [rpcId, expiresAt] of origins) {
++  for (const [rpcId, { expiresAt }] of origins) {
+     if (expiresAt > now) continue;
+     origins.delete(rpcId);
+   }
+@@ -156,7 +157,7 @@
+   const origins = registry.imInputOrigins;
+   pruneImInputOrigins(origins);
+   origins.delete(rpcId);
+-  origins.set(rpcId, Date.now() + IM_INPUT_ORIGIN_TTL_MS);
++  origins.set(rpcId, { expiresAt: Date.now() + IM_INPUT_ORIGIN_TTL_MS });
+   pruneImInputOrigins(origins);
+   return () => origins.delete(rpcId);
+ }
+@@ -185,6 +186,36 @@
+   const origins = interactionRegistry(scope).imInputOrigins;
+   pruneImInputOrigins(origins);
+   return origins.has(rpcId);
++}
++
++function rememberWeixinInputOrigin(registry, sessionId, rpcId, input) {
++  if (input?.channel !== 'weixin' || typeof input.botId !== 'string' || !input.botId
++    || typeof input.sender !== 'string' || !input.sender || typeof input.isOwner !== 'boolean') return;
++  const origins = registry.weixinInputOrigins;
++  if (!origins.has(rpcId)) {
++    const now = Date.now();
++    origins.set(rpcId, {
++      expiresAt: now + IM_INPUT_ORIGIN_TTL_MS,
++      origin: Object.freeze({
++        channel: 'weixin', botId: input.botId, sender: input.sender, isOwner: input.isOwner, sessionId, rpcId,
++      }),
++    });
++    pruneImInputOrigins(origins, now);
++  }
++  return () => origins.delete(rpcId);
++}
++
++/** Submission provenance. Call only for an admitted Harness user/message with the same RPC ID. */
++export function describeDshImInputOrigin(scope, sessionId, rpcId) {
++  const origins = hostInteractionRegistries.get(scope)?.weixinInputOrigins;
++  if (!origins) return null;
++  const entry = origins.get(rpcId);
++  if (!entry) return null;
++  if (entry.expiresAt <= Date.now()) {
++    origins.delete(rpcId);
++    return null;
++  }
++  return entry.origin.sessionId === sessionId ? entry.origin : null;
+ }
+ 
+ // A Host RPC may not accept cancellation itself. Bound the caller's wait
+@@ -1882,6 +1913,9 @@
+     if (this.#activeControlOwnership(sessionId, control) !== ownership) return false;
+     const inputRpcId = `${this.#rpcIdPrefix}-steer-${randomUUID()}`;
+     const releaseInputOrigin = registerImInputOrigin(this.#interactionRegistry, inputRpcId);
++    const discardWeixinOrigin = this.#apiProxy
++      ? rememberWeixinInputOrigin(this.#interactionRegistry, sessionId, inputRpcId, options.inputOrigin)
++      : undefined;
+     try {
+       if (this.#controlExecutor) {
+         const accepted = this.#controlExecutor({
+@@ -1899,7 +1933,10 @@
+           if (typeof accepted !== 'boolean') {
+             throw new TypeError('controlExecutor must return a boolean or undefined');
+           }
+-          if (!accepted) releaseInputOrigin();
++          if (!accepted) {
++            releaseInputOrigin();
++            discardWeixinOrigin?.();
++          }
+           return accepted;
+         }
+       }
+@@ -2254,6 +2291,8 @@
+         }
+         const timeZoneFields = clientTimeZoneFields();
+         const sendPrompt = (promptContent) => {
++          // Record before the RPC: the Host can publish user/message before its acknowledgement.
++          if (this.#apiProxy) rememberWeixinInputOrigin(this.#interactionRegistry, sessionId, promptRpcId, options.inputOrigin);
+           diagnostic.stage = 'prompt.submit';
+           diagnostic.submissionState = 'unknown';
+           return this.#sessionRpc('session.prompt', {
+--- a/src/channels/shared/busy-message-dispatcher.mjs
++++ b/src/channels/shared/busy-message-dispatcher.mjs
+@@ -21,7 +21,7 @@
+ 
+   dispatch({
+     key, messageId, text, commandText = text, eligible, harness, state, status,
+-    control, signal, enhancement, pendingInteraction, acceptedMessageIds,
++    control, signal, enhancement, inputOrigin, pendingInteraction, acceptedMessageIds,
+     mode = harness.currentBusyMessageMode?.(), onFailure,
+     enqueue, isQueued, send, logger = console, onSteered, onError, steerReceipt = true,
+   }) {
+@@ -57,7 +57,7 @@
+       status.lastMessageAt = new Date().toISOString();
+       signal?.throwIfAborted();
+       const submitted = await steerMessage(text, harness, state, key, {
+-        signal, control, enhancement, pendingInteraction: pendingInteraction(),
++        signal, control, enhancement, inputOrigin, pendingInteraction: pendingInteraction(),
+       });
+       if (!submitted) return queue(true);
+       // Submission is final even if its receipt fails.
+--- a/src/channels/shared/control-command.mjs
++++ b/src/channels/shared/control-command.mjs
+@@ -39,7 +39,7 @@
+ // Shared by explicit /steer and ordinary messages configured to steer. A false
+ // result guarantees no submission; exceptions must never trigger a second ask.
+ export async function steerMessage(text, harness, state, key, {
+-  signal, control, enhancement, pendingInteraction = false,
++  signal, control, enhancement, inputOrigin, pendingInteraction = false,
+ } = {}) {
+   if (pendingInteraction) return false;
+   const session = boundSession(harness, state, key);
+@@ -50,7 +50,10 @@
+   const steering = enhancement
+     ? enhanceContextContent(text, enhancement.snapshot, enhancement.source)
+     : text;
+-  return session.steerActiveTurn(steering, control, requestOptions(signal));
++  return session.steerActiveTurn(steering, control, {
++    ...requestOptions(signal),
++    ...(inputOrigin ? { inputOrigin } : {}),
++  });
+ }
+ 
+ export async function runControlCommand(text, harness, state, key, {
+--- a/src/channels/weixin/weixin-runtime.mjs
++++ b/src/channels/weixin/weixin-runtime.mjs
+@@ -197,6 +197,7 @@
+         api: this.#api,
+         baseUrl: this.#config.baseUrl,
+         token: this.#token,
++        botId: this.#config.botId,
+         ownerUserId: this.#config.ownerUserId,
+         harness: this.#harness,
+         state: this.#state,
+@@ -351,7 +352,7 @@
+     return { sent: true };
+   }
+ 
+-  async #sendTrackedText({ toUserId, text, signal, fullText = text, chunkIndex = 0, chunkCount = 1 }) {
++  async #sendTrackedText({ toUserId, text, signal, fullText = text, chunkIndex = 0, chunkCount = 1, singleAttempt }) {
+     const sentAt = Date.now();
+     const contextToken = this.#state.contextTokenFor?.(toUserId);
+     let result;
+@@ -363,6 +364,7 @@
+         text,
+         contextToken,
+         signal,
++        ...(singleAttempt === true ? { singleAttempt: true } : {}),
+       });
+     } catch (cause) {
+       if (signal?.aborted) throw cause;
+@@ -403,7 +405,7 @@
+     }, options);
+   }
+ 
+-  async sendProactiveText(target, text, { signal, format = 'plain' } = {}) {
++  async sendProactiveText(target, text, { signal, format = 'plain', singleAttempt } = {}) {
+     const toUserId = typeof target?.route?.toUserId === 'string'
+       ? target.route.toUserId.trim() : '';
+     if (target?.kind !== 'user' || !toUserId) {
+@@ -425,7 +427,7 @@
+       sendSignal.throwIfAborted();
+       await this.#sendTrackedText({
+         toUserId, text: chunk, signal: sendSignal,
+-        fullText: text, chunkIndex, chunkCount: chunks.length,
++        fullText: text, chunkIndex, chunkCount: chunks.length, singleAttempt,
+       });
+     }
+     return { sent: true };
+--- a/src/channels/weixin/weixin-bridge.mjs
++++ b/src/channels/weixin/weixin-bridge.mjs
+@@ -315,6 +315,7 @@
+   #api;
+   #baseUrl;
+   #token;
++  #botId;
+   #ownerUserId;
+   #harness;
+   #state;
+@@ -350,6 +351,7 @@
+     api,
+     baseUrl,
+     token,
++    botId,
+     ownerUserId,
+     harness,
+     state,
+@@ -371,6 +373,7 @@
+     this.#api = api;
+     this.#baseUrl = baseUrl;
+     this.#token = token;
++    this.#botId = botId;
+     this.#ownerUserId = ownerUserId;
+     this.#harness = harness;
+     this.#state = state;
+@@ -390,6 +393,12 @@
+ 
+   get status() {
+     return structuredClone(this.#status);
++  }
++
++  #inputOrigin(sender) {
++    return this.#botId
++      ? { channel: 'weixin', botId: this.#botId, sender, isOwner: sender === this.#ownerUserId }
++      : undefined;
+   }
+ 
+   accept(message) {
+@@ -569,6 +578,7 @@
+       acceptedMessageIds: this.#acceptedMessageIds,
+       pendingInteraction: () => this.#pendingInteractions.has(key) || this.#approvals.hasPending(key),
+       enhancement: this.#acceptedMessageIds.get(messageId),
++      inputOrigin: this.#inputOrigin(sender),
+       isQueued: () => this.#queues.has(key),
+       enqueue: (options) => this.#enqueueMessage(message, messageId, key, options),
+       send: (reply) => this.#sendOutOfBand(key, sender, reply, contextToken, runId),
+@@ -951,6 +961,7 @@
+           askOptions: {
+             timeoutMs: this.#replyTimeoutMs,
+             signal: this.#signal,
++            inputOrigin: this.#inputOrigin(sender),
+             control: { owner: this, key },
+             onUpdate: () => this.#resumeTyping(key, sender, contextToken),
+             onInteraction: (interaction) => this.#handleInteraction(interaction, {
+--- a/plugin-src/host/index.mjs
++++ b/plugin-src/host/index.mjs
+@@ -1,4 +1,5 @@
+ import { installGroupHistoryTools } from '../../src/channels/shared/group-history-access.mjs';
++import { describeDshImInputOrigin } from '../../src/channels/shared/harness-client.mjs';
+ import { apply as applyDingtalk } from './channels/dingtalk/index.mjs';
+ import { apply as applyDiscord } from './channels/discord/index.mjs';
+ import { apply as applyOffice } from './channels/office/index.mjs';
+@@ -149,6 +150,7 @@
+           // Prompt assembly is synchronous, so a caller that needs the identity
+           // before the first step cannot await the async variant.
+           describeConversationSync: (sessionId) => deliveryService.describeConversationSync(sessionId),
++          describeInputOrigin: (sessionId, rpcId) => describeDshImInputOrigin(ctx.root ?? ctx, sessionId, rpcId),
+           describeBot: (botId) => deliveryService.describeBot(botId),
+           sendChecked: (botId, targetId, text, options) => deliveryService.sendChecked(botId, targetId, text, options),
+           send: (botId, targetId, text, options) => (
+--- a/plugin-src/host/channels/weixin/production.mjs
++++ b/plugin-src/host/channels/weixin/production.mjs
+@@ -29,6 +29,7 @@
+ import { createHarnessCommandExecutor } from '../../harness-command-executor.mjs';
+ import { harnessConnection } from '../../harness-connection.mjs';
+ import { createHarnessSessionExecutors } from '../../harness-session-coordinator.mjs';
++import { installTicketReplies } from '../../weixin-ticket-replies/install.mjs';
+ import {
+   getInboundTtlRuntime,
+   registerInboundTtlWorkspaces,
+@@ -217,6 +218,17 @@
+         }
+       }
+     },
++  });
++  ctx.inject?.(['sessions', 'dshIm'], async (ticketCtx) => {
++    try {
++      await installTicketReplies(ticketCtx, {
++        dshHome: config.dshHome,
++        currentOwner: (botId) => coreController.readyTicketOwner(botId),
++        send: (botId, toUserId, text) => coreController.sendTicketResult(botId, toUserId, text),
++      });
++    } catch (error) {
++      logger.error?.('[dsh-weixin] ticket replies were not activated:', error?.code ?? error?.name);
++    }
+   });
+   const workspaceController = createWorkspaceAwareController(coreController, {
+     harness,
+--- a/src/channels/weixin/weixin-controller.mjs
++++ b/src/channels/weixin/weixin-controller.mjs
+@@ -68,6 +68,7 @@
+   #deleteState;
+   #diagnostics;
+   #runtimes = new Map();
++  #runtimeOwners = new WeakMap();
+   #errors = new Map();
+   #attempts = new Map();
+   #activeAttemptId = null;
+@@ -286,6 +287,33 @@
+         throw error;
+       }
+       return runtime.sendProactiveText(target, text, options);
++    });
++  }
++
++  #ticketRoute(botId) {
++    if (this.#closed) return null;
++    const owner = cleanString(this.#configStore.get(botId)?.ownerUserId);
++    const runtime = this.#runtimes.get(botId);
++    return owner && runtime?.status?.ready && this.#runtimeOwners.get(runtime) === owner
++      && typeof runtime.sendProactiveText === 'function' ? { owner, runtime } : null;
++  }
++
++  readyTicketOwner(botId) {
++    if (this.#transitions.has(botId)) return null;
++    return this.#ticketRoute(botId)?.owner ?? null;
++  }
++
++  sendTicketResult(botId, toUserId, text) {
++    return this.#withBotTransition(botId, async () => {
++      const route = this.#ticketRoute(botId);
++      if (!route || route.owner !== toUserId) {
++        throw Object.assign(new Error('The original Weixin owner is unavailable'), { code: 'ticket-route-unavailable' });
++      }
++      return route.runtime.sendProactiveText(
++        { kind: 'user', route: { toUserId } },
++        text,
++        { format: 'plain', singleAttempt: true },
++      );
+     });
+   }
+ 
+@@ -615,6 +643,7 @@
+     }
+     try {
+       await runtime.start({ ...context, botId: config.botId });
++      this.#runtimeOwners.set(runtime, cleanString(config.ownerUserId));
+       this.#runtimes.set(config.botId, runtime);
+     } catch (error) {
+       await runtime.stop().catch(() => undefined);
+--- a/src/channels/weixin/weixin-api.mjs
++++ b/src/channels/weixin/weixin-api.mjs
+@@ -503,13 +503,14 @@
+ // `timeout`, `http-error` and `send-rejected` may already have been delivered. iLink does not
+ // deduplicate by `client_id`, so the caller keeps one id for every attempt of the same chunk and
+ // accepts that a request which reached the service just before the socket died can still arrive twice.
+-async function requestTextSend(fetchImpl, createRequest, { signal }) {
++async function requestTextSend(fetchImpl, createRequest, { signal, singleAttempt }) {
+   for (let attempt = 0; ; attempt += 1) {
+     try {
+       return await requestJson(fetchImpl, createRequest());
+     } catch (error) {
+       const retryDelayMs = WEIXIN_TEXT_SEND_RETRY_DELAYS_MS[attempt];
+-      if (retryDelayMs === undefined || error?.code !== 'network-error' || signal?.aborted) throw error;
++      if (singleAttempt === true || retryDelayMs === undefined
++        || error?.code !== 'network-error' || signal?.aborted) throw error;
+       await new Promise((resolve) => { setTimeout(resolve, retryDelayMs); });
+       signal?.throwIfAborted?.();
+     }
+@@ -755,7 +756,7 @@
+       return true;
+     },
+ 
+-    async sendText({ baseUrl, token, toUserId, text, contextToken, runId, signal }) {
++    async sendText({ baseUrl, token, toUserId, text, contextToken, runId, signal, singleAttempt }) {
+       const recipient = nonEmptyString(toUserId);
+       const content = nonEmptyString(text);
+       if (!recipient || !content) throw new TypeError('toUserId and text are required');
+@@ -779,7 +780,12 @@
+           },
+           base_info: baseInfo(),
+         },
+-      }), { signal });
++      }), { signal, singleAttempt });
++      if (singleAttempt === true && (response === null || typeof response !== 'object'
++        || Object.getPrototypeOf(response) !== Object.prototype
++        || ['ret', 'errcode'].some((field) => Object.hasOwn(response, field) && typeof response[field] !== 'number'))) {
++        throw new WeixinApiError('invalid-response', '微信服务没有返回有效的发送确认。');
++      }
+       const sendRejection = rejectedProviderResponse(response);
+       if (sendRejection) {
+         throw new WeixinApiError(

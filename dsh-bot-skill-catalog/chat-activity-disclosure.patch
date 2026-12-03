@@ -1,0 +1,150 @@
+--- a/client.js
++++ b/client.js
+@@ -806,6 +806,24 @@
+ .dshb-traffic{display:flex;flex-direction:column;gap:1px;margin:4px 0 6px 40px;padding:1px 0 1px 6px;border-left:2px solid ${C.border1};min-width:0}
+ .dshb-traffic[data-level=short]{gap:4px}
+ .dshb-traffic[data-level=full]{gap:10px;padding:2px 0 2px 8px}
++.dshb-traffic-disclosure{margin:4px 0 6px 40px;min-width:0}
++.dshb-traffic-disclosure>.dshb-traffic{margin-inline-start:0}
++.dshb-traffic-summary{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;width:fit-content;max-width:100%;min-height:30px;padding:4px 9px;border-radius:8px;background:${C.layer2};color:${C.primary};font-size:${SMALL};cursor:pointer;list-style:none}
++.dshb-traffic-summary[hidden]{display:none}
++.dshb-traffic-summary::-webkit-details-marker{display:none}
++.dshb-traffic-summary:hover{background:${C.hover}}
++.dshb-traffic-summary:focus-visible{outline:2px solid var(--bots-focus, ${C.label});outline-offset:1px}
++.dshb-traffic-summary-meta{color:${C.muted};font-size:${TINY};font-variant-numeric:tabular-nums;white-space:nowrap}
++.dshb-traffic-summary-issues{color:color-mix(in srgb, ${C.error} 52%, ${C.primary})}
++.dshb-traffic-summary-icon{display:inline-flex;flex:none;color:${C.muted}}
++.dshb-traffic-disclosure[open] .dshb-traffic-summary-chevron{transform:rotate(180deg)}
++.dshb-traffic-disclosure .dshb-tname{max-width:20%;overflow:hidden;text-overflow:ellipsis}
++.dshb-traffic-disclosure .dshb-livechip{flex:0 1 auto;max-width:min(11rem,40%)}
++@container (max-width:600px){
++  .dshb-traffic-disclosure .dshb-tline{flex-wrap:wrap;gap:4px;padding-inline:4px}
++  .dshb-traffic-disclosure .dshb-ttime{min-width:0}
++  .dshb-traffic-disclosure .dshb-ttime:empty{display:none}
++}
+ .dshb-titem{display:flex;flex-direction:column;min-width:0;border-radius:8px}
+ .dshb-tline{display:flex;align-items:center;gap:6px;width:100%;min-width:0;min-height:28px;padding:3px 8px;border:none;border-radius:7px;background:transparent;color:${C.muted};font:inherit;font-size:${SMALL};line-height:1.35;text-align:left;cursor:pointer;transition:background .1s}
+ button.dshb-tline:hover{background:${C.hover}}
+@@ -1501,7 +1519,7 @@
+      * (a chat as it was said), a message with a thread gets a link to it under it (`fold`: `{index, onOpen}`).
+      * `quoteOf(m, prev)`: the message `m` quotes, shown on top of it (null for none); `onQuote(m)` opens it.
+      */
+-    function MessageList({ t, items, botId, empty, fold = null, onReply, onRetry, movedIn, quoteOf, onQuote }) {
++    function MessageList({ t, items, botId, empty, fold = null, onReply, onRetry, movedIn, quoteOf, onQuote, onActivityToggle }) {
+       const count = items.length;
+       if (count === 0) return empty;
+       const names = threadNamesOf(items);
+@@ -1557,7 +1575,7 @@
+       return h(
+         'div',
+         { style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 0', maxWidth: 880, margin: '0 auto' } },
+-        rows.map((r) => (r && r.traffic ? h(BotTraffic, { key: r.key, t, items: r.items, level }) : r)),
++        rows.map((r) => (r && r.traffic ? h(BotTraffic, { key: r.key, t, items: r.items, level, onToggle: onActivityToggle }) : r)),
+       );
+     }
+     /** Whether a message shows its thread's link: it is answering there, or its replies are not all right under it. */
+@@ -1646,9 +1664,12 @@
+       return [...s].length > 160 ? `${[...s].slice(0, 159).join('').trimEnd()}…` : s;
+     }
+     /** Consecutive messages between bots, as one quiet group at the chosen level of detail. */
+-    function BotTraffic({ t, items, level }) {
++    function BotTraffic({ t, items, level, onToggle }) {
++      const long = items.length >= 4;
++      // A short group stays open as new rows arrive, retaining the rows' focus and expanded text.
++      const [expanded, setExpanded] = useState(!long);
+       let lastTime = '';
+-      return h(
++      const rows = h(
+         'div',
+         { className: 'dshb-traffic', 'data-dsh-bots-traffic': items.length, 'data-level': level },
+         items.map((m, i) => {
+@@ -1659,6 +1680,29 @@
+           lastTime = time;
+           return h(TrafficItem, { key: m.id ?? i, t, m, level, time: showTime ? time : '' });
+         }),
++      );
++      if (!onToggle || level !== 'line') return rows;
++
++      // Count historical events. A Bot's question can be addressed to another Bot.
++      const exceptions = long ? items.filter((m) => messageNotice(m) || messageReport(m) === 'blocked').length : 0;
++      return h(
++        'details',
++        {
++          className: long ? 'dshb-traffic-disclosure' : undefined,
++          'data-dsh-bots-traffic-disclosure': long ? items.length : undefined,
++          open: !long || expanded,
++          onToggle: (event) => setExpanded(event.currentTarget.open),
++        },
++        h(
++          'summary',
++          { className: 'dshb-traffic-summary', hidden: !long, onClick: onToggle },
++          h('span', { className: 'dshb-traffic-summary-icon' }, Icon.tasks(14)),
++          h('strong', null, t('trafficSummary', { n: items.length })),
++          exceptions ? h('span', { className: 'dshb-traffic-summary-meta dshb-traffic-summary-issues' }, t('trafficExceptions', { n: exceptions })) : null,
++          lastTime ? h('span', { className: 'dshb-traffic-summary-meta' }, lastTime) : null,
++          h('span', { className: 'dshb-traffic-summary-icon dshb-traffic-summary-chevron' }, Icon.chevron(12)),
++        ),
++        rows,
+       );
+     }
+ 
+@@ -2654,6 +2698,7 @@
+       const content = useRef(null);
+       const pinned = useRef(true);
+       const lastTop = useRef(0);
++      const nearBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+       const toBottom = () => {
+         const el = box.current;
+         if (el) {
+@@ -2676,7 +2721,7 @@
+       // (scroll anchoring) can land before the resize is seen, and must not.
+       const onScroll = (e) => {
+         const el = e.currentTarget;
+-        if (el.scrollHeight - el.scrollTop - el.clientHeight < 80) pinned.current = true;
++        if (nearBottom(el)) pinned.current = true;
+         else if (el.scrollTop < lastTop.current) pinned.current = false;
+         lastTop.current = el.scrollTop;
+       };
+@@ -2684,7 +2729,15 @@
+         pinned.current = true;
+         toBottom();
+       };
+-      return { box, content, onScroll, stick };
++      // A disclosure can resize history while the reader is at the bottom. Give its layout a chance to settle first.
++      const holdScrollDuringDisclosure = () => {
++        pinned.current = false;
++        requestAnimationFrame(() => {
++          const el = box.current;
++          if (el && nearBottom(el)) pinned.current = true;
++        });
++      };
++      return { box, content, onScroll, stick, holdScrollDuringDisclosure };
+     }
+ 
+     // --- a bot's question (Harness's ask_user_question), answered here --------------------------
+@@ -2991,6 +3044,7 @@
+                     fold,
+                     onReply: replyTo,
+                     onRetry: retry,
++                    onActivityToggle: thread.holdScrollDuringDisclosure,
+                     quoteOf: (m, prev) => chatQuote(m, prev, index),
+                     onQuote: (m) => openThread(threadOfMsg(m) || m.id),
+                     empty: h(ChatEmpty, { t, bot, onPick: setText }),
+@@ -10049,6 +10103,8 @@
+         today: 'Today',
+         showMore: 'Show more',
+         showLess: 'Show less',
++        trafficSummary: '{n} collaboration events',
++        trafficExceptions: 'Exceptions: {n}',
+         md_copy: 'Copy',
+         md_copied: 'Copied',
+         md_code: 'Code',
+@@ -11223,6 +11279,8 @@
+         today: '今天',
+         showMore: '展开',
+         showLess: '收起',
++        trafficSummary: '协作记录 · {n} 条',
++        trafficExceptions: '{n} 条异常记录',
+         md_copy: '复制',
+         md_copied: '已复制',
+         md_code: '代码',

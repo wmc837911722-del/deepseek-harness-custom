@@ -1,0 +1,105 @@
+--- a/client.js
++++ b/client.js
+@@ -806,16 +806,18 @@
+ .dshb-traffic{display:flex;flex-direction:column;gap:1px;margin:4px 0 6px 40px;padding:1px 0 1px 6px;border-left:2px solid ${C.border1};min-width:0}
+ .dshb-traffic[data-level=short]{gap:4px}
+ .dshb-traffic[data-level=full]{gap:10px;padding:2px 0 2px 8px}
+-.dshb-traffic-disclosure{margin:4px 0 6px 40px;min-width:0}
+-.dshb-traffic-disclosure>.dshb-traffic{margin-inline-start:0}
+-.dshb-traffic-summary{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;width:fit-content;max-width:100%;min-height:30px;padding:4px 9px;border-radius:8px;background:${C.layer2};color:${C.primary};font-size:${SMALL};cursor:pointer;list-style:none}
++.dshb-traffic-disclosure{margin:4px 0 6px;min-width:0}
++.dshb-traffic-summary{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:3px 8px;width:fit-content;max-width:100%;min-height:28px;margin-inline:auto;padding:3px 8px;border-radius:6px;color:var(--bots-muted, ${C.muted});font-size:${TINY};cursor:pointer;list-style:none}
+ .dshb-traffic-summary[hidden]{display:none}
+ .dshb-traffic-summary::-webkit-details-marker{display:none}
+ .dshb-traffic-summary:hover{background:${C.hover}}
+ .dshb-traffic-summary:focus-visible{outline:2px solid var(--bots-focus, ${C.label});outline-offset:1px}
+-.dshb-traffic-summary-meta{color:${C.muted};font-size:${TINY};font-variant-numeric:tabular-nums;white-space:nowrap}
+-.dshb-traffic-summary-issues{color:color-mix(in srgb, ${C.error} 52%, ${C.primary})}
+-.dshb-traffic-summary-icon{display:inline-flex;flex:none;color:${C.muted}}
++.dshb-traffic-summary-count{font-variant-numeric:tabular-nums;white-space:nowrap}
++.dshb-traffic-summary-peers{display:inline-flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:3px 8px;min-width:0;max-width:100%}
++.dshb-traffic-summary-peer{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-width:0}
++.dshb-traffic-summary-name{max-width:9em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
++.dshb-traffic-summary-issue-dot{flex:none;width:5px;height:5px;border-radius:50%;background:color-mix(in srgb, ${C.error} 62%, ${C.muted})}
++.dshb-traffic-summary-chevron{display:inline-flex;flex:none}
+ .dshb-traffic-disclosure[open] .dshb-traffic-summary-chevron{transform:rotate(180deg)}
+ .dshb-traffic-disclosure .dshb-tname{max-width:20%;overflow:hidden;text-overflow:ellipsis}
+ .dshb-traffic-disclosure .dshb-livechip{flex:0 1 auto;max-width:min(11rem,40%)}
+@@ -1575,7 +1577,7 @@
+       return h(
+         'div',
+         { style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '8px 0', maxWidth: 880, margin: '0 auto' } },
+-        rows.map((r) => (r && r.traffic ? h(BotTraffic, { key: r.key, t, items: r.items, level, onToggle: onActivityToggle }) : r)),
++        rows.map((r) => (r && r.traffic ? h(BotTraffic, { key: r.key, t, items: r.items, level, botId, onToggle: onActivityToggle }) : r)),
+       );
+     }
+     /** Whether a message shows its thread's link: it is answering there, or its replies are not all right under it. */
+@@ -1664,7 +1666,7 @@
+       return [...s].length > 160 ? `${[...s].slice(0, 159).join('').trimEnd()}…` : s;
+     }
+     /** Consecutive messages between bots, as one quiet group at the chosen level of detail. */
+-    function BotTraffic({ t, items, level, onToggle }) {
++    function BotTraffic({ t, items, level, botId, onToggle }) {
+       const long = items.length >= 4;
+       // A short group stays open as new rows arrive, retaining the rows' focus and expanded text.
+       const [expanded, setExpanded] = useState(!long);
+@@ -1685,6 +1687,13 @@
+ 
+       // Count historical events. A Bot's question can be addressed to another Bot.
+       const exceptions = long ? items.filter((m) => messageNotice(m) || messageReport(m) === 'blocked').length : 0;
++      const participantIds = new Set(long ? items.flatMap((m) => [m.from, m.to]) : []);
++      participantIds.delete(botId);
++      const peers = Array.from(participantIds, (id) => party(t, id)).filter((p) => p.kind === 'bot');
++      const visiblePeers = peers.slice(0, 3);
++      const label = t('trafficSummary', { n: items.length });
++      const exceptionLabel = exceptions ? t('trafficExceptions', { n: exceptions }) : '';
++      const description = [label, peers.map((p) => p.name).join(t('listSep')), exceptionLabel, lastTime].filter(Boolean).join(' · ');
+       return h(
+         'details',
+         {
+@@ -1695,12 +1704,21 @@
+         },
+         h(
+           'summary',
+-          { className: 'dshb-traffic-summary', hidden: !long, onClick: onToggle },
+-          h('span', { className: 'dshb-traffic-summary-icon' }, Icon.tasks(14)),
+-          h('strong', null, t('trafficSummary', { n: items.length })),
+-          exceptions ? h('span', { className: 'dshb-traffic-summary-meta dshb-traffic-summary-issues' }, t('trafficExceptions', { n: exceptions })) : null,
+-          lastTime ? h('span', { className: 'dshb-traffic-summary-meta' }, lastTime) : null,
+-          h('span', { className: 'dshb-traffic-summary-icon dshb-traffic-summary-chevron' }, Icon.chevron(12)),
++          { className: 'dshb-traffic-summary', hidden: !long, 'aria-label': description, title: description, onClick: onToggle },
++          h('span', { className: 'dshb-traffic-summary-count' }, label),
++          peers.length ? h(
++            'span',
++            { className: 'dshb-traffic-summary-peers', 'aria-hidden': true },
++            visiblePeers.map((p) => h(
++              'span',
++              { key: p.bot.id, className: 'dshb-traffic-summary-peer' },
++              h(PartyAvatar, { p, size: 14 }),
++              h('span', { className: 'dshb-traffic-summary-name' }, p.name),
++            )),
++            peers.length > visiblePeers.length ? h('span', null, `+${peers.length - visiblePeers.length}`) : null,
++          ) : null,
++          exceptions ? h('span', { className: 'dshb-traffic-summary-issue-dot', 'aria-hidden': true }) : null,
++          h('span', { className: 'dshb-traffic-summary-chevron' }, Icon.chevron(10)),
+         ),
+         rows,
+       );
+@@ -10104,7 +10122,7 @@
+         today: 'Today',
+         showMore: 'Show more',
+         showLess: 'Show less',
+-        trafficSummary: '{n} collaboration events',
++        trafficSummary: '{n} messages',
+         trafficExceptions: 'Exceptions: {n}',
+         md_copy: 'Copy',
+         md_copied: 'Copied',
+@@ -11280,7 +11298,7 @@
+         today: '今天',
+         showMore: '展开',
+         showLess: '收起',
+-        trafficSummary: '协作记录 · {n} 条',
++        trafficSummary: '{n} 条协作消息',
+         trafficExceptions: '{n} 条异常记录',
+         md_copy: '复制',
+         md_copied: '已复制',

@@ -1,0 +1,80 @@
+--- a/lib/teams.mjs
++++ b/lib/teams.mjs
+@@ -1,4 +1,5 @@
+ import { createHash } from 'node:crypto';
++import { basename, dirname, isAbsolute } from 'node:path';
+ 
+ /**
+  * Ready-made bot teams for the situations people reach for a bot team in:
+@@ -400,6 +401,41 @@
+ export function visibleColleagues(roster, actor) {
+   if (actor?.role !== 'primary') return roster;
+   return roster.filter(bot => bot.lead === true && departmentHead(roster, bot)?.id === bot.id);
++}
++
++// The prompt follows the authorized office role, including a replacement lead.
++// An app label or a Bot title alone can never establish the binding.
++function officeMcp(bot, mode) {
++  return (bot.apps ?? []).find(app => {
++    const { command, args } = app.config ?? {};
++    return app.enabled && app.template === 'mcp-stdio' && app.serverName === 'secretary' &&
++      typeof command === 'string' && isAbsolute(command) && Array.isArray(args) &&
++      typeof args[0] === 'string' && isAbsolute(args[0]) && basename(args[0]) === 'secretary.py' &&
++      basename(dirname(args[0])) === 'dsh-secretary' && args[1] === mode &&
++      args.length === (mode === 'provision' ? 2 : 3);
++  })?.config;
++}
++
++export function isContactOfficeLead(bot, roster, teamNames) {
++  if (!bot.team || !bot.lead || bot.role === 'primary' ||
++      roster.filter(member => member.team === bot.team && member.lead && member.role !== 'primary').length !== 1) return false;
++  const provision = officeMcp(bot, 'provision');
++  if (!provision) return false;
++  const sameOrigin = app => app?.args?.[0] === provision.args[0] && app.command === provision.command;
++  const knownTeams = new Set(roster.filter(member => {
++    if (!member.team || member.role === 'primary' || member.lead) return false;
++    const app = officeMcp(member, 'context');
++    const contact = app?.args?.[2];
++    return sameOrigin(app) && typeof contact === 'string' && contact.length > 0 &&
++      member.handle === 'wx-' + createHash('sha256').update(contact).digest('hex').slice(0, 24);
++  }).map(member => member.team));
++  const previous = roster.find(member => ['office-coordinator', 'secretary-coordinator'].includes(member.handle) && member.team &&
++    sameOrigin(officeMcp(member, 'provision')));
++  if (previous) knownTeams.add(previous.team);
++  if (!knownTeams.size) for (const [team, name] of Object.entries(teamNames)) {
++    if (name === '董事长办公室' || name === '秘书小队') knownTeams.add(team);
++  }
++  return knownTeams.size === 1 && knownTeams.has(bot.team);
+ }
+ 
+ /** Decide whether the person's request explicitly selected this member of a led team. */
+--- a/lib/prompt.mjs
++++ b/lib/prompt.mjs
+@@ -7,7 +7,7 @@
+  * @module @kadaliao/dsh-bots/lib/prompt
+  */
+ 
+-import { visibleColleagues } from './teams.mjs';
++import { isContactOfficeLead, visibleColleagues } from './teams.mjs';
+ import { ABILITIES } from './abilities.mjs';
+ 
+ /** One roster line: `@handle — Name (dispatcher): bio`; a team's lead (Bots 0.15) is tagged `lead`. */
+@@ -48,6 +48,10 @@
+   const lead = leadIn(roster, bot.team);
+   if (!lead) return [];
+   if (lead.id !== bot.id) return ['', `@${lead.handle} leads ${team}, your team: the team's work comes to you from it. What you need from a teammate you may still ask them for directly.`];
++  const relayHeading = '## 转报联系人助理的回复建议';
++  const relayPolicy = !String(bot.persona ?? '').includes(relayHeading) && isContactOfficeLead(bot, roster, teamNames)
++    ? ['- 单人聊天咨询收到专属助理的完整最终回报后，将面向用户的正文原样转报到请求出处。保留可复制草稿、标点表情、最新反馈以及等待或收线判断。依据不足时先请原助理核对并补充，再转报更新后的结论。']
++    : [];
+   const mates = roster.filter((b) => b.team === bot.team && b.id !== bot.id && b.role !== 'primary');
+   return [
+     '',
+@@ -57,6 +61,7 @@
+     ...(ticket ? ['- When combining results, sub-task reports return to this task automatically. Deliver the combined result in your task report.']
+       : tickets ? ['- In the panel, combine reports in your own conversation (`report_to: "me"`). Deliver one answer when the necessary reports arrive.']
+       : []),
++    ...relayPolicy,
+     "- Work for another team goes to that team's lead, or, in a team without one, to the bot whose role fits.",
+   ];
+ }

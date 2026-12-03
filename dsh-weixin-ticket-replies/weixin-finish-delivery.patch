@@ -1,0 +1,24 @@
+--- a/plugin-src/host/weixin-ticket-replies/install.mjs
++++ b/plugin-src/host/weixin-ticket-replies/install.mjs
+@@ -15,6 +15,13 @@
+     const delivery = createDelivery({ ledger, signal: lifecycle.signal, ...readBotReports(join(home, 'cache', 'bots')), currentOwner, send });
+     const origins = createMediaOrigins(ledger.peekOrigin, ledger.getBinding);
+     ctx.provide?.('botMediaOrigins', Object.freeze({ forMessage: origins.forMessage, forTicket: origins.forTicket }));
++    ctx.provide?.('botWeixinTicketDelivery', Object.freeze({
++      state(ticketId, sessionId, messageId, reportedAt) {
++        if (ledger.getBinding(ticketId)?.sessionId !== sessionId) return null;
++        const row = ledger.getDelivery(messageId);
++        return row?.ticketId === ticketId && row.reportedAt === reportedAt && row.reportKey ? row.state : null;
++      },
++    }));
+     const capture = captureTickets({
+       rememberMediaOrigin: origins.remember,
+       describeInputOrigin: (id, rpc) => ctx.dshIm.describeInputOrigin(id, rpc),
+@@ -36,6 +43,7 @@
+           const { uncertain, sent } = await delivery.reconcile();
+           if (uncertain) logger.warn?.(`Weixin ticket replies: ${uncertain} deliveries require verification`);
+           if (sent) logger.info?.(`Weixin ticket replies: ${sent} reports accepted`);
++          if (sent || uncertain) ctx.emit?.('dsh-im/weixin-ticket-deliveries-updated');
+         }
+       }).catch(() => logger.warn?.('Weixin ticket replies: reconciliation failed, will recheck'))
+         .finally(() => {

@@ -1,0 +1,268 @@
+--- a/client.js
++++ b/client.js
+@@ -723,6 +723,23 @@
+ .dshb-tab:hover{color:${C.primary}}
+ .dshb-tab[data-active=true]{color:${C.primary}}
+ .dshb-tab[data-active=true]::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;border-radius:2px;background:${C.label}}
++.dshb-work-trigger[data-working=true],.dshb-work-trigger[aria-expanded=true]{color:${C.label};background:${tint(C.label, 7)}}
++.dshb-bot-work-body{display:flex;flex:1;min-width:0;min-height:0;position:relative;container-type:inline-size}
++.dshb-bot-work-content{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0}
++.dshb-work-preview{display:flex;flex:0 0 clamp(266px,35%,350px);flex-direction:column;min-width:0;min-height:0;background:${C.base};border-left:1px solid ${C.border1}}
++.dshb-work-preview-head{display:flex;align-items:center;gap:8px;padding:12px;border-bottom:1px solid ${C.border1}}
++.dshb-work-preview-body{display:flex;flex:1;flex-direction:column;min-height:0;gap:14px;padding:12px}
++.dshb-work-preview-section{display:flex;flex-direction:column;gap:6px;min-width:0}
++.dshb-work-preview-section h3{margin:0;color:${C.primary};font-size:${SMALL};font-weight:650}
++.dshb-work-preview-live{display:flex;align-items:center;gap:6px;min-width:0;min-height:25px;color:${C.muted};font-size:${SMALL}}
++.dshb-work-preview-live .dshb-liveline{min-width:0}
++.dshb-work-preview-record{display:flex;align-items:center;gap:2px;min-width:0}
++.dshb-work-preview-record>.dshb-row{flex:1;min-width:0}
++.dshb-work-preview-foot{display:flex;gap:6px;padding:10px 12px;border-top:1px solid ${C.border1}}
++@container (max-width: 660px){
++  .dshb-bot-work-body[data-preview=true]>.dshb-bot-work-content{visibility:hidden}
++  .dshb-work-preview{position:absolute;inset:0;z-index:8;border-left:none}
++}
+ .dshb-card{border:1px solid ${C.border1};border-radius:12px;background:${C.layer1};padding:12px 14px}
+ .dshb-board-card{background:${C.base};transition:border-color .12s,box-shadow .12s}
+ .dshb-board-card:hover{border-color:${tint(C.label, 45)}}
+@@ -8207,12 +8224,160 @@
+     }
+ 
+     // --- detail: header + tabs ------------------------------------------------------------
++
++    /** Merge only the selected worker's task rows and the already-polled live actions. */
++    function botWorkRows(botId, items, activity, attention) {
++      const byId = new Map();
++      for (const row of [...items, ...attention]) {
++        if (typeof row?.id !== 'string') continue;
++        const known = byId.get(row.id);
++        if (!known || newestFirst(row, known) <= 0) byId.set(row.id, row);
++      }
++      for (const [id, current] of Object.entries(activity)) {
++        if (current?.botId !== botId) {
++          byId.delete(id);
++          continue;
++        }
++        const known = byId.get(id);
++        if (!known) byId.set(id, { id, botId, title: current.title, stage: 'working', updatedAt: current.stepAt });
++        else if (known.botId === botId && known.stage === 'queued') byId.set(id, { ...known, stage: 'working' });
++      }
++      const rows = [...byId.values()].filter((row) => row.botId === botId && !row.archivedAt && !row.archived).sort(newestFirst);
++      const open = rows.filter((row) => !FINISHED.includes(row.stage));
++      const recent = rows.filter((row) => FINISHED.includes(row.stage));
++      return { open: open.sort((a, b) => Number(groupOf(b) === 'needs') - Number(groupOf(a) === 'needs')), recent };
++    }
+ 
++    /** Use only a task's exact currently known native session, verified against the worker map. */
++    function botWorkTicketSession(botId, ticketId, state) {
++      const match = Object.entries(state?.ticketMap ?? {}).find(([sessionId, id]) => id === ticketId && state?.sessionMap?.[sessionId] === botId);
++      return match?.[0] ?? '';
++    }
++
++    /** The workspace already owns these tabs. Do not open a new browser or URL from this view. */
++    function botWorkBrowserTab(sidebar, sessionId, expectedTab = '') {
++      const tabs = sidebar?.openTabs?.getSnapshot?.();
++      if (!sessionId || !Array.isArray(tabs)) return '';
++      return tabs.find((tab) => tab?.sessionId === sessionId && tab.kind === 'browser' && typeof tab.tabId === 'string' && (!expectedTab || tab.tabId === expectedTab))?.tabId ?? '';
++    }
++
++    /** Wait for native workspace navigation to mount exactly the selected session. */
++    async function revealBotWorkBrowser(sidebar, activePanel, sessionId, tabId) {
++      const deadline = Date.now() + 1500;
++      do {
++        const mounted = sidebar.mounted.getSnapshot();
++        if (activePanel() !== null || (mounted && mounted !== sessionId) || !botWorkBrowserTab(sidebar, sessionId, tabId)) return false;
++        if (mounted === sessionId) {
++          try {
++            sidebar.focus(tabId);
++            if (!sidebar.isExpanded()) sidebar.toggleExpanded();
++            return true;
++          } catch (error) {
++            if (error?.message !== 'sidebarRight: no session surface is mounted') return false;
++          }
++        }
++        await new Promise((resolve) => setTimeout(resolve, 40));
++      } while (Date.now() < deadline);
++      return false;
++    }
++
++    function BotWorkPreview({ t, bot, live, env, toast, id, onClose }) {
++      const closeButton = useRef(null);
++      useEffect(() => { closeButton.current?.focus(); }, []);
++      const { data, failed } = useJson(`tickets?bot=${encodeURIComponent(bot.id)}&archived=0&limit=30`, STATE_POLL_MS * 2);
++      const { open, recent } = botWorkRows(bot.id, Array.isArray(data?.items) ? data.items : [], liveTasks(), store.state?.attention ?? []);
++      const working = live.status === 'running' || Boolean(live.activity);
++      const showSession = (sessionId) => {
++        if (!sessionId || env.openSession?.(sessionId) !== true) toast(t('openFailed'), 'error');
++      };
++      const showBrowser = async (sessionId) => {
++        if (!sessionId || !await env.openWorkBrowser?.(sessionId)) toast(t('workPreviewBrowserUnavailable'), 'error');
++      };
++      const renderTask = (row) => {
++        const nativeSession = env.canOpen() ? botWorkTicketSession(bot.id, row.id, store.state) : '';
++        const browser = nativeSession && env.workBrowserTab?.(nativeSession);
++        return h(
++          'div',
++          { key: row.id, className: 'dshb-work-preview-record', 'data-dsh-bots-work-preview-task': row.id },
++          h(TaskRow, { t, row, showBot: false }),
++          nativeSession ? h(Btn, {
++            kind: 'ghost', size: 'sm', icon: browser ? Icon.eye(13) : Icon.open(13),
++            title: t(browser ? 'workPreviewBrowserTask' : 'workPreviewOpenTask', { title: taskTitle(t, row) }),
++            'data-dsh-bots-work-preview-session': row.id,
++            onClick: () => {
++              const sessionId = botWorkTicketSession(bot.id, row.id, store.state);
++              return browser ? void showBrowser(sessionId) : showSession(sessionId);
++            },
++          }) : null,
++        );
++      };
++      const noTasks = !data && !failed ? t('loading') : failed ? t('tasksUnavailable') : t('botNoOpenTasks', { name: botName(t, bot.id) });
++      return h(
++        'aside',
++        {
++          id, className: 'dshb-work-preview', 'aria-label': t('workPreview'),
++          'data-dsh-bots-work-preview': bot.id,
++          onKeyDown: (event) => {
++            if (event.key !== 'Escape' || event.defaultPrevented) return;
++            event.stopPropagation();
++            onClose();
++          },
++        },
++        h(
++          'div',
++          { className: 'dshb-work-preview-head' },
++          Icon.eye(15),
++          h('strong', { style: { flex: 1, fontSize: FONT } }, t('workPreview')),
++          h('button', { ref: closeButton, type: 'button', className: 'dshb-btn dshb-btn-ghost dshb-btn-sm dshb-btn-icon', title: t('workPreviewClose'), 'aria-label': t('workPreviewClose'), onClick: onClose }, Icon.close(14)),
++        ),
++        h(
++          'div',
++          { className: 'dshb-work-preview-body dshb-scroll' },
++          h(
++            'section',
++            { className: 'dshb-work-preview-section' },
++            h('h3', null, t('workPreviewActivity')),
++            h(
++              'div',
++              { className: 'dshb-work-preview-live', 'data-dsh-bots-work-preview-home': true },
++              h(StatusDot, { status: working ? 'running' : live.status ?? 'offline', size: 7 }),
++              live.activity ? h(LiveLine, { t, a: live.activity }) : working ? t('workingPlain') : t('workPreviewIdle'),
++            ),
++          ),
++          h(
++            'section',
++            { className: 'dshb-work-preview-section' },
++            h('h3', null, t('workPreviewOpen')),
++            open.length ? open.slice(0, 6).map(renderTask) : h('span', { style: { color: C.muted, fontSize: SMALL } }, noTasks),
++            open.length > 6 ? h('button', { type: 'button', className: 'dshb-link', onClick: () => navigate(bot.id, 'tasks') }, t('allTasksOf', { name: botName(t, bot.id) })) : null,
++          ),
++          recent.length ? h('section', { className: 'dshb-work-preview-section' }, h('h3', null, t('workPreviewRecent')), recent.slice(0, 4).map(renderTask)) : null,
++        ),
++        bot.sessionId && env.canOpen()
++          ? h(
++              'div',
++              { className: 'dshb-work-preview-foot' },
++              h(Btn, { kind: 'ghost', size: 'sm', icon: Icon.open(13), onClick: () => showSession(bot.sessionId), 'data-dsh-bots-work-preview-original': bot.id }, t('workPreviewNative')),
++              env.workBrowserTab?.(bot.sessionId) ? h(Btn, { size: 'sm', icon: Icon.eye(13), onClick: () => void showBrowser(bot.sessionId), 'data-dsh-bots-work-preview-browser': bot.id }, t('workPreviewBrowser')) : null,
++            )
++          : null,
++      );
++    }
++
+     const TABS = ['chat', 'tasks', 'profile', 'memory', 'skills', 'schedules', 'apps'];
+     function BotDetail({ t, bot, primaryId, env, toast, catalog, tab, setTab, onDeleted, onSettings }) {
+       const [menu, setMenu] = useState(false);
+       const [confirm, setConfirm] = useState(false);
+       const [opening, setOpening] = useState(false);
++      const [workBot, setWorkBot] = useState('');
++      const workTrigger = useRef(null);
++      useEffect(() => setWorkBot(''), [bot.id]);
++      const workOpen = workBot === bot.id;
++      const workId = `dshb-work-preview-${bot.id}`;
++      const closeWork = () => {
++        setWorkBot('');
++        workTrigger.current?.focus();
++      };
+       const isPrimary = bot.id === primaryId || bot.role === 'primary';
+       // Working on a task counts as working, as in the list.
+       const live = liveBot(bot);
+@@ -8279,6 +8444,13 @@
+             h(
+               'div',
+               { style: { display: 'flex', alignItems: 'center', gap: 6, flex: 'none', position: 'relative' } },
++              h('button', {
++                ref: workTrigger, type: 'button', title: t('workPreview'), 'aria-label': t('workPreview'),
++                className: 'dshb-btn dshb-btn-ghost dshb-btn-sm dshb-btn-icon dshb-work-trigger',
++                'aria-expanded': workOpen, 'aria-controls': workOpen ? workId : undefined, 'data-working': status === 'running',
++                'data-dsh-bots-work-preview-toggle': bot.id,
++                onClick: () => workOpen ? closeWork() : setWorkBot(bot.id),
++              }, Icon.eye(15)),
+               env.canOpen() ? h(Btn, { icon: Icon.chat(14), disabled: opening, onClick: open, 'data-dsh-bots-open': bot.id }, t('openConversation')) : null,
+               isPrimary ? null : h(Btn, { icon: Icon.crown(12), onClick: () => void makePrimary(), 'data-dsh-bots-primary': bot.id }, t('setDispatcher')),
+               h(Btn, { kind: 'ghost', icon: Icon.dots(16), title: t('more'), onClick: () => setMenu((v) => !v) }),
+@@ -8307,7 +8479,12 @@
+             ),
+           ),
+         ),
+-        body,
++        h(
++          'div',
++          { className: 'dshb-bot-work-body', 'data-preview': workOpen },
++          h('div', { className: 'dshb-bot-work-content' }, body),
++          workOpen ? h(BotWorkPreview, { key: bot.id, t, bot, live, env, toast, id: workId, onClose: closeWork }) : null,
++        ),
+         confirm
+           ? h(Confirm, {
+               t,
+@@ -10686,6 +10863,17 @@
+         tab_schedules: 'Schedules',
+         tab_apps: 'Apps',
+         openConversation: 'Open conversation',
++        workPreview: 'Work preview',
++        workPreviewClose: 'Close work preview',
++        workPreviewActivity: 'Current activity',
++        workPreviewIdle: 'No activity in the main conversation',
++        workPreviewOpen: 'Open tasks',
++        workPreviewRecent: 'Recently closed',
++        workPreviewNative: 'Open original conversation',
++        workPreviewOpenTask: 'Open original conversation for {title}',
++        workPreviewBrowser: 'Open browser',
++        workPreviewBrowserTask: 'Open the browser for {title}',
++        workPreviewBrowserUnavailable: 'The workspace browser is no longer available.',
+         setDispatcher: 'Set as dispatcher',
+         nowDispatcher: '{name} is now the dispatcher.',
+         more: 'More',
+@@ -11874,6 +12062,17 @@
+         tab_schedules: '定时任务',
+         tab_apps: '应用',
+         openConversation: '打开会话',
++        workPreview: '工作现场',
++        workPreviewClose: '关闭工作现场',
++        workPreviewActivity: '当前动作',
++        workPreviewIdle: '主会话暂无正在执行的动作',
++        workPreviewOpen: '手头任务',
++        workPreviewRecent: '最近结束',
++        workPreviewNative: '打开原会话',
++        workPreviewOpenTask: '打开任务「{title}」的原会话',
++        workPreviewBrowser: '打开浏览器',
++        workPreviewBrowserTask: '打开任务「{title}」的浏览器',
++        workPreviewBrowserUnavailable: '这个工作区的浏览器已不可用。',
+         setDispatcher: '设为调度者',
+         nowDispatcher: '{name} 现在是调度者。',
+         more: '更多',
+@@ -13715,6 +13914,16 @@
+           },
+           /** Show a Harness conversation (a task's own one); false when it cannot. */
+           openSession: (id) => openSession(id),
++          workBrowserTab: (id) => botWorkBrowserTab(service('sidebarRight'), id),
++          openWorkBrowser: async (id) => {
++            const sidebar = service('sidebarRight');
++            const tabId = botWorkBrowserTab(sidebar, id);
++            const activePanel = () => service('layout')?.panelInfo?.getSnapshot?.()?.activePanelId;
++            if (!tabId || typeof sidebar?.mounted?.getSnapshot !== 'function' || typeof sidebar.focus !== 'function'
++              || typeof sidebar.isExpanded !== 'function' || typeof sidebar.toggleExpanded !== 'function' || activePanel() === undefined
++              || !openSession(id)) return false;
++            return revealBotWorkBrowser(sidebar, activePanel, id, tabId);
++          },
+           /** One task's detail in the panel. */
+           showTicket: (id) => {
+             openTicket(id);

@@ -1,0 +1,215 @@
+--- a/index.js
++++ b/index.js
+@@ -1331,7 +1331,7 @@
+    * `holdNote`).
+    * @returns {{message: object, mode: string, skipped: boolean, dropped?: true, held?: true}}
+    */
+-  async function sendTo(agent, { content: blocks, source, mode = 'followup', key }) {
++  async function sendTo(agent, { content: blocks, source, mode = 'followup', key, canDeliver }) {
+     // Providers that take a message as one string join its blocks with nothing in between:
+     // a header block ends its line itself, so the text under it starts on a new one.
+     const content = blocks.map((b, i) => (i < blocks.length - 1 && b?.type === 'text' && !b.text.endsWith('\n') ? { ...b, text: `${b.text}\n` } : b));
+@@ -1339,6 +1339,7 @@
+     // A note that must not wake anyone is dropped where Harness cannot inject: it is "good to know", never worth a turn.
+     if (mode === 'inject' && typeof agent.inject !== 'function') return { message, mode, skipped: true, dropped: true };
+     if (key) await loadHistory(agent.session?.id);
++    if (canDeliver && !canDeliver()) return { message, mode, skipped: true, dropped: true };
+     if (key && holds(agent, message.id)) return { message, mode, skipped: true };
+     const how = mode === 'inject' ? 'inject' : mode !== 'followup' && typeof agent.steer === 'function' ? 'steer' : 'followup';
+     if (how === 'inject' && agent.status === 'running') {
+@@ -2697,35 +2698,58 @@
+   async function toTicket(t, { content, source, key, human = false }) {
+     const waiting = parkedOf(tickets.get(t.id) ?? t);
+     if (waiting.some((m) => m.key === key)) return { parked: true };
+-    if (waiting.length === 0 && slots.acquire(t.id, { human })) {
+-      const agent = await ticketAgent(t);
+-      await sendTo(agent, { content, source, mode: 'steer', key });
+-      return { parked: false };
+-    }
++    // Persist before opening the Agent: personWaits and idle admission see in-flight input too.
+     tickets.patch(t.id, { parked: [...waiting, { key, content, source, at: nowMs(), ...(human ? { human: true } : {}) }] });
+-    void pump();
+-    return { parked: true };
++    await scheduleParked(t);
++    return { parked: parkedOf(t).some(m => m.key === key) };
+   }
+ 
+   /** Deliver the messages parked on a ticket that now holds a slot, oldest first; stops if it ends meanwhile. */
+-  async function deliverParked(t) {
++  async function deliverParked(t, alreadyHeld) {
++    let tookMessage = false;
+     try {
+-      const agent = await ticketAgent(t);
+       for (;;) {
+         const cur = tickets.get(t.id);
+-        const [next, ...rest] = parkedOf(cur);
++        const [next] = parkedOf(cur);
+         if (!cur || cur.ended || !next) break;
+-        await sendTo(agent, { content: next.content, source: next.source, mode: 'steer', key: next.key });
++        const id = next.relaySessionId;
++        const canDeliver = () => !cur.ended && slots.holds(cur.id) && (!id ||
++          (cur.sessionId === id && !service(ctx, 'workspaceRegistry')?.archivedSessionIds?.includes(id)));
++        if (canDeliver()) {
++          let agent;
++          if (id) {
++            // Child reports, including attachments, cannot create or move to a different conversation.
++            const found = await service(ctx, 'sessionController').resolveAgent(id);
++            if (!found?.agent) throw found?.error ?? new Error('the requester conversation is unavailable');
++            if (found.agent.session.id === id) agent = found.agent;
++          } else {
++            agent = await ticketAgent(cur);
++          }
++          if (agent) {
++            const sent = await sendTo(agent, { content: next.content, source: next.source, mode: 'steer', key: next.key, canDeliver });
++            tookMessage ||= !sent.dropped;
++          }
++        }
++        // A second report can arrive during the async send. Remove only the delivered item.
++        const rest = parkedOf(tickets.get(cur.id)).filter(m => m.key !== next.key);
+         tickets.patch(cur.id, { parked: rest.length ? rest : undefined });
+       }
+     } catch (error) {
+       ctx.logger?.warn?.(`bots: messages for task ${t.id} wait for the next try: ${error?.message ?? error}`);
+-      slots.release(t.id);
++    } finally {
++      if (!alreadyHeld && !tookMessage) slots.release(t.id);
++      else if (tookMessage) void ticketIdle(t, agents()?.get?.(t.sessionId)).catch(error => ctx.logger?.warn?.(`bots: idle task: ${error?.message ?? error}`));
+     }
+   }
+ 
+   let pumping = null;
++  let delivering = null;
+   let pumpAgain = false;
++  // A durable relay may wait for its own active delivery, never for an unrelated Session to open.
++  async function scheduleParked(t) {
++    void pump().catch(error => ctx.logger?.warn?.(`bots: queue pump: ${error?.message ?? error}`));
++    if (delivering?.id === t.id) await delivering.done;
++  }
+   /**
+    * While slots are free, oldest first: launch queued tickets, and hand started ones the messages parked
+    * for them. A full pass still lets a person's parked message take the extra slot.
+@@ -2752,17 +2776,23 @@
+             continue;
+           }
+           const human = waiting.some((m) => m.human);
+-          if (full && !human) continue;
++          const alreadyHeld = slots.holds(t.id);
++          if (full && !human && !alreadyHeld) continue;
+           if (!slots.acquire(t.id, { human })) {
+             if (!human) full = true;
+             continue;
+           }
+-          if (t.startedAt) await deliverParked(t);
+-          else await launch(t);
++          if (t.startedAt) {
++            delivering = { id: t.id, done: deliverParked(t, alreadyHeld) };
++            try { await delivering.done; }
++            finally { delivering = null; }
++          } else await launch(t);
+         }
+       } while (pumpAgain);
+     })().finally(() => {
+       pumping = null;
++      // Even a pass with no await can receive a new wake before this finalizer runs.
++      if (pumpAgain) return pump();
+     });
+     return pumping;
+   }
+@@ -2795,9 +2825,24 @@
+   /** A notice for the requester's Session (steered; `inject` for one that need not wake it). */
+   async function notifyRequester(t, text, { key, mode = 'steer', blocks = [] } = {}) {
+     try {
++      const message = { content: [{ type: 'text', text }, ...blocks], source: { kind: 'agent-message', form: 'relay', ...(t.sessionId ? { senderSessionId: t.sessionId } : {}) }, key };
++      if (mode === 'steer' && t.requester?.ticketId) {
++        const parent = tickets.get(t.requester.ticketId);
++        if (!parent?.startedAt || parent.ended || parent.archivedAt || !parent.sessionId ||
++            service(ctx, 'workspaceRegistry')?.archivedSessionIds?.includes(parent.sessionId) ||
++            (blocks.length && parent.sessionId !== t.requester.sessionId)) return false;
++        // Persist before waking: a child may finish while all workers are occupied.
++        // A replay after an interrupted send uses the same message key.
++        const parked = parkedOf(parent);
++        if (!parked.some(item => item.key === key)) {
++          tickets.patch(parent.id, { parked: [...parked, { ...message, at: nowMs(), relaySessionId: parent.sessionId }] });
++        }
++        await scheduleParked(parent);
++        return true;
++      }
+       const agent = await requesterAgent(t);
+       if (!agent || (blocks.length && agent.session.id !== t.requester.sessionId)) return false;
+-      await sendTo(agent, { content: [{ type: 'text', text }, ...blocks], source: { kind: 'agent-message', form: 'relay', ...(t.sessionId ? { senderSessionId: t.sessionId } : {}) }, mode, key });
++      await sendTo(agent, { ...message, mode });
+       return true;
+     } catch (error) {
+       ctx.logger?.warn?.(`bots: a notice about task ${t.id} did not reach its requester: ${error?.message ?? error}`);
+@@ -3096,11 +3141,20 @@
+     return tickets.get(back.id) ?? back;
+   }
+ 
+-  /** A ticket Session went idle: a ticket that waits on others (question, blocked, stalled) gives its slot back. */
+-  function ticketIdle(t) {
+-    if (!t || t.ended) return;
++  /** An idle coordinator waiting on a child must not occupy the slot the child needs. */
++  async function ticketIdle(t, agent, backgroundChecked = false) {
++    if (!t || t.ended || !slots.holds(t.id) || agent?.status !== 'idle' ||
++        pendingOf(agent).length || parkedOf(t).length) return;
+     const stage = stageOf(t);
+-    if ((stage === 'question' || stage === 'failed' || stage === 'stalled') && slots.release(t.id)) void pump();
++    if (stage === 'question' || stage === 'failed' || stage === 'stalled') {
++      if (slots.release(t.id)) void pump();
++      return;
++    }
++    const canYield = () => !t.ended && stageOf(t) === 'working' && agent?.status === 'idle' &&
++      !pendingOf(agent).length && !parkedOf(t).length &&
++      tickets.children(t.id).some(child => !child.ended);
++    if (!canYield() || (!backgroundChecked && await backgroundOf(t.sessionId)) || !canYield()) return;
++    if (slots.release(t.id)) await pump();
+   }
+ 
+   // --- the task watchdog (PLAN-0.8 §4.5): deterministic rules from lib/watchdog.mjs ---------------
+@@ -3150,7 +3204,10 @@
+       const status = agentStatusOf(t.sessionId);
+       // A sub-task still working (or waiting for a slot) is this ticket's background work too: it waits for its report.
+       const children = tickets.children(t.id).filter((c) => ['working', 'queued'].includes(stageOf(c))).length;
+-      items.push({ ticket: t, stage, agentStatus: status, backgroundJobs: status === 'idle' ? children + (t.sessionId ? await backgroundOf(t.sessionId) : 0) : 0 });
++      const background = status === 'idle' && t.sessionId ? await backgroundOf(t.sessionId) : 0;
++      // Native background jobs may finish after their parent has already gone idle.
++      if (children && !background && status === 'idle') await ticketIdle(t, agents()?.get?.(t.sessionId), true);
++      items.push({ ticket: t, stage, agentStatus: status, backgroundJobs: status === 'idle' ? children + background : 0 });
+     }
+     for (const action of checkTickets(items, { stallMinutes }, now)) {
+       const t = tickets.get(action.ticketId);
+@@ -3258,6 +3315,7 @@
+       const owner = event?.job?.owner ?? event?.owner;
+       const t = owner ? ticketOf(owner) : undefined;
+       if (t && (event.type === 'registered' || event.type === 'settled')) tickets.touch(t.id);
++      if (t && event.type === 'settled' && agentStatusOf(owner) === 'idle') void ticketIdle(t, agents()?.get?.(owner)).catch(error => ctx.logger?.warn?.(`bots: idle task: ${error?.message ?? error}`));
+     });
+     if (typeof off !== 'function') return;
+     if (typeof scope.effect === 'function') scope.effect(() => off, 'bots: task background jobs');
+@@ -3307,12 +3365,14 @@
+         // own id keeps one still in the inbox from doubling.
+         const neverTook = Array.isArray(events) && events.length < HISTORY_TAIL && !events.some((e) => e?.type === 'user/message');
+         if (info.created) {
+-          await sendTo(agent, { content: [{ type: 'text', text: `${recoveryNoteText(cur)}\n\n${assignmentText(cur, cardCtx())}` }, ...fileBlocks(cur.files), ...ticketMediaBlocks(cur)], source: sourceFrom(cur.requester), mode: 'steer', key: `recover:${cur.id}:new` });
++          await toTicket(cur, { content: [{ type: 'text', text: `${recoveryNoteText(cur)}\n\n${assignmentText(cur, cardCtx())}` }, ...fileBlocks(cur.files), ...ticketMediaBlocks(cur)], source: sourceFrom(cur.requester), key: `recover:${cur.id}:new` });
+         } else if (neverTook) {
+-          await sendTo(agent, { content: [{ type: 'text', text: assignmentText(cur, cardCtx()) }, ...fileBlocks(cur.files), ...ticketMediaBlocks(cur)], source: sourceFrom(cur.requester), mode: 'steer', key: `assign:${cur.id}` });
++          await toTicket(cur, { content: [{ type: 'text', text: assignmentText(cur, cardCtx()) }, ...fileBlocks(cur.files), ...ticketMediaBlocks(cur)], source: sourceFrom(cur.requester), key: `assign:${cur.id}` });
+         } else if (interrupted !== null || pending) {
+           const mark = interrupted !== null ? `t${interrupted}` : `p${lastEnd}`;
+-          await sendTo(agent, { content: [{ type: 'text', text: recoveryNoteText(cur) }], source: sourceFrom(cur.requester), mode: 'steer', key: `recover:${cur.id}:${mark}` });
++          await toTicket(cur, { content: [{ type: 'text', text: recoveryNoteText(cur) }], source: sourceFrom(cur.requester), key: `recover:${cur.id}:${mark}` });
++        } else {
++          await ticketIdle(cur, agent);
+         }
+       } catch (error) {
+         ctx.logger?.warn?.(`bots: recovering task ${t.id}: ${error?.message ?? error}`);
+@@ -3959,7 +4019,7 @@
+       if (sid && payload.status === 'idle') activity.clear(sid);
+       if (sid && payload.status === 'idle' && openTasks.has(sid)) settleSoon(sid, 300);
+       else if (sid && payload.status === 'idle' && memoStale.delete(sid)) memoText.delete(sid);
+-      if (sid && payload.status === 'idle') ticketIdle(ticketOf(sid));
++      if (sid && payload.status === 'idle') void ticketIdle(ticketOf(sid), payload.agent).catch(error => ctx.logger?.warn?.(`bots: idle task: ${error?.message ?? error}`));
+     } catch {
+       // Ignored.
+     }

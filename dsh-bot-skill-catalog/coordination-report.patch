@@ -1,0 +1,39 @@
+--- a/index.js
++++ b/index.js
+@@ -3710,6 +3710,8 @@
+   const reminded = new Map();
+   /** sessionId → the seq of its latest event: where a tool's chat message was said, as an anchor. */
+   const lastSeq = new Map();
++  // A terminal report can finish its own model step. A batch may have other results to act on.
++  const soleReportCalls = new WeakMap();
+   ctx.on('session/event', (session, event) => {
+     if (event?.type === 'turn/end') turnMedia.delete(session?.id);
+     if (Number.isSafeInteger(event?.seq) && session?.id) lastSeq.set(session.id, event.seq);
+@@ -3731,6 +3733,16 @@
+         // A ticket Session talks to no one directly: its reports go through bot_send_message, its
+         // plain text stays in it (no timeline reply, nothing to a chat app).
+         tickets.touch(ticket.id);
++        if (event.type === 'assistant/message') {
++          const calls = (event.data?.message?.content ?? []).filter(block => block.type === 'tool-call');
++          if (calls.length === 1 && calls[0].name === 'bot_send_message' && calls[0].id) {
++            soleReportCalls.set(session, calls[0].id);
++          } else {
++            soleReportCalls.delete(session);
++          }
++        } else if (event.type === 'step/end' || event.type === 'turn/end') {
++          soleReportCalls.delete(session);
++        }
+         if (event.type === 'user/message') {
+           kind = event.data?.source?.kind;
+           trigger.set(session.id, kind);
+@@ -4937,6 +4949,10 @@
+                 : unread
+                   ? `Recorded "${status}" on task ${ticket.id}, but nobody is told: ${unread === 'ended' ? `the task has ended (${stageOf(ticket)})` : `the task that asked for it${parent ? `, ${parent},` : ''} has ended`}. The report is kept on the task; end your turn now with only ${NO_REPLY}.`
+                   : `Reported "${status}" on task ${ticket.id} to ${to ? `@${to.handle}` : 'the user'}${relayed || !to ? '' : ' (it could not be reached just now; the report is kept on the task)'}.${status === 'done' ? ` The task is done: end your turn with only ${NO_REPLY}.` : ` An answer will arrive here by itself; end your turn now with only ${NO_REPLY}.`}`;
++            if (!waits && status !== 'progress' && !exec.parent && exec.callId &&
++                exec.agent?.session?.id === sessionId && soleReportCalls.get(exec.agent.session) === exec.callId) {
++              exec.concludeTurn?.();
++            }
+             return { ok: true, text: said, ticket: row(ticket), to: face(to), from: face(sender) };
+           }
+         }

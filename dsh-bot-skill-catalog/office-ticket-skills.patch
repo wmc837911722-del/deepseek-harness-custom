@@ -1,0 +1,324 @@
+--- a/index.js
++++ b/index.js
+@@ -36,6 +36,7 @@
+ import { fileURLToPath } from 'node:url';
+ import { randomUUID } from 'node:crypto';
+ 
++import { installSkillPreload } from './lib/skill-preload.mjs';
+ import { createStore, initialsOf, slugify, SKILL_RE, PALETTE, MAX_SKILLS, MAX_SKILLS_ON } from './lib/store.mjs';
+ import { addRoleSkillDefaults } from './lib/role-skill-defaults.mjs';
+ import { catalog as appCatalog, CATEGORIES, IMAGES_PLUGIN, mcpConfigFor } from './lib/apps.mjs';
+@@ -96,6 +97,7 @@
+ 
+ const toolsModule = await harnessModule('@deepseek-ai/dsh-tools');
+ const llmModule = await harnessModule('@deepseek-ai/dsh-llm');
++const skillsApi = await harnessModule('@deepseek-ai/dsh-skill');
+ /** The MCP client plugin, mounted per bot for its apps; absent outside a Harness. */
+ const mcpClient = (await harnessModule('@deepseek-ai/dsh-mcp-client')) ?? null;
+ const scopeOf = (await harnessModule('@deepseek-ai/dsh-scope'))?.scopeOf ?? (() => undefined);
+@@ -565,7 +567,13 @@
+         ctx.logger?.warn?.(`bots: dispatcher guard for @${bot.handle}: ${error?.message ?? error}`);
+       }
+     }
+-    installed.set(sessionId, { agent, botId: bot.id, catalogNames: new Set(Object.values(skillNames)), signature: signatureOf(bot, sessionId), disposers });
++    const preload = installSkillPreload({
++      agent, currentBot: () => store.get(bot.id), skillNames, registry: skills, skillsApi,
++      roleOptions: current => ({ router: isRouterHome(current,sessionId), hasReports: Boolean(current.lead && current.team) }),
++      workingDirectory: service(actx, 'workingDirectory'), tools: service(actx, 'tools'),
++      makeMessage: createUserMessage, disposers,
++    });
++    installed.set(sessionId, { agent, preload, botId: bot.id, catalogNames: new Set(Object.values(skillNames)), signature: signatureOf(bot, sessionId), disposers });
+   }
+ 
+   function selectionOf(model) {
+@@ -595,6 +603,11 @@
+   // Use the same ownership resolver and skill names as the bot persona and scoped registry.
+   // A recognized bot without active registrations exposes only its configured native skills.
+   ctx.provide?.('botSkillCatalog', Object.freeze({
++    resolveTools(context, resolve) {
++      const entry = installed.get(context.agent?.session?.id);
++      if (entry?.agent !== context.agent || !entry?.preload?.resolveTools) return resolve(context);
++      return entry.preload.resolveTools(resolve, context);
++    },
+     namesFor(sessionId) {
+       const bot = botOfSession(sessionId);
+       if (!bot) return undefined;
+--- a/lib/prompt.mjs
++++ b/lib/prompt.mjs
+@@ -293,13 +293,11 @@
+   const skills = bot.skills.filter((s) => s.enabled);
+   if (skills.length > 0) {
+     lines.push('', '## Your skills');
+-    const inline = skills.filter((s) => extra.skillsInline && s.source !== 'dsh');
+-    const listed = skills.filter((s) => !inline.includes(s));
+-    if (listed.length > 0) {
+-      lines.push('These are the skills of your role. Load one with the `skill` tool before acting on a task it matches; prefer them over other skills in the catalog:');
+-      for (const s of listed) lines.push(`- ${extra.skillNames?.[s.id] ?? s.name}${s.description ? `: ${s.description.split(/(?<=[.。])\s/)[0].slice(0, 200)}` : ''}`);
+-    }
+-    for (const s of inline) lines.push('', `### ${s.name}`, s.description, '', s.content.trim());
++    lines.push('Fresh skill instructions supplied with the current input count as this turn’s skill read. Use their resource base to read the required references, profiles, and live inputs. Load another assigned skill through the skill tool only when needed.');
++    if (bot.lead) lines.push('When the request only asks you to delegate, send the assignment immediately without loading the specialist’s working skills. A task you execute yourself uses your own skills.');
++    lines.push('Assigned skills:');
++    for (const s of skills) lines.push(`- ${extra.skillNames?.[s.id] ?? s.name}${s.description ? `: ${s.description.split(/(?<=[.。])\s/)[0].slice(0, 200)}` : ''}`);
++
+   }
+   if (extra.apps?.length) lines.push('', '## Your apps', `Tools from these connected apps are yours: ${extra.apps.join(', ')} (named \`mcp__<app>__<tool>\`).`);
+   if (extra.channels?.length) {
+--- /dev/null
++++ b/lib/skill-preload.mjs
+@@ -0,0 +1,255 @@
++import { setTimeout as delay } from 'node:timers/promises';
++import { canonicalRoleSkillName } from './role-skill-defaults.mjs';
++import { readLinkedSkill } from './skills.mjs';
++
++const MAX_SKILLS = 2;
++const MAX_BYTES = 14_000;
++const CHAT_TOOL = 'mcp__secretary__recent_wechat_chat';
++
++// These cues describe work, not Bot identities. An explicitly named enabled skill
++// works for future roles and skills without adding them to this table.
++const taskCues = new Map([
++  [
++    'code-review',
++    /代码审查|审查.{0,8}(?:代码|合并请求)|\bcode review\b|\breview (?:the )?(?:diff|pull request)\b/i
++  ],
++  [
++    'diagnosing-bugs',
++    /(?:排查|定位|诊断|复现).{0,14}(?:问题|故障|异常|缺陷|超时|bug)|\b(?:debug|diagnose|reproduce) (?:the |a )?(?:bug|failure|regression)\b/i
++  ],
++  [
++    'architecture-designer',
++    /架构(?:设计|评审|方案)|(?:设计|评估|审查).{0,8}架构|\barchitecture (?:design|review)\b/i
++  ],
++  ['data-integrity-testing', /数据(?:完整性|一致性).{0,8}(?:测试|验证)|\bdata integrity test/i],
++  [
++    'vue-best-practices',
++    /\bvue(?:\.js| 3)?\b.{0,30}(?:组件|开发|实现|重构|component)|(?:实现|修复|重构).{0,18}\bvue\b/i
++  ],
++  ['python-pro', /\bpython\b.{0,24}(?:开发|实现|重构|模块|后端|代码)|(?:实现|修复|重构).{0,12}\bpython\b/i],
++  ['meegle', /飞书项目|(?:查询|流转|更新).{0,12}飞书.{0,5}(?:需求|缺陷|工作项)|\bmeegle\b/i],
++  ['goutoujunshi', /(?:相亲|暧昧|恋爱).{0,12}(?:聊天|进展|分析|回复|怎么)|(?:回复|分析).{0,10}(?:暧昧|相亲)/],
++  ['project-e2e', /(?:端到端|E2E|全链路测试)/i],
++  ['project-qa', /(?:回归测试|测试用例|验收测试)/i],
++  ['tdd', /测试驱动开发|红绿重构|\btest.driven development\b/i],
++  ['verification-before-completion', /(?:完成前|交付前).{0,10}(?:验证|核验)|\bverify before completion\b/i],
++  ['agent-architect', /(?:智能体|多智能体|多代理|agent).{0,12}(?:架构|编排设计|orchestration)/i],
++  ['spring-boot-standards', /spring\s*boot.{0,26}(?:接口|服务|开发|实现|controller|endpoint)/i],
++  ['java-best-practices', /java.{0,24}(?:最佳实践|代码质量)|(?:审查|重构).{0,10}java/i],
++  ['vercel-react-best-practices', /(?:react|next\.js).{0,26}(?:组件|渲染|性能|component)/i],
++  ['ui-ux-pro-max', /(?:界面|交互|UI|UX).{0,8}(?:设计|改版|体验评审)/i],
++  ['gsap-core', /gsap.{0,12}(?:动画|animation)/i],
++  ['project-release', /(?:项目|服务|供应链|\bSCM\b).{0,16}(?:发布|部署)|(?:发布|部署).{0,10}(?:项目|服务|供应链|\bSCM\b)/i]
++]);
++
++function inputText(messages) {
++  return messages
++    .filter(
++      (m) =>
++        m?.role === 'user' &&
++        ['user', 'agent-message'].includes(m.source?.kind) &&
++        !m.id?.startsWith('bots:report:')
++    )
++    .flatMap((m) =>
++      (m.content ?? [])
++        .filter((b) => b.type === 'text')
++        .map(
++          (b) =>
++            String(b.text ?? '')
++              .trim()
++              .replace(/^(?:<dsh_im_(source|source_guidance|reply_to)>[\s\S]*?<\/dsh_im_\1>\s*)+/u, '')
++              .split(/(?:^|\n)\s*<dsh_im_files>/u, 1)[0]
++        )
++    )
++    .join('\n')
++    .slice(0, 5000);
++}
++
++function named(text, name) {
++  if (!name) return false;
++  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++  const token = new RegExp('(?:^|[^a-z0-9_-])(' + escaped + ')(?![a-z0-9_-])', 'gi');
++  for (const m of text.matchAll(token)) {
++    const start = m.index + m[0].length - m[1].length;
++    const prefix = text.slice(0, start),
++      suffix = text.slice(start + name.length);
++    if (!prefix.trim() && !suffix.trim()) return true;
++    if (
++      /(?:用|按|加载|调用|启用|遵循|采用|参考|使用|请)\s*(?:技能\s*)?[$‘“"'\x60]?\s*$|\b(?:use|invoke|load|apply|follow)\s+(?:the\s+)?(?:skill\s+)?[$"\x60']?\s*$|(?:^|\s)\$$/i.test(
++        prefix
++      )
++    )
++      return true;
++    if (!prefix.trim() && /^(?:\s*[:：，,]|\s+(?:this|for)\b)/i.test(suffix)) return true;
++  }
++  return false;
++}
++
++function contactWork(bot, text) {
++  return (
++    bot.apps.some(
++      (app) =>
++        app.enabled &&
++        app.serverName === 'secretary' &&
++        app.template === 'mcp-stdio' &&
++        app.config?.args?.[1] === 'context'
++    ) &&
++    !/微信(?:小程序|支付|开放平台|开发平台)|微信.{0,8}(?:SDK|登录接口)|wechat.{0,12}(?:sdk|mini.program)/i.test(
++      text
++    ) &&
++    (/^(?:(?:你|再|帮我|麻烦|请)\s*)*(?:看看|看一下|看下)[吧呢？?。！!\s]*$/.test(text.trim()) ||
++      /聊天记录|微信.{0,12}(?:记录|聊天|语音|消息|图片)|(?:看[一下看]*|查看|回复|回她|回他|刷新|读取).{0,12}微信|怎么(?:回|接)|回复她|回复他|该不该回|回她|回他|最新消息|最近消息|关系进度|暧昧|相亲|chat history|wechat (?:chat|messages)|how (?:should|do) I repl/i.test(
++        text
++      ))
++  );
++}
++
++export function selectRoleSkills(bot, names, text, { router = false, hasReports = false } = {}) {
++  if (
++    !text.trim() ||
++    router ||
++    /(?:不要|不用|别|无需).{0,5}(?:加载|用|调用|排查|审查|分析|诊断)|(?:解释|说明|介绍).{0,8}(?:文件名|名称|技能名)|(?:只|仅)(?:需|要)?(?:回答|概述|说明)|\b(?:do not|don't) (?:load|use)\b/i.test(
++      text
++    )
++  )
++    return [];
++  if (
++    hasReports &&
++    !/(?:你|负责人)(?:本人|亲自|自己).{0,8}(?:执行|完成|分析|审查|做|开发)/.test(text) &&
++    (/\[Department routing\]|(?:安排|指派|转交|派给|分派|分配|交给|分给|委托|找|让|由).{0,32}(?:助理|专员|工程师|同事|组员|小组|团队|部门|负责|处理|执行|@)|(?:请|让).{0,18}(?:助理|工程师).{0,15}(?:处理|执行|核实)|\b(?:delegate|assign|hand off) (?:this|the task|to)\b/i.test(
++      text
++    ) ||
++      (/@\S+/.test(text) && /(?:安排|转派|交给|指派|分派|派给)/.test(text)))
++  )
++    return [];
++  const enabled = bot.skills.filter((skill) => skill.enabled && names[skill.id]);
++  const explicit = enabled.filter((s) => named(text, canonicalRoleSkillName(s.name)) || named(text, s.name) || named(text, names[s.id]));
++  const contact = contactWork(bot, text);
++  const taskSkills = enabled.filter(
++    (s) =>
++      (contact && s.name === 'tracememo-reader') ||
++      (contact &&
++        s.name === 'goutoujunshi' &&
++        /怎么(?:回|接)|回复|回她|回他|关系|暧昧|相亲|看看|建议|话术|聊天分析/.test(text)) ||
++      taskCues.get(canonicalRoleSkillName(s.name))?.test(text)
++  );
++  return [...new Set([...explicit, ...taskSkills])].slice(0, MAX_SKILLS);
++}
++
++// Start from the actual incoming messages. The tool snapshot is frozen before
++// pre-step, so readiness must run in the current Agent's tools.resolve call.
++export function installSkillPreload({
++  agent,
++  currentBot,
++  roleOptions,
++  skillNames,
++  registry,
++  skillsApi,
++  workingDirectory,
++  tools,
++  makeMessage,
++  disposers
++}) {
++  if (!Object.keys(skillNames).length || !registry || !skillsApi || !workingDirectory || !tools || !agent.ctx?.on)
++    return {};
++  let needsChatTool = false,
++    activeToolSet,
++    attempted = false,
++    disposed = false;
++  disposers.push(() => {
++    disposed = true;
++  });
++  disposers.push(
++    agent.ctx.on('agent/inbox/claimed', ({ agent: owner, message }) => {
++      if (owner !== agent) return;
++      const bot = currentBot();
++      if (!bot) return;
++      const text = inputText([message]);
++      if (
++        contactWork(bot, text) &&
++        selectRoleSkills(bot, skillNames, text, roleOptions(bot)).some((s) => s.name === 'tracememo-reader')
++      )
++        needsChatTool = true;
++    })
++  );
++
++  async function resolveTools(resolve, context) {
++    if (needsChatTool && !attempted && !currentBot()?.tools?.deny?.includes(CHAT_TOOL)) {
++      attempted = true;
++      const end = performance.now() + 1000;
++      while (!disposed && !tools.get(CHAT_TOOL, agent) && performance.now() < end) {
++        await delay(Math.min(30, end - performance.now()), undefined, { signal: context.signal });
++      }
++    }
++    needsChatTool = false;
++    const result = await resolve(context);
++    activeToolSet = result;
++    return result;
++  }
++
++  disposers.push(
++    agent.ctx.on('agent/pre-step', async ({ agent: owner, messages, signal }, next) => {
++      const decision = await next();
++      if (owner !== agent || decision.kind !== 'enter' || !activeToolSet?.view(agent).has('skill')) return decision;
++      const bot = currentBot();
++      if (!bot) return decision;
++      const text = inputText(messages);
++      const selected = selectRoleSkills(bot, skillNames, text, roleOptions(bot));
++      if (!selected.length) return decision;
++      const additions = [];
++      let remaining = MAX_BYTES;
++      let lookup;
++      try {
++        lookup = { scope: agent, signal, cwd: await workingDirectory.ensure(agent, signal) };
++      } catch {
++        signal.throwIfAborted();
++        return decision;
++      }
++      for (const assigned of selected) {
++        try {
++          const name = skillNames[assigned.id];
++          if (decision.messages.some((m) => m.source?.kind === 'skill-invocation' && m.source.name === name))
++            continue;
++          if (
++            assigned.name === 'tracememo-reader' &&
++            !activeToolSet.view(agent).has(CHAT_TOOL) &&
++            contactWork(bot, text)
++          )
++            continue;
++          let definition = await registry.get(name, lookup);
++          signal.throwIfAborted();
++          if (!definition || !skillsApi.isModelInvocable(definition)) continue;
++          if (assigned.linked) {
++            const fresh = readLinkedSkill(assigned.dir);
++            if (!fresh || fresh.name !== assigned.name) continue;
++            definition = {
++              ...definition,
++              content: fresh.content,
++              resourceBase: { kind: 'directory', path: assigned.dir }
++            };
++          }
++          const rendered = skillsApi.renderSkillContent(definition);
++          const bytes = Buffer.byteLength(rendered);
++          if (bytes > remaining) continue;
++          remaining -= bytes;
++          additions.push(
++            makeMessage({
++              source: { kind: 'skill-invocation', form: 'instructions', name },
++              content: [{ type: 'text', text: rendered }]
++            })
++          );
++        } catch {
++          signal.throwIfAborted();
++          // One unavailable skill must not discard an independent eligible skill.
++        }
++      }
++      const fresh = currentBot();
++      if (disposed || fresh?.id !== bot.id || !activeToolSet.view(agent).has('skill')) return decision;
++      const authorized = additions.filter((message) =>
++        fresh.skills.some((skill) => skill.enabled && skillNames[skill.id] === message.source.name)
++      );
++      return authorized.length ? { ...decision, messages: [...decision.messages, ...authorized] } : decision;
++    })
++  );
++  return { resolveTools };
++}

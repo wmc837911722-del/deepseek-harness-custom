@@ -1,0 +1,506 @@
+--- a/index.js
++++ b/index.js
+@@ -6648,6 +6648,7 @@
+       at: nowMs(),
+       bots,
+       primaryId: store.primary()?.id ?? null,
++      desktopOperatorId: desktopOperator()?.id ?? null,
+       sessionMap,
+       ticketMap,
+       messageCount: store.messageCount(),
+@@ -6688,8 +6689,8 @@
+     const out = {};
+     for (const sid of activity.sessions()) {
+       const t = ticketOf(sid);
+-      const now = t && !t.ended ? activity.get(sid) : undefined;
+-      if (now) out[t.id] = { ...now, botId: t.botId, title: t.title };
++      const now = t?.sessionId === sid && !t.ended && !t.archivedAt ? activity.get(sid) : undefined;
++      if (now) out[t.id] = { ...now, botId: t.botId, sessionId: sid, title: t.title };
+     }
+     return out;
+   }
+@@ -6699,7 +6700,7 @@
+    */
+   function activityView() {
+     const bots = {};
+-    for (const b of store.list()) bots[b.id] = { status: botStatus(b), ...liveOf(b) };
++    for (const b of store.list()) bots[b.id] = { sessionId: b.sessionId, status: botStatus(b), ...liveOf(b) };
+     return { ok: true, at: nowMs(), bots, taskActivity: taskActivity() };
+   }
+ 
+--- a/client.js
++++ b/client.js
+@@ -3,7 +3,7 @@
+   factory(require) {
+     const React = require('react');
+     const h = React.createElement;
+-    const { useEffect, useRef, useState } = React;
++    const { useEffect, useLayoutEffect, useRef, useState } = React;
+     let ReactDOM = null;
+     try {
+       ReactDOM = require('react-dom');
+@@ -730,6 +730,15 @@
+ .dshb-work-preview-head{display:flex;align-items:center;gap:8px;padding:12px;border-bottom:1px solid ${C.border1}}
+ .dshb-work-preview-body{display:flex;flex:1;flex-direction:column;min-height:0;gap:14px;padding:12px}
+ .dshb-work-preview-section{display:flex;flex-direction:column;gap:6px;min-width:0}
++/* Keep only the selected, already retained guest paintable while its native sidebar stays hidden. */
++[data-sidebar-right-session][hidden]:has(webview[data-dsh-bots-preview-guest]){display:block!important;position:fixed;inset:0;z-index:-1;opacity:0;pointer-events:none}
++[data-sidebar-right-session][hidden] [data-dockkit-host="dock"]:has(webview[data-dsh-bots-preview-guest]){visibility:visible!important;transform:none!important;transition:none!important}
++[data-sidebar-right-session][hidden] [hidden]:has(webview[data-dsh-bots-preview-guest]){display:flex!important}
++.dshb-work-frame{display:grid;place-items:center;aspect-ratio:16/10;border:1px solid ${C.border1};border-radius:12px;overflow:hidden;background:${C.layer1};color:${C.muted};font-size:${SMALL};text-align:center}
++.dshb-work-frame>img{display:block;width:100%;height:100%;min-height:0;object-fit:contain;user-select:none;pointer-events:none}
++.dshb-work-frame>span{padding:10px 14px}
++.dshb-work-frame-idle{color:${C.muted};font-size:${SMALL};padding:6px 0 2px}
++.dshb-work-source{width:100%;text-overflow:ellipsis}
+ .dshb-work-preview-section h3{margin:0;color:${C.primary};font-size:${SMALL};font-weight:650}
+ .dshb-work-preview-live{display:flex;align-items:center;gap:6px;min-width:0;min-height:25px;color:${C.muted};font-size:${SMALL}}
+ .dshb-work-preview-live .dshb-liveline{min-width:0}
+@@ -8588,6 +8597,379 @@
+       return false;
+     }
+ 
++    /** Browser inventory and DOM ownership must agree before accessing an existing guest. */
++    function workBrowserGuest(root, sidebar, sessionId, tabId) {
++      if (!tabId || !botWorkBrowserTab(sidebar, sessionId, tabId)) return null;
++      const matches = [...root.querySelectorAll('webview[data-sidebar-browser-frame="webview"]')].filter((guest) => {
++        const occurrence = guest.closest('[data-sidebar-right-tab][data-sidebar-right-occurrence]');
++        return guest.isConnected && occurrence?.dataset.sidebarRightTab === tabId &&
++          guest.closest('[data-sidebar-right-session]')?.dataset.sidebarRightSession === sessionId;
++      });
++      const guest = matches.length === 1 ? matches[0] : null;
++      return typeof guest?.capturePage === 'function' ? guest : null;
++    }
++
++    function workBrowserUrl(guest) {
++      const url = new URL(guest.getURL());
++      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
++      const host = url.hostname.toLowerCase().replace(/\.$/, '');
++      if (/(?:wechat|weixin|wework)/.test(host) || /(?:^|\.)wx\d*\.qq\.com$/.test(host)) return '';
++      return url.href;
++    }
++
++    function holdWorkBrowserGuest(guest) {
++      const hidden = guest.closest('[data-sidebar-right-session][hidden]');
++      const session = guest.closest('[data-sidebar-right-session]');
++      if (!hidden || hidden.dataset.sidebarRightSession !== session?.dataset.sidebarRightSession) return undefined;
++      const alreadyInert = hidden.inert;
++      hidden.inert = true;
++      guest.setAttribute('data-dsh-bots-preview-guest', '');
++      return () => {
++        guest.removeAttribute('data-dsh-bots-preview-guest');
++        if (!alreadyInert) hidden.inert = false;
++      };
++    }
++
++    const workBrowserCaptures = new WeakSet();
++
++    async function captureWorkBrowser(guest, current) {
++      if (workBrowserCaptures.has(guest)) return null;
++      let timeout;
++      try {
++        if (!current() || guest.isLoadingMainFrame?.()) return null;
++        const bounds = guest.getBoundingClientRect?.();
++        if (bounds && (!(bounds.width > 0 && bounds.height > 0) || bounds.right <= 0 || bounds.bottom <= 0 ||
++          bounds.left >= document.documentElement.clientWidth || bounds.top >= document.documentElement.clientHeight ||
++          getComputedStyle(guest).visibility !== 'visible')) return null;
++        const url = workBrowserUrl(guest);
++        if (!url) return null;
++        const id = guest.getWebContentsId();
++        if (!Number.isInteger(id) || id <= 0) return null;
++        const capture = guest.capturePage();
++        workBrowserCaptures.add(guest);
++        const release = () => workBrowserCaptures.delete(guest);
++        void capture.then(release, release);
++        const image = await Promise.race([capture, new Promise((resolve) => { timeout = setTimeout(resolve, 1300, null); })]);
++        if (!current() || guest.isLoadingMainFrame?.() || workBrowserUrl(guest) !== url ||
++          guest.getWebContentsId() !== id || !image || image.isEmpty()) return null;
++        const { width, height } = image.getSize();
++        if (!(width > 0 && height > 0)) return null;
++        const axis = width >= height ? 'width' : 'height';
++        const encode = (limit) => image.resize({ [axis]: Math.min(Math.max(width, height), limit), quality: 'good' }).toDataURL();
++        const first = encode(720);
++        const dataUrl = first.length <= 800 * 1024 ? first : encode(440);
++        return dataUrl.startsWith('data:image/png;base64,') && dataUrl.length <= 800 * 1024 ? dataUrl : null;
++      } catch {
++        return null;
++      } finally {
++        clearTimeout(timeout);
++      }
++    }
++
++    /** Follow only the selected Bot's running home or a running, still-owned task session. */
++    function activeWorkSession(botId, ticketId = '') {
++      if (Date.now() - store.stateAt > STATE_POLL_MS * 2) return '';
++      const bot = botById(botId);
++      if (!bot) return '';
++      if (ticketId) {
++        const activity = liveTask(ticketId);
++        const sessionId = botWorkTicketSession(botId, ticketId, store.state);
++        return activity?.botId === botId && activity.sessionId === sessionId ? sessionId : '';
++      }
++      const home = liveFresh() ? store.live.bots?.[botId] : bot;
++      return home?.sessionId === bot.sessionId && home?.status === 'running' &&
++        store.state?.sessionMap?.[bot.sessionId] === botId ? bot.sessionId : '';
++    }
++
++    function workPreviewSources(env, bot, rows, t) {
++      const sessions = [[activeWorkSession(bot.id), '', t('workPreviewMainSession')]];
++      for (const row of rows) {
++        const session = activeWorkSession(bot.id, row.id);
++        if (session) sessions.push([session, row.id, taskTitle(t, row)]);
++      }
++      return sessions.flatMap(([sessionId, ticketId, label]) => {
++        const tabs = sessionId ? env.workBrowserTabs?.(sessionId) ?? [] : [];
++        const choices = tabs.map((tabId, index) => ({
++          sessionId, ticketId, tabId, key: JSON.stringify([sessionId, ticketId, tabId]),
++          label: tabs.length === 1 ? t('workPreviewNamedBrowser', { name: label }) : t('workPreviewBrowserChoice', { name: label, index: index + 1 }),
++        }));
++        if (sessionId && env.canWatchNativeWork?.(bot.id)) choices.push({
++          sessionId, ticketId, key: JSON.stringify([sessionId, ticketId, 'native']),
++          label: t('workPreviewNativeChoice', { name: label }),
++        });
++        return choices;
++      });
++    }
++
++    function BotWorkBrowserFrame({ t, env, botId, source }) {
++      const { sessionId, ticketId, tabId } = source;
++      const [frame, setFrame] = useState(null);
++      const [waiting, setWaiting] = useState(true);
++      useLayoutEffect(() => {
++        let stopped = false;
++        let inFlight = false;
++        let revision = 0;
++        let next;
++        let expires;
++        let unavailable;
++        let observed = null;
++        let releaseGuest;
++        let navigating = false;
++        const clearFrame = () => {
++          clearTimeout(expires);
++          setFrame(null);
++        };
++        const dropGuest = () => {
++          releaseGuest?.();
++          releaseGuest = undefined;
++        };
++        const onNavigation = (event) => {
++          if (event.isMainFrame === false) return;
++          dropGuest();
++          revision += 1;
++          navigating = event.type === 'did-start-navigation' && !event.isInPlace;
++          clearFrame();
++        };
++        const events = ['did-start-navigation', 'did-navigate', 'did-navigate-in-page', 'did-stop-loading', 'render-process-gone'];
++        const observe = (guest) => {
++          if (observed === guest) return;
++          dropGuest();
++          for (const event of events) observed?.removeEventListener(event, onNavigation);
++          observed = guest;
++          navigating = false;
++          revision += 1;
++          clearFrame();
++          for (const event of events) observed?.addEventListener(event, onNavigation);
++        };
++        const getGuest = () => document.hidden || stopped || activeWorkSession(botId, ticketId) !== sessionId
++          ? null : env.workBrowserGuest?.(sessionId, tabId) ?? null;
++        const refresh = async () => {
++          if (inFlight || stopped) return;
++          const guest = getGuest();
++          observe(guest);
++          const version = revision;
++          if (guest && !navigating) {
++            try {
++              if (!releaseGuest && workBrowserUrl(guest)) releaseGuest = holdWorkBrowserGuest(guest);
++            } catch { /* The guest has not committed a page. */ }
++            inFlight = true;
++            const current = () => !navigating && revision === version && getGuest() === guest;
++            const url = await captureWorkBrowser(guest, current);
++            inFlight = false;
++            if (current()) {
++              clearTimeout(expires);
++              setFrame(url);
++              if (url) expires = setTimeout(clearFrame, 2200);
++            }
++          }
++          if (!stopped && !document.hidden) next = setTimeout(() => void refresh(), 650);
++        };
++        const onVisibility = () => {
++          clearTimeout(next);
++          revision += 1;
++          dropGuest();
++          clearFrame();
++          if (!document.hidden) void refresh();
++        };
++        const clearIfUnavailable = () => { if (!getGuest()) observe(null); };
++        const unwatchPanel = env.watchWorkPanel?.(clearIfUnavailable);
++        const unwatchTabs = env.watchWorkBrowserTabs?.(clearIfUnavailable);
++        document.addEventListener('visibilitychange', onVisibility);
++        unavailable = setTimeout(() => setWaiting(false), 2200);
++        void refresh();
++        return () => {
++          stopped = true;
++          clearTimeout(next);
++          clearTimeout(expires);
++          clearTimeout(unavailable);
++          unwatchPanel?.();
++          unwatchTabs?.();
++          dropGuest();
++          for (const event of events) observed?.removeEventListener(event, onNavigation);
++          document.removeEventListener('visibilitychange', onVisibility);
++        };
++      }, [botId, sessionId, ticketId, tabId, env]);
++      return h(
++        'div',
++        { className: 'dshb-work-frame', 'data-dsh-bots-work-frame': frame ? 'live' : 'waiting' },
++        frame
++          ? h('img', { src: frame, alt: t('workPreviewBrowserFrame'), draggable: false })
++          : h('span', { role: 'status' }, t(waiting ? 'workPreviewFrameWaiting' : 'workPreviewFrameUnavailable')),
++      );
++    }
++
++    function workScreenChoice(choices, selected, env) {
++      if (selected) return choices.find((choice) => choice.key === selected);
++      return choices.find((choice) => choice.tabId && env.workBrowserGuest?.(choice.sessionId, choice.tabId)) ??
++        choices.find((choice) => !choice.tabId) ?? choices[0];
++    }
++
++    function BotWorkScreen({ t, bot, rows, env }) {
++      const [, update] = useState(0);
++      const [selected, setSelected] = useState('');
++      useEffect(() => env.watchWorkBrowserTabs?.(() => update((count) => count + 1)), [env]);
++      const choices = workPreviewSources(env, bot, rows, t);
++      const current = workScreenChoice(choices, selected, env);
++      const pickSource = choices.length > 1 || (selected && !current && choices.length > 0);
++      return h(
++        'section',
++        { className: 'dshb-work-preview-section', 'aria-label': t('workPreviewScreen') },
++        h('h3', null, t('workPreviewScreen')),
++        pickSource ? h(
++          'select',
++          { className: 'dshb-input dshb-work-source', 'aria-label': t('workPreviewScreenSource'), value: current?.key ?? '', onChange: (event) => setSelected(event.target.value) },
++          current ? null : h('option', { value: '', disabled: true }, t('workPreviewScreenSource')),
++          choices.map((choice) => h('option', { key: choice.key, value: choice.key }, choice.label)),
++        ) : current ? h('span', { className: 'dshb-work-frame-idle' }, current.label) : null,
++        current?.tabId ? h(BotWorkBrowserFrame, { key: current.key, t, env, botId: bot.id, source: current })
++          : current ? h(BotWorkNativeFrame, {
++              key: current.key, t, source: current, openSessionFeed: env.openWorkSessionFeed,
++              isActive: ({ sessionId, ticketId }) => env.canWatchNativeWork(bot.id) && activeWorkSession(bot.id, ticketId) === sessionId,
++            })
++          : h('span', { className: 'dshb-work-frame-idle', role: 'status' }, t(selected ? 'workPreviewSourceEnded' : 'workPreviewScreenIdle')),
++      );
++    }
++
++    const NATIVE_WORK_TOOL = 'codex_desktop_use';
++    const MAX_NATIVE_FRAME_BYTES = 8 * 1024 * 1024;
++    const NATIVE_WORK_MEDIA = ['image/png', 'image/jpeg', 'image/webp'];
++
++    function nativeWorkAttachment(message) {
++      if (message?.role !== 'tool' || message.isError !== false || !Array.isArray(message.content)) return null;
++      const images = message.content.filter((block) => block?.type === 'image');
++      const image = images.length === 1 ? images[0].attachment : null;
++      return typeof image?.attachmentId === 'string' && image.attachmentId.length > 0 &&
++        NATIVE_WORK_MEDIA.includes(image.mediaType) && Number.isSafeInteger(image.bytes) &&
++        image.bytes > 0 && image.bytes <= MAX_NATIVE_FRAME_BYTES &&
++        [image.width, image.height].every((size) => Number.isSafeInteger(size) && size > 0 && size <= 4096)
++        ? image : null;
++    }
++
++    /** Correlate the existing approved tool result within the visible session's active turn. */
++    function watchNativeWork(events, isActive, onAttachment, onClear) {
++      let turn;
++      let pending;
++      let revision;
++      let sequence = -1;
++      const consume = (entries, live) => {
++        for (const entry of entries) {
++          const event = entry?.type === 'event' ? entry.event : null;
++          if (!Number.isSafeInteger(event?.seq) || event.seq <= sequence) continue;
++          sequence = event.seq;
++          const { type, data } = event;
++          if (type === 'turn/start' || (type === 'turn/end' && data.turn === turn)) {
++            turn = type === 'turn/start' ? data.turn : undefined;
++            pending = undefined;
++            if (live) onClear();
++          } else if (type === 'tool/call' && turn !== undefined && data.turn === turn && data.name === NATIVE_WORK_TOOL) {
++            pending = undefined;
++            if (live) onClear();
++            try {
++              const app = typeof data.arguments === 'string' && data.arguments.length <= 8192 ? JSON.parse(data.arguments)?.app : null;
++              if (typeof data.callId === 'string' && typeof app === 'string' && app.toLowerCase() === 'com.apple.calculator') {
++                pending = { callId: data.callId, step: data.step, approval: '', allowed: false };
++              }
++            } catch {
++              // An invalid native call has no preview.
++            }
++          } else if (pending) {
++            if (type === 'approval/asked' && data.toolName === NATIVE_WORK_TOOL && data.callId === pending.callId && typeof data.id === 'string') {
++              pending.approval = data.id;
++              pending.allowed = false;
++            } else if (type === 'approval/decided' && pending.approval && data.id === pending.approval) {
++              pending.allowed = data.outcome === 'allowed-once';
++            } else if (type === 'tool/result' && data.message?.source?.kind === 'tool' && data.message.source.callId === pending.callId) {
++              const matched = data.turn === turn && data.step === pending.step && pending.allowed;
++              pending = undefined;
++              const attachment = live && matched && isActive() ? nativeWorkAttachment(data.message) : null;
++              if (attachment) onAttachment(attachment);
++            }
++          }
++        }
++      };
++      const synchronize = (initial = false) => {
++        const { revision: nextRevision, entries, change } = events.getSnapshot();
++        if (!initial && nextRevision === revision) return;
++        const refresh = initial || change.kind === 'replace' || nextRevision !== revision + 1;
++        revision = nextRevision;
++        if (refresh) {
++          sequence = -1;
++          turn = undefined;
++          pending = undefined;
++          if (!initial) onClear();
++          consume(entries, false);
++        } else if (change.kind === 'append') {
++          consume(change.entries, true);
++        }
++      };
++      synchronize(true);
++      return events.subscribe(synchronize);
++    }
++
++    function BotWorkNativeFrame({ t, source, openSessionFeed, isActive }) {
++      const [frame, setFrame] = useState(null);
++      const latestActive = useRef(isActive);
++      useEffect(() => { latestActive.current = isActive; }, [isActive]);
++      const { sessionId, ticketId } = source;
++      useEffect(() => {
++        const controller = new AbortController();
++        let retained;
++        let unsubscribe;
++        let currentUrl;
++        let expires;
++        let generation = 0;
++        const active = () => !controller.signal.aborted && !document.hidden && latestActive.current({ sessionId, ticketId });
++        const discard = () => {
++          generation += 1;
++          clearTimeout(expires);
++          if (currentUrl) URL.revokeObjectURL(currentUrl);
++          currentUrl = undefined;
++        };
++        const clear = () => {
++          discard();
++          setFrame(null);
++        };
++        const observe = async () => {
++          if (!active()) return;
++          retained = openSessionFeed(sessionId, { signal: controller.signal });
++          const binding = await retained?.ready;
++          if (!active() || binding?.sessionId !== sessionId || !binding.eventSource) return;
++          unsubscribe = watchNativeWork(binding.eventSource, active, (attachment) => {
++            clear();
++            const received = generation;
++            void Promise.resolve().then(() => {
++              if (active() && received === generation) return binding.session.readAttachment(attachment);
++            }).then((result) => {
++              if (!active() || received !== generation || result?.ok !== true) return;
++              const { data, attachment: confirmed } = result.value;
++              if (confirmed?.attachmentId !== attachment.attachmentId || confirmed.mediaType !== attachment.mediaType ||
++                data?.byteLength !== attachment.bytes || data.byteLength > MAX_NATIVE_FRAME_BYTES) return;
++              currentUrl = URL.createObjectURL(new Blob([data], { type: attachment.mediaType }));
++              setFrame(currentUrl);
++              expires = setTimeout(clear, 8000);
++            }).catch(() => {});
++          }, clear);
++        };
++        document.addEventListener('visibilitychange', clear);
++        void observe().catch(() => {});
++        return () => {
++          controller.abort();
++          unsubscribe?.();
++          retained?.release();
++          document.removeEventListener('visibilitychange', clear);
++          discard();
++        };
++      }, [sessionId, ticketId, openSessionFeed]);
++      return h(
++        'div',
++        { className: 'dshb-work-frame', 'data-dsh-bots-work-frame': frame ? 'snapshot' : 'waiting' },
++        frame
++          ? h('img', { src: frame, alt: t('workPreviewNativeFrame'), draggable: false })
++          : h('span', { role: 'status' }, t('workPreviewNativeWaiting')),
++      );
++    }
++
++
+     function BotWorkPreview({ t, bot, live, env, toast, id, onClose }) {
+       const closeButton = useRef(null);
+       useEffect(() => { closeButton.current?.focus(); }, []);
+@@ -8640,6 +9022,7 @@
+         h(
+           'div',
+           { className: 'dshb-work-preview-body dshb-scroll' },
++          h(BotWorkScreen, { t, bot, rows: open, env }),
+           h(
+             'section',
+             { className: 'dshb-work-preview-section' },
+@@ -11191,6 +11574,19 @@
+         workPreviewBrowser: 'Open browser',
+         workPreviewBrowserTask: 'Open the browser for {title}',
+         workPreviewBrowserUnavailable: 'The workspace browser is no longer available.',
++        workPreviewScreen: 'Live view',
++        workPreviewScreenIdle: 'No browser view is active for this Bot.',
++        workPreviewScreenSource: 'Choose a view',
++        workPreviewSourceEnded: 'The selected view has ended.',
++        workPreviewMainSession: 'Main conversation',
++        workPreviewNamedBrowser: '{name} · Browser',
++        workPreviewNativeChoice: '{name} · Calculator snapshot',
++        workPreviewNativeFrame: 'Latest authorized Calculator view',
++        workPreviewNativeWaiting: 'Waiting for an approved Calculator screenshot…',
++        workPreviewBrowserChoice: '{name} · Tab {index}',
++        workPreviewBrowserFrame: 'Live view of the conversation browser',
++        workPreviewFrameWaiting: 'Waiting for the browser view…',
++        workPreviewFrameUnavailable: 'This tab has no view available right now.',
+         setDispatcher: 'Set as dispatcher',
+         nowDispatcher: '{name} is now the dispatcher.',
+         more: 'More',
+@@ -12424,6 +12820,19 @@
+         workPreviewBrowser: '打开浏览器',
+         workPreviewBrowserTask: '打开任务「{title}」的浏览器',
+         workPreviewBrowserUnavailable: '这个工作区的浏览器已不可用。',
++        workPreviewScreen: '实时画面',
++        workPreviewScreenIdle: '这个 Bot 暂无可预览的画面。',
++        workPreviewScreenSource: '选择要查看的画面',
++        workPreviewSourceEnded: '所选画面已结束。',
++        workPreviewMainSession: '主会话',
++        workPreviewNamedBrowser: '{name} · 会话浏览器',
++        workPreviewNativeChoice: '{name} · 计算器操作快照',
++        workPreviewNativeFrame: '计算器最近一次已授权的操作画面',
++        workPreviewNativeWaiting: '等待计算器返回已授权的画面…',
++        workPreviewBrowserChoice: '{name} · 标签 {index}',
++        workPreviewBrowserFrame: '会话浏览器实时画面',
++        workPreviewFrameWaiting: '等待浏览器画面…',
++        workPreviewFrameUnavailable: '当前标签暂时没有可预览的画面。',
+         setDispatcher: '设为调度者',
+         nowDispatcher: '{name} 现在是调度者。',
+         more: '更多',
+@@ -14290,6 +14699,20 @@
+           /** Show a Harness conversation (a task's own one); false when it cannot. */
+           openSession: (id) => openSession(id),
+           workBrowserTab: (id) => botWorkBrowserTab(service('sidebarRight'), id),
++          workBrowserTabs: (id) => {
++            if (globalThis.dshDesktop?.protocolVersion !== 1) return [];
++            const tabs = service('sidebarRight')?.openTabs?.getSnapshot?.();
++            return Array.isArray(tabs) ? tabs.filter((tab) => tab?.sessionId === id && tab.kind === 'browser').map((tab) => tab.tabId) : [];
++          },
++          watchWorkBrowserTabs: (listener) => service('sidebarRight')?.openTabs?.subscribe?.(listener),
++          watchWorkPanel: (listener) => service('layout')?.panelInfo?.subscribe?.(listener),
++          workBrowserGuest: (id, tab) => globalThis.dshDesktop?.protocolVersion === 1 &&
++            service('layout')?.panelInfo?.getSnapshot?.()?.activePanelId === PANEL_ID
++            ? workBrowserGuest(document, service('sidebarRight'), id, tab) : null,
++          canWatchNativeWork: (botId) => globalThis.dshDesktop?.protocolVersion === 1 &&
++            store.state?.desktopOperatorId === botId && service('layout')?.panelInfo?.getSnapshot?.()?.activePanelId === PANEL_ID &&
++            typeof service('sessions')?.retain === 'function',
++          openWorkSessionFeed: (id, { signal }) => service('sessions')?.retain?.(id, { source: 'botsWorkPreview', signal }),
+           openWorkBrowser: async (id) => {
+             const sidebar = service('sidebarRight');
+             const tabId = botWorkBrowserTab(sidebar, id);

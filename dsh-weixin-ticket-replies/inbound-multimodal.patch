@@ -1,0 +1,501 @@
+--- a/src/channels/weixin/weixin-api.mjs
++++ b/src/channels/weixin/weixin-api.mjs
+@@ -6,6 +6,7 @@
+   randomUUID,
+ } from 'node:crypto';
+ 
++import { fetchFileStream } from '../shared/file-download.mjs';
+ import { fetchImageBuffer } from '../shared/image-prompt.mjs';
+ 
+ export const WEIXIN_QR_BASE_URL = 'https://ilinkai.weixin.qq.com/';
+@@ -181,15 +182,66 @@
+   return url.toString();
+ }
+ 
++function hasDownload(media) {
++  return Boolean(nonEmptyString(media?.encrypt_query_param) || nonEmptyString(media?.full_url));
++}
++
++// Match extractWeixinReplyReference: only the single quote selected on this message.
++function* messageMedia(message) {
++  const items = Array.isArray(message?.item_list) ? message.item_list : [];
++  for (const item of items) yield { item, quoted: false };
++  const quote = items.find(item => item?.ref_msg && typeof item.ref_msg === 'object')?.ref_msg.message_item;
++  if (quote) yield { item: quote, quoted: true };
++}
++
++function imageSource(item, quoted) {
++  const image = item?.image_item;
++  if (image && typeof image === 'object') {
++    if (hasDownload(image.media)) return { asset: image, name: 'image' };
++    if (hasDownload(image.thumb_media)) {
++      const thumbnail = { media: image.thumb_media };
++      if (!nonEmptyString(thumbnail.media.aes_key)) thumbnail.aeskey = image.aeskey;
++      return { asset: thumbnail, name: 'image-preview' };
++    }
++    if (!quoted) return { asset: image, name: 'image' };
++  }
++  if (hasDownload(item?.video_item?.thumb_media)) {
++    return { asset: { media: item.video_item.thumb_media }, name: 'video-preview' };
++  }
++}
++
++function voiceOrVideo(item) {
++  if (hasDownload(item?.video_item?.media)) return { asset: item.video_item, name: 'video-original' };
++  const voice = item?.voice_item;
++  if (!hasDownload(voice?.media)) return;
++  const extensions = ['bin', 'pcm', 'adpcm', 'bin', 'spx', 'amr', 'silk', 'mp3', 'ogg'];
++  return { asset: voice, name: 'voice.' + (extensions[voice.encode_type] ?? 'bin') };
++}
++
++// Access policy, pending approvals and control commands must all see these as media.
++export function hasWeixinImageItems(message) {
++  for (const { item, quoted } of messageMedia(message)) if (imageSource(item, quoted)) return true;
++  return false;
++}
++
++export function hasWeixinFileItems(message) {
++  for (const { item, quoted } of messageMedia(message)) {
++    if ((item?.file_item && (!quoted || hasDownload(item.file_item.media))) || voiceOrVideo(item)) return true;
++  }
++  return false;
++}
++
+ /** Convert iLink image items into lazily downloaded, decrypted image references. */
+ export function extractWeixinImages(message, { fetchImpl = fetch } = {}) {
+   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+   const images = [];
+-  for (const item of message?.item_list ?? []) {
+-    const imageItem = item?.image_item;
+-    if (!imageItem || typeof imageItem !== 'object') continue;
++  for (const { item, quoted } of messageMedia(message)) {
++    const source = imageSource(item, quoted);
++    if (!source) continue;
++    const imageItem = source.asset;
++    const label = (quoted ? 'quoted-' : '') + source.name;
+     images.push({
+-      name: images.length === 0 ? 'image' : `image-${images.length + 1}`,
++      name: images.length === 0 ? label : `${label}-${images.length + 1}`,
+       load: async ({ signal, maxBytes }) => {
+         const key = parseWeixinImageAesKey(imageItem);
+         const url = weixinImageDownloadUrl(imageItem.media);
+@@ -227,9 +279,33 @@
+ export function extractWeixinFiles(message, { fetchImpl = fetch } = {}) {
+   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+   const files = [];
+-  for (const item of message?.item_list ?? []) {
++  for (const { item, quoted } of messageMedia(message)) {
++    const recording = voiceOrVideo(item);
++    if (recording) {
++      files.push({
++        name: (quoted ? 'quoted-' : '') + recording.name,
++        async load({ signal } = {}) {
++          signal?.throwIfAborted();
++          const { asset } = recording;
++          const decipher = createDecipheriv('aes-128-ecb', parseWeixinImageAesKey(asset), null);
++          const { stream } = await fetchFileStream(weixinImageDownloadUrl(asset.media), {
++            fetchImpl, signal, allowedHosts: [WEIXIN_CDN_HOST],
++          });
++          async function* decrypted() {
++            for await (const chunk of stream) {
++              signal?.throwIfAborted();
++              yield decipher.update(chunk);
++            }
++            signal?.throwIfAborted();
++            yield decipher.final();
++          }
++          return { stream: decrypted() };
++        },
++      });
++      continue;
++    }
+     const fileItem = item?.file_item;
+-    if (!fileItem || typeof fileItem !== 'object') continue;
++    if (!fileItem || typeof fileItem !== 'object' || (quoted && !hasDownload(fileItem.media))) continue;
+     const declaredSize = Number(fileItem.len);
+     files.push({
+       name: nonEmptyString(fileItem.file_name) ?? (files.length === 0 ? 'file' : `file-${files.length + 1}`),
+--- a/src/channels/weixin/weixin-bridge.mjs
++++ b/src/channels/weixin/weixin-bridge.mjs
+@@ -4,6 +4,8 @@
+ import {
+   DEFAULT_WEIXIN_MAX_MESSAGE_CHARS,
+   extractWeixinFiles,
++  hasWeixinImageItems,
++  hasWeixinFileItems,
+   extractWeixinImages,
+   extractWeixinReplyReference,
+   extractWeixinText,
+@@ -247,16 +249,6 @@
+   };
+ }
+ 
+-function hasWeixinImageItems(message) {
+-  return Array.isArray(message?.item_list)
+-    && message.item_list.some((item) => item?.image_item && typeof item.image_item === 'object');
+-}
+-
+-function hasWeixinFileItems(message) {
+-  return Array.isArray(message?.item_list)
+-    && message.item_list.some((item) => item?.file_item && typeof item.file_item === 'object');
+-}
+-
+ function isNativeWeixinText(message) {
+   return Array.isArray(message?.item_list)
+     && message.item_list.length > 0
+@@ -825,7 +817,7 @@
+       const hasFiles = hasInboundFiles(promptMessage);
+       const hasReply = hasReplyReference(promptMessage);
+       if (!text && !hasImages && !hasFiles && !hasReply) {
+-        await this.#send(sender, t('目前支持文字、图片、文件，以及微信已转成文字的语音消息。'), contextToken, runId);
++        await this.#send(sender, t('这条微信消息没有可读取的文字或附件，请直接发送原图、录音、视频或文件。'), contextToken, runId);
+         await this.#state.markSeen(messageId);
+         return;
+       }
+@@ -928,7 +920,8 @@
+ 
+       let answer;
+       let artifacts = [];
+-      await this.#startTyping(sender, contextToken);
++      // Dispatch immediately; the advisory typing request owns its own error handling.
++      void this.#startTyping(sender, contextToken);
+       try {
+         let content = hasImages || hasReply
+           ? await promptContentForInboundMessage(promptMessage, { signal: this.#signal, deferImages: true })
+@@ -983,8 +976,8 @@
+           batchSettled = true;
+         }
+       } finally {
++        void this.#stopTyping();
+         await Promise.allSettled([
+-          this.#stopTyping(),
+           this.#cancelPendingInteraction(key),
+           this.#approvals.closeRoute(key),
+         ]);
+@@ -998,7 +991,7 @@
+         textReceipt = createDeliveryReceipt({
+           deliveryId: messageId,
+           presentation: 'weixin-text',
+-          providerMessageIds: await this.#send(sender, answerText, contextToken, runId),
++          providerMessageIds: await this.#send(sender, answerText, contextToken, runId, { stopTyping: false }),
+         });
+       } catch (error) {
+         textDeliveryError = channelDeliveryFailure(error);
+@@ -1522,10 +1515,9 @@
+     const ticket = this.#typingTicket;
+     const stale = this.#typingTicketStale;
+     this.#typingTarget = null;
+-    if (typeof this.#api.sendTyping !== 'function') return false;
++    if (!target || !ticket || typeof this.#api.sendTyping !== 'function') return false;
+     try {
+       return await this.#queueTyping(async () => {
+-        if (!target || !ticket) return false;
+         try {
+           await this.#api.sendTyping({
+             baseUrl: this.#baseUrl,
+--- a/src/channels/shared/i18n-en/shared-a.mjs
++++ b/src/channels/shared/i18n-en/shared-a.mjs
+@@ -124,8 +124,8 @@
+     'Only text, image, and file messages are supported at the moment.',
+   '目前支持文字、图片、文件和语音转写消息。':
+     'Only text, image, file, and voice-transcription messages are supported at the moment.',
+-  '目前支持文字、图片、文件，以及微信已转成文字的语音消息。':
+-    'Only text, image, file, and voice messages already transcribed to text by WeChat are supported at the moment.',
++  '这条微信消息没有可读取的文字或附件，请直接发送原图、录音、视频或文件。':
++    'This WeChat message contains no readable text or attachment. Please send the original image, audio, video, or file.',
+   '直接发送文字或图片即可继续当前会话。': 'Send text or an image directly to continue the current session.',
+   '直接发送文字、图片或文件即可继续当前会话。':
+     'Send text, an image, or a file directly to continue the current session.',
+--- a/src/channels/shared/i18n-ru/shared-a.mjs
++++ b/src/channels/shared/i18n-ru/shared-a.mjs
+@@ -122,8 +122,8 @@
+   '目前支持文字、图片和文件消息。': 'Пока поддерживаются только текстовые сообщения, изображения и файлы.',
+   '目前支持文字、图片、文件和语音转写消息。':
+     'Пока поддерживаются только текстовые сообщения, изображения, файлы и расшифровка голоса.',
+-  '目前支持文字、图片、文件，以及微信已转成文字的语音消息。':
+-    'Пока поддерживаются только текстовые сообщения, изображения, файлы и голосовые сообщения, которые WeChat уже превратил в текст.',
++  '这条微信消息没有可读取的文字或附件，请直接发送原图、录音、视频或文件。':
++    'В этом сообщении WeChat нет доступного текста или вложения. Отправьте исходное изображение, аудио, видео или файл.',
+   '直接发送文字或图片即可继续当前会话。': 'Отправьте текст или изображение, чтобы продолжить текущую сессию.',
+   '直接发送文字、图片或文件即可继续当前会话。':
+     'Отправьте текст, изображение или файл, чтобы продолжить текущую сессию.',
+--- a/src/channels/shared/harness-client.mjs
++++ b/src/channels/shared/harness-client.mjs
+@@ -1992,7 +1992,7 @@
+   }
+ 
+   /** Stage inbound file sources into the Session workspace via the Host executor. */
+-  async #stageWorkspaceFiles(sessionId, files, signal) {
++  async #stageWorkspaceFiles(sessionId, files, signal, nativeFiles = false) {
+     if (!this.#fileIngressExecutor) {
+       throw new InboundFileError(
+         'inbound-file-ingress-unavailable',
+@@ -2011,6 +2011,7 @@
+     return this.#fileIngressExecutor({
+       sessionId,
+       workspace: sessionWorkspace,
++      ...(nativeFiles ? { nativeFiles: true } : {}),
+       files,
+       signal,
+     });
+@@ -2221,7 +2222,7 @@
+     try {
+       const basePrompt = prompt;
+       if (inboundFiles.length > 0) {
+-        const staged = await this.#stageWorkspaceFiles(sessionId, inboundFiles, signal);
++        const staged = await this.#stageWorkspaceFiles(sessionId, inboundFiles, signal, options.inputOrigin?.channel === 'weixin');
+         stagedBatches.push(staged);
+         prompt = appendInboundFilesToPrompt(prompt, staged);
+       }
+@@ -2241,9 +2242,7 @@
+         const images = await imageContentFromStaged(staged, limits, { signal });
+         const originalContent = typeof basePrompt === 'string'
+           ? [{ type: 'text', text: basePrompt }] : basePrompt;
+-        prompt = appendInboundFilesToPrompt([...originalContent, ...images], {
+-          files: stagedBatches.flatMap((batch) => batch.files),
+-        });
++        prompt = appendInboundFilesToPrompt([...originalContent, ...images], ...stagedBatches);
+       }
+       if (interactionSignal) {
+         diagnostic.stage = 'interaction.open';
+@@ -2357,7 +2356,7 @@
+           const fallbackPrompt = appendInboundFilesToPrompt([
+             ...contentWithoutImages(baseContent),
+             { type: 'text', text: t(isModelImageRejection(error) ? IMAGE_FILE_FALLBACK_PROMPT : IMAGE_HOST_LIMIT_FALLBACK_PROMPT) },
+-          ], { files: stagedBatches.flatMap((batch) => batch?.files ?? []) });
++          ], ...stagedBatches);
+           await submitPrompt(fallbackPrompt);
+         }
+       }
+--- a/src/channels/shared/inbound-file.mjs
++++ b/src/channels/shared/inbound-file.mjs
+@@ -1,7 +1,5 @@
+-import { createWriteStream } from 'node:fs';
+-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
++import { mkdir, mkdtemp, open, readdir, realpath, rm } from 'node:fs/promises';
+ import { isAbsolute, join, relative, resolve } from 'node:path';
+-import { pipeline } from 'node:stream/promises';
+ 
+ import { t } from './i18n.mjs';
+ 
+@@ -128,6 +126,7 @@
+   signal,
+   retention = 'turn',
+   onStagedDirectory = null,
++  uploadFile = null,
+ } = {}) {
+   if (!RETENTIONS.has(retention)) {
+     throw new InboundFileError(
+@@ -155,6 +154,7 @@
+   // sweep can never observe the directory as untracked mid-staging.
+   onStagedDirectory?.(directory);
+   const files = [];
++  const receiptIds = [];
+ 
+   try {
+     for (const [index, source] of sources.entries()) {
+@@ -183,17 +183,12 @@
+       }
+       const name = displayName(loaded.name ?? source?.name, `file-${index + 1}`);
+       const path = join(directory, storageName(name, index));
+-      if (loaded.data) {
+-        await writeFile(path, loaded.data, { mode: 0o600, signal });
+-      } else {
++      const file = await open(path, 'wx+', 0o600);
++      try {
+         try {
+-          await pipeline(
+-            loaded.stream,
+-            createWriteStream(path, { flags: 'wx', mode: 0o600 }),
+-            { signal },
+-          );
++          await file.writeFile(loaded.data ?? loaded.stream, { signal });
+         } catch (error) {
+-          if (signal?.aborted) throw error;
++          if (signal?.aborted || loaded.data) throw error;
+           throw new InboundFileError(
+             'inbound-file-download-failed',
+             `Unable to stream inbound file ${index + 1}: ${error?.message ?? String(error)}`,
+@@ -201,6 +196,20 @@
+             { cause: error },
+           );
+         }
++        if (uploadFile) {
++          // Keep this inode pinned: neither a filename from the sender nor a later
++          // replacement of the workspace path can supply bytes to a native upload.
++          const stream = file.createReadStream({ start: 0, autoClose: false, signal });
++          try {
++            const { receiptId } = await uploadFile({ name, data: stream, signal });
++            if (typeof receiptId !== 'string' || !receiptId) throw new Error('Invalid Harness file upload receipt');
++            receiptIds.push(receiptId);
++          } finally {
++            stream.destroy();
++          }
++        }
++      } finally {
++        await file.close();
+       }
+       const relativePath = relative(resolve(workspace), path);
+       if (!relativePath || relativePath.startsWith('..') || isAbsolute(relativePath)) {
+@@ -220,6 +229,7 @@
+     }
+     return Object.freeze({
+       files: Object.freeze(files),
++      ...(receiptIds.length ? { receiptIds: Object.freeze(receiptIds) } : {}),
+       directory,
+       retention,
+       async cleanup() {
+@@ -302,18 +312,24 @@
+   return { deleted };
+ }
+ 
+-export function appendInboundFilesToPrompt(prompt, staged) {
+-  if (!staged?.files?.length) return prompt;
++export function appendInboundFilesToPrompt(prompt, ...batches) {
++  const files = batches.flatMap(batch => batch?.files ?? []);
++  if (!files.length) return prompt;
+   const manifest = [
+     '<dsh_im_files>',
+     JSON.stringify({
+       description: 'Files uploaded with this user message. Paths are relative to the current Harness workspace.',
+-      files: staged.files,
++      files,
+     }),
+     '</dsh_im_files>',
+   ].join('\n');
+ 
+-  if (Array.isArray(prompt)) return [...prompt, { type: 'text', text: manifest }];
++  const native = batches.flatMap(batch => (batch?.receiptIds ?? []).map(receiptId => ({ type: 'file', receiptId })));
++  if (Array.isArray(prompt)) return [...prompt, { type: 'text', text: manifest }, ...native];
++  if (native.length) {
++    const text = typeof prompt === 'string' ? prompt.trim() : '';
++    return [{ type: 'text', text: text ? `${text}\n\n${manifest}` : manifest }, ...native];
++  }
+   const text = typeof prompt === 'string' ? prompt.trim() : '';
+   return text ? `${text}\n\n${manifest}` : manifest;
+ }
+--- a/plugin-src/host/harness-session-coordinator.mjs
++++ b/plugin-src/host/harness-session-coordinator.mjs
+@@ -116,8 +116,8 @@
+   };
+ }
+ 
+-function createFileIngressExecutor(agents, { inboundTtlService } = {}) {
+-  return ({ sessionId, workspace, files, signal }) => {
++function createFileIngressExecutor(ctx, agents, { inboundTtlService } = {}) {
++  return ({ sessionId, workspace, files, signal, nativeFiles }) => {
+     const agent = agents.get(sessionId);
+     const attachedWorkspace = agent?.session?.header?.cwd;
+     const exactWorkspace = typeof attachedWorkspace === 'string' && attachedWorkspace
+@@ -129,7 +129,11 @@
+         'The Harness Session workspace is unavailable for inbound files.',
+       );
+     }
++    const uploads = nativeFiles ? ctx?.get?.('fileUploads') : null;
+     const staged = stageInboundFiles({ files }, {
++      ...(typeof uploads?.uploadStream === 'function'
++        ? { uploadFile: request => uploads.uploadStream({ ...request, sessionId }) }
++        : {}),
+       workspace: exactWorkspace,
+       signal,
+       ...(inboundTtlService ? { retention: inboundTtlService.stagingRetention() } : {}),
+@@ -178,6 +182,6 @@
+     sessionMaintenanceExecutor: sessionMaintenanceExecutor
+       ?? (agents ? createSessionMaintenanceExecutor(agents) : undefined),
+     fileIngressExecutor: fileIngressExecutor
+-      ?? createFileIngressExecutor(agents ?? { get: () => undefined }, { inboundTtlService }),
++      ?? createFileIngressExecutor(ctx, agents ?? { get: () => undefined }, { inboundTtlService }),
+   };
+ }
+--- a/plugin-src/host/weixin-ticket-replies/capture.mjs
++++ b/plugin-src/host/weixin-ticket-replies/capture.mjs
+@@ -28,7 +28,34 @@
+   }
+ }
+ 
+-export function captureTickets({ describeInputOrigin, admitInput, admittedOrigin, bindTicket }) {
++// The existing return route consumes its proof once. Allow both listeners to use
++// that verified message in either order without exposing channel identities.
++export function createMediaOrigins(peekOrigin, getBinding) {
++  const verified = new WeakMap();
++  function scope(origin) {
++    return nonempty(origin?.botId) && nonempty(origin?.sender)
++      ? 'weixin:' + digest([origin.botId, origin.sender]) : undefined;
++  }
++  return {
++    remember(sessionId, message, hash, origin) {
++      verified.set(message, { sessionId, rpcId: message.source.rpcId, messageId: message.id, hash, scope: scope(origin) });
++    },
++    forTicket(id) {
++      const bound = getBinding?.(id);
++      return scope(bound && { botId: bound.botId, sender: bound.toUserId });
++    },
++    forMessage(sessionId, message) {
++      const rpc = message?.source?.kind === 'user' && !message.source.principal && message.source.rpcId;
++      if (!nonempty(sessionId) || !nonempty(rpc) || !nonempty(message.id) || !Array.isArray(message.content)) return;
++      const hash = digest(message.content);
++      const record = verified.get(message);
++      if (record?.sessionId === sessionId && record.rpcId === rpc && record.messageId === message.id && record.hash === hash) return record.scope;
++      return scope(peekOrigin(sessionId, rpc, message.id, hash));
++    },
++  };
++}
++
++export function captureTickets({ describeInputOrigin, admitInput, admittedOrigin, bindTicket, rememberMediaOrigin }) {
+   const turns = new Map();
+   return (session, event) => {
+     const id = session?.id;
+@@ -61,8 +88,9 @@
+     if (event.type === 'user/message') {
+       if (isContext(d)) return false;
+       const rpc = d.source?.kind === 'user' && !d.source.principal && d.source.rpcId;
+-      const origin = nonempty(rpc) && nonempty(d.id) && Array.isArray(d.content) &&
+-        admittedOrigin(id, rpc, d.id, digest(d.content));
++      const hash = nonempty(rpc) && nonempty(d.id) && Array.isArray(d.content) && digest(d.content);
++      const origin = hash && admittedOrigin(id, rpc, d.id, hash);
++      if (origin) rememberMediaOrigin?.(id, d, hash, origin);
+       if (!origin ||
+           (state.origin && (state.origin.botId !== origin.botId || state.origin.sender !== origin.sender))) {
+         state.mixed = true;
+--- a/plugin-src/host/weixin-ticket-replies/install.mjs
++++ b/plugin-src/host/weixin-ticket-replies/install.mjs
+@@ -1,6 +1,6 @@
+ import { homedir } from 'node:os';
+ import { join } from 'node:path';
+-import { captureTickets } from './capture.mjs';
++import { captureTickets, createMediaOrigins } from './capture.mjs';
+ import { openLedger } from './ledger.mjs';
+ import { createDelivery, readBotReports } from './delivery.mjs';
+ 
+@@ -13,7 +13,10 @@
+     if (recovered) logger.warn?.(`Weixin ticket replies: ${recovered} interrupted deliveries require verification`);
+     const lifecycle = new AbortController();
+     const delivery = createDelivery({ ledger, signal: lifecycle.signal, ...readBotReports(join(home, 'cache', 'bots')), currentOwner, send });
++    const origins = createMediaOrigins(ledger.peekOrigin, ledger.getBinding);
++    ctx.provide?.('botMediaOrigins', Object.freeze({ forMessage: origins.forMessage, forTicket: origins.forTicket }));
+     const capture = captureTickets({
++      rememberMediaOrigin: origins.remember,
+       describeInputOrigin: (id, rpc) => ctx.dshIm.describeInputOrigin(id, rpc),
+       admitInput: ledger.admitInput,
+       admittedOrigin: ledger.admittedOrigin,
+--- a/plugin-src/host/weixin-ticket-replies/ledger.mjs
++++ b/plugin-src/host/weixin-ticket-replies/ledger.mjs
+@@ -87,6 +87,8 @@
+   const consumeOrigin = db.prepare(`DELETE FROM admitted_inputs
+     WHERE session_id = ? AND rpc_id = ? AND message_id = ? AND content_hash = ? AND admitted_at >= ?
+     RETURNING bot_id AS botId, sender`);
++  const peekOrigin = db.prepare(`SELECT bot_id AS botId, sender FROM admitted_inputs
++    WHERE session_id = ? AND rpc_id = ? AND message_id = ? AND content_hash = ? AND admitted_at >= ?`);
+   const prune = db.prepare('DELETE FROM admitted_inputs WHERE admitted_at < ?');
+   const oldestInput = () => Date.now() - 7 * 24 * 60 * 60 * 1000;
+   prune.run(oldestInput());
+@@ -135,6 +137,9 @@
+       // Only keep transient proofs for messages still awaiting a turn. No input text is stored.
+       prune.run(oldestInput());
+       admit.run(sessionId, rpcId, messageId, botId, sender, hash, Date.now());
++    },
++    peekOrigin(sessionId, rpcId, messageId, hash) {
++      return plain(peekOrigin.get(sessionId, rpcId, messageId, hash, oldestInput()));
+     },
+     admittedOrigin(sessionId, rpcId, messageId, hash) {
+       return plain(consumeOrigin.get(sessionId, rpcId, messageId, hash, oldestInput()));

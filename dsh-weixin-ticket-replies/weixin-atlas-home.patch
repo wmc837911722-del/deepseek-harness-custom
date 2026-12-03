@@ -1,0 +1,219 @@
+--- a/src/channels/weixin/weixin-bridge.mjs
++++ b/src/channels/weixin/weixin-bridge.mjs
+@@ -1,3 +1,4 @@
++import { resolveWeixinAtlasHome } from './atlas-home.mjs';
+ import { BusyMessageDispatcher, canAutomaticallySteer } from '../shared/busy-message-dispatcher.mjs';
+ import { SESSION_NAV_HELP_LINES } from '../shared/command-catalog.mjs';
+ import { createDeferredDeliveryCoordinator, deferredOutcomeText } from '../shared/deferred-delivery-coordinator.mjs';
+@@ -939,6 +940,10 @@
+         await this.#state.markSeen(messageId);
+         promptRecorded = true;
+         ({ answer, artifacts = [] } = await askInWorkspaceSession({
++          resolveBotHome: sender === this.#ownerUserId
++            ? () => resolveWeixinAtlasHome({ key, ownerUserId: this.#ownerUserId, harness: this.#harness,
++                state: this.#state, signal: this.#signal })
++            : undefined,
+           onNotice: (notice) => this.#send(sender, notice, contextToken, runId, { stopTyping: false }),
+           deferredDelivery: () => ({ coordinator: this.#deferred, target: { toUserId: sender } }),
+           harness: this.#harness,
+--- a/src/channels/shared/workspace-session.mjs
++++ b/src/channels/shared/workspace-session.mjs
+@@ -102,6 +102,7 @@
+   titleText,
+   sourceGuidance,
+   contextEnhanced = false,
++  resolveBotHome,
+   createOptions,
+   existsOptions,
+   askOptions,
+@@ -118,6 +119,7 @@
+   const renameSignal = createOptions?.signal
+     ?? (typeof askOptions === 'object' ? askOptions?.signal : undefined);
+   const renameOptions = renameSignal ? { signal: renameSignal } : undefined;
++  const resolveManagedSession = async () => (await harness.resolveDsBotSession?.(key)) || await resolveBotHome?.();
+   let unreadableSessionId;
+   while (true) {
+     const diagnostic = { stage: 'session.prepare', submissionState: 'not-submitted' };
+@@ -125,7 +127,7 @@
+     try {
+       const binding = await withSessionBindingLock(state, key, async () => {
+         await awaitPendingConversationSwitch(harness, key);
+-        const dsBotSessionId = await harness.resolveDsBotSession?.(key);
++        const dsBotSessionId = await resolveManagedSession();
+         dsBotSession = Boolean(dsBotSessionId);
+         let sessionId = dsBotSessionId || state.sessionFor(key);
+         diagnostic.sessionId = sessionId;
+@@ -274,11 +276,14 @@
+       };
+     } catch (error) {
+       const failure = messageDiagnosticError(error, diagnostic);
+-      if (dsBotSession && error?.code === 'session-archived'
++      if (dsBotSession && error?.code === 'session-archived' && error.promptAccepted !== true
+         && extractConnectionEvidence(failure).details.submissionState === 'not-submitted') {
+         let freshSessionId = null;
+         for (let attempt = 0; attempt < 6; attempt += 1) {
+-          freshSessionId = await harness.resolveDsBotSession?.(key).catch(() => null);
++          freshSessionId = await withSessionBindingLock(state, key, async () => {
++            await awaitPendingConversationSwitch(harness, key);
++            return resolveManagedSession();
++          }).catch(() => null);
+           if (freshSessionId && freshSessionId !== diagnostic.sessionId) break;
+           await new Promise((resolve) => setTimeout(resolve, 200));
+         }
+--- a/src/channels/weixin/state-store.mjs
++++ b/src/channels/weixin/state-store.mjs
+@@ -1,3 +1,4 @@
++import { appendSessionRing, createEmptySessionRing, ensureSessionRingEntry, sessionRingEntryBySessionId } from '../shared/session-ring.mjs';
+ import { weixinStageError } from './connection-error.mjs';
+ import { deferredStateAccess, normalizeDeferredState } from '../shared/deferred-state.mjs';
+ import { createSessionRingSupport, normalizePendingTitles, normalizeSessionRings } from '../shared/session-ring-support.mjs';
+@@ -97,6 +98,11 @@
+       }
+     }
+   }
++  const atlasHomes = {};
++  for (const [key, record] of Object.entries(value.atlasHomes ?? {})) {
++    if (key.startsWith('p2p:') && record?.sessionId === sessions[key]
++      && nonEmptyString(record?.sessionId) && nonEmptyString(record?.botId)) atlasHomes[key] = record;
++  }
+   const contextTokens = normalizeContextTokens(value.contextTokens);
+   // A file written before the navigation ring existed loads unchanged: the keys
+   // are only added when they hold something.
+@@ -105,6 +111,7 @@
+   return {
+     version: 1,
+     sessions,
++    ...(Object.keys(atlasHomes).length ? { atlasHomes } : {}),
+     ...(value.deferred ? { deferred: normalizeDeferredState(value.deferred) } : {}),
+     seenMessageIds: Array.isArray(value.seenMessageIds)
+       ? value.seenMessageIds.filter((id) => typeof id === 'string').slice(-1_000)
+@@ -121,6 +128,7 @@
+   #path;
+   #state = structuredClone(EMPTY_STATE);
+   #writeQueue = Promise.resolve();
++  #unpersistedAtlasHomes = new Set();
+   #deferred = deferredStateAccess(() => this.#state, () => this.#persist());
+ 
+   constructor(path) {
+@@ -182,18 +190,44 @@
+     return this.#state.sessions[key] ?? null;
+   }
+ 
+-  async setSession(key, sessionId) {
++  atlasHomeFor(key) {
++    const record = this.#state.atlasHomes?.[key];
++    return record && record.sessionId === this.sessionFor(key) ? record.botId : null;
++  }
++
++  async setSession(key, sessionId, { expectedSessionId, atlasBotId, title } = {}) {
++    if (expectedSessionId !== undefined && this.sessionFor(key) !== expectedSessionId) return false;
++    if (atlasBotId) {
++      const rings = this.#state.rings ??= {};
++      const ring = rings[key] ??= createEmptySessionRing();
++      const currentEntry = sessionRingEntryBySessionId(ring, sessionId);
++      if (this.atlasHomeFor(key) === atlasBotId && this.sessionFor(key) === sessionId
++        && currentEntry && ring.visits[ring.visitIndex] === currentEntry.n && !this.#unpersistedAtlasHomes.has(key)) {
++        return true;
++      }
++      const { entry } = ensureSessionRingEntry(ring, sessionId, { title });
++      appendSessionRing(ring, entry.n);
++      (this.#state.atlasHomes ??= {})[key] = { botId: atlasBotId, sessionId };
++      this.#unpersistedAtlasHomes.add(key);
++    } else if (this.#state.atlasHomes) {
++      delete this.#state.atlasHomes[key];
++    }
+     this.#state.sessions[key] = sessionId;
+     await this.#persist();
++    this.#unpersistedAtlasHomes.delete(key);
+   }
+ 
+   async clearSession(key) {
+     delete this.#state.sessions[key];
++    this.#unpersistedAtlasHomes.delete(key);
++    if (this.#state.atlasHomes) delete this.#state.atlasHomes[key];
+     await this.#persist();
+   }
+ 
+   async clearSessions() {
+     this.#state.sessions = {};
++    this.#unpersistedAtlasHomes.clear();
++    delete this.#state.atlasHomes;
+     await this.#persist();
+   }
+ 
+--- a/plugin-src/host/channels/shared/binding-events.mjs
++++ b/plugin-src/host/channels/shared/binding-events.mjs
+@@ -89,10 +89,12 @@
+     const setSession = state.setSession;
+     if (typeof setSession !== 'function') return state;
+ 
+-    state.setSession = async (key, sessionId) => {
++    state.setSession = async (key, sessionId, ...options) => {
+       const previous = previousSession(state, key);
+-      const result = await setSession.call(state, key, sessionId);
++      const result = await setSession.call(state, key, sessionId, ...options);
+       if (result === false) return result;
++      // Refreshing an existing Atlas route only updates its persisted provenance or navigation.
++      if (options[0]?.atlasBotId && (previous === sessionId || previousSession(state, key) !== sessionId)) return result;
+       if (previous !== null && previous !== sessionId) unbind(botId, key, previous);
+       bind(botId, key, sessionId);
+       return result;
+--- /dev/null
++++ b/src/channels/weixin/atlas-home.mjs
+@@ -0,0 +1,56 @@
++import { readFile } from 'node:fs/promises';
++import { homedir } from 'node:os';
++import { isAbsolute, join, resolve } from 'node:path';
++
++async function readJson(path) {
++  try {
++    return JSON.parse(await readFile(path, 'utf8'));
++  } catch (error) {
++    if (error.code === 'ENOENT' || error instanceof SyntaxError) return null;
++    throw error;
++  }
++}
++
++// Called inside the channel's per-conversation binding lock, after native DS Bot
++// bindings have had the first chance to resolve. Never infer membership by title.
++export async function resolveWeixinAtlasHome({
++  state, harness, key, ownerUserId, signal,
++  home = process.env.DSH_HOME || join(homedir(), '.dsh'),
++}) {
++  if (!ownerUserId || key !== `p2p:${ownerUserId}` || typeof state.atlasHomeFor !== 'function') return null;
++  const previous = state.sessionFor(key);
++  const workspace = harness.currentConversationWorkspace?.(key);
++  if (!previous || typeof workspace !== 'string' || !isAbsolute(workspace)) return null;
++  const [roster, topics, registry] = await Promise.all([
++    readJson(join(home, 'cache/bots/bots.json')),
++    readJson(join(home, 'cache/bots/topics.json')),
++    readJson(join(home, 'storages/workspace.json')),
++  ]);
++  signal?.throwIfAborted();
++  if (!Array.isArray(roster?.bots) || !Array.isArray(registry?.global?.archivedSessionIds)) return null;
++  const primaries = roster.bots.filter(bot => bot?.role === 'primary');
++  const bot = primaries[0];
++  if (primaries.length !== 1 || !bot.id || !bot.sessionId) return null;
++  const topic = topics?.bots?.[bot.id];
++  const ownsPrevious = state.atlasHomeFor(key) === bot.id
++    || topic?.current?.sessionId === previous
++    || (Array.isArray(topic?.history) && topic.history.some(item => item?.sessionId === previous));
++  if (!ownsPrevious) return null;
++  if (state.sessionFor(key) !== previous || harness.currentConversationWorkspace(key) !== workspace) {
++    throw Object.assign(new Error('微信会话绑定已变更。'), { code: 'workspace-session-stale' });
++  }
++  const archived = registry.global.archivedSessionIds;
++  const next = bot.sessionId;
++  // Bot store, workspace registry and topic history commit separately during a
++  // rotation. Keep the old binding while the new topic is being published.
++  if (topic?.current?.sessionId !== next || archived.includes(next)) return previous;
++  const spaces = Object.values(registry.tables?.workspaces ?? {});
++  const owners = spaces.filter(space => Array.isArray(space?.sessionIds) && space.sessionIds.includes(next));
++  if (owners.length !== 1 || typeof owners[0].path !== 'string' || !isAbsolute(owners[0].path)
++    || resolve(owners[0].path) !== resolve(workspace)) return null;
++  // A concurrent /new, /go or workspace switch must win. The persisted stamp
++  // only applies to this exact binding, even after Bots trims its 50-topic history.
++  const saved = await state.setSession(key, next, { expectedSessionId: previous, atlasBotId: bot.id, title: bot.name });
++  if (saved === false) throw Object.assign(new Error('微信会话绑定已变更。'), { code: 'workspace-session-stale' });
++  return next;
++}

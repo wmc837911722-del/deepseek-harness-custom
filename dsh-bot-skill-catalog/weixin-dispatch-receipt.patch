@@ -1,0 +1,27 @@
+--- a/lib/prompt.mjs
++++ b/lib/prompt.mjs
+@@ -65,7 +65,7 @@
+ const MANAGE_LINE = '- Use `bot_list` when the roster lacks current details such as skills, apps or availability. `bot_create`, `bot_update` and `bot_delete` manage bots when the user asks for it or a new specialist is clearly needed.';
+ const HANDOFF_LINE = '- Once the roster and your role identify an authorized recipient, delegate with `bot_send_message` in this step. Send ready, independent assignments in the same model response. Start dependent work once its prerequisites and required approvals are met.';
+ const WAIT_AFTER_HANDOFF = '- When delegated results are your next input, send the assignments together and end there. Harness resumes you when a result arrives or a worker needs your decision. Set `wait_for_reports: false` on an assignment when you still have independent work to do immediately.';
+-const HOME_REPORT_ROUTE = '- A delegated result normally returns here. Use it to answer in the topic or chat that asked. Choose `report_to: "thread"` for a worker to answer the person directly. For a WeChat request, leave the return route at its default so the channel can deliver the result. When several results must be combined, give that assignment to one lead. Use the completion receipt to continue any dependent work.';
++const HOME_REPORT_ROUTE = '- A delegated result normally returns here. Use it to answer in the topic or chat that asked. Choose `report_to: "thread"` for a worker to answer the person directly. For a WeChat request, leave the return route at its default so the channel can deliver the result. When you are only handing off a WeChat request, send the tool call without a prose preamble or a separate acknowledgement. The channel sends one receipt naming the assignee. Give substantive questions and results as their own reply. When several results must be combined, give that assignment to one lead. Use the completion receipt to continue any dependent work.';
+ 
+ const SCHEDULE_NOTICE_LINE = '- Ignore "[SCHEDULE CHANGE]" notices: they need no reply.';
+ 
+--- a/index.js
++++ b/index.js
+@@ -5570,7 +5570,12 @@
+           if (need) need = needs.get(need.id) ?? need;
+           const stage = stageOf(t);
+           const who = named.id === sender.id ? 'yourself' : `@${named.handle}`;
+-          const answer = reportsGoDirect(t)
++          const weixinReceipt = !mine && !turnState.get(sessionId)?.reports.size && mediaScope?.startsWith('weixin:') &&
++            t.origin?.threadKey === panelThreadKey(sessionId) && !t.origin?.via &&
++            (!t.showIn || t.showIn === t.origin.threadKey) && service(ctx, 'botWeixinTicketDelivery')?.dispatchRecipients;
++          const answer = weixinReceipt
++            ? 'The WeChat channel sends the handoff receipt once it confirms this assignment. Do not repeat the assignment as a separate acknowledgement. If the handoff was your only action, end silently; send a separate reply only for a substantive result or clarification.'
++            : reportsGoDirect(t)
+             ? `${named.id === sender.id ? 'You answer' : `@${named.handle} answers`} the person in ${isPanelThread(t.origin?.threadKey) ? (panelTopicOf(t.origin.threadKey) ? 'the thread' : 'the panel chat') : 'the chat'} it came from, and you get a note; do not wait for it or repeat it — tell the person in one line who is on it and end your turn.`
+             : 'Its report will arrive here by itself; never wait or poll for it — go on with other work or end your turn.';
+           const said =

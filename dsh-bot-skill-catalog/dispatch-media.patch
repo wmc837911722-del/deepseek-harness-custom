@@ -1,0 +1,490 @@
+diff --git a/index.js b/index.js
+index 3298d87..68feb3f 100644
+--- a/index.js
++++ b/index.js
+@@ -51,6 +51,7 @@ import { describeTiming, dmBody, dmHeader, isNoReply, NO_REPLY, noWaitReason, pe
+ import { MAX_TEAMS, createSettings, normalizeTeamMeta } from './lib/settings.mjs';
+ import { createPriceCatalog, priceOf } from './lib/prices.mjs';
+ import { createLedger, promptTokens, report, ticketUsage, todayByBot, usageRow } from './lib/usage.mjs';
++import { attachmentRefs } from './lib/files.mjs';
+ import { createSlots, createTickets, parkedOf, REPORT_STATUSES, sessionIdOf, stageOf } from './lib/tickets.mjs';
+ import { clampNeedTitle, createNeeds, MAX_AFTER, MAX_DESCRIPTION, NEED_ID_RE, needStatus } from './lib/needs.mjs';
+ import { CARD_REF_RE, createProjects, PROJECT_ID_RE } from './lib/projects.mjs';
+@@ -1389,7 +1390,7 @@ export function apply(ctx, config, deps = {}) {
+    * and (0.10.1) a teammate's message to the router dispatcher. One sent from a task names it, so the
+    * answer goes to that task. Its id (`bots:dm:…`) keeps it a message, not a report on the sender's task.
+    */
+-  async function deliver(sender, target, text, senderSessionId, refs = [], files = []) {
++  async function deliver(sender, target, text, senderSessionId, refs = [], files = [], fileAttachments = []) {
+     const body = String(text ?? '').trim();
+     if (body === '' && !refs.length && !files.length) throw new Error('text must not be empty');
+     if (sender && sender.id === target.id) throw new Error('a bot cannot message itself');
+@@ -1404,6 +1405,7 @@ export function apply(ctx, config, deps = {}) {
+         { type: 'text', text: dmBody(body || wordless(refs), sender, fromTask) },
+         ...fileBlocks(files),
+         ...imageBlocks(refs),
++        ...fileAttachmentBlocks(fileAttachments),
+       ],
+       source: senderSessionId ? { kind: 'agent-message', form: 'relay', senderSessionId } : { kind: 'user' },
+       mode: homeMode(target),
+@@ -1660,7 +1662,8 @@ export function apply(ctx, config, deps = {}) {
+   /** A message's images as content blocks: each image, then a line with their ids (a bot names them to pass them on). */
+   const imageBlocks = (refs) => (refs?.length ? [...refs.map((ref) => ({ type: 'image', attachment: ref })), { type: 'text', text: imageNoteText(refs) }] : []);
+   /** The images a task's assignment carries, as content blocks (those whose reference is still known). */
+-  const ticketImageBlocks = (t) => imageBlocks(idList(t?.images).map((id) => images.get(id)).filter(Boolean));
++  const fileAttachmentBlocks = (refs) => attachmentRefs(refs).map(attachment => ({ type: 'file', attachment }));
++  const ticketMediaBlocks = (t) => [...imageBlocks(idList(t?.images).map(id => images.get(id)).filter(Boolean)), ...fileAttachmentBlocks(t?.fileAttachments)];
+   /** What a logged message or a task keeps of its images: their ids. */
+   const imageIdsOf = (refs) => (refs?.length ? { images: refs.map((r) => r.attachmentId) } : {});
+   /** The images of a logged message or a task, as the panel shows them (those whose reference is still known). */
+@@ -2671,7 +2674,7 @@ export function apply(ctx, config, deps = {}) {
+         return false;
+       }
+       const started = tickets.start(t.id, { sessionId: agent.session.id });
+-      await sendTo(agent, { content: [{ type: 'text', text: assignmentText(started, cardCtx()) }, ...fileBlocks(started.files), ...ticketImageBlocks(started)], source: sourceFrom(started.requester), mode: 'steer', key: `assign:${t.id}` });
++      await sendTo(agent, { content: [{ type: 'text', text: assignmentText(started, cardCtx()) }, ...fileBlocks(started.files), ...ticketMediaBlocks(started)], source: sourceFrom(started.requester), mode: 'steer', key: `assign:${t.id}` });
+       return true;
+     } catch (error) {
+       const reason = String(error?.message ?? error);
+@@ -2790,11 +2793,11 @@ export function apply(ctx, config, deps = {}) {
+   }
+ 
+   /** A notice for the requester's Session (steered; `inject` for one that need not wake it). */
+-  async function notifyRequester(t, text, { key, mode = 'steer' } = {}) {
++  async function notifyRequester(t, text, { key, mode = 'steer', blocks = [] } = {}) {
+     try {
+       const agent = await requesterAgent(t);
+-      if (!agent) return false;
+-      await sendTo(agent, { content: [{ type: 'text', text }], source: { kind: 'agent-message', form: 'relay', ...(t.sessionId ? { senderSessionId: t.sessionId } : {}) }, mode, key });
++      if (!agent || (blocks.length && agent.session.id !== t.requester.sessionId)) return false;
++      await sendTo(agent, { content: [{ type: 'text', text }, ...blocks], source: { kind: 'agent-message', form: 'relay', ...(t.sessionId ? { senderSessionId: t.sessionId } : {}) }, mode, key });
+       return true;
+     } catch (error) {
+       ctx.logger?.warn?.(`bots: a notice about task ${t.id} did not reach its requester: ${error?.message ?? error}`);
+@@ -2843,7 +2846,7 @@ export function apply(ctx, config, deps = {}) {
+    * take the extra one); until then it waits on the ticket. A message whose `key` was delivered (or
+    * parked) already changes nothing: a replay after a restart neither reopens nor wakes the ticket.
+    */
+-  async function appendToTicket(t, text, { sender = null, senderSessionId = '', human = false, force = false, header = '', context = '', chat = null, key = '', logged = false, images: refs = [], files = [] } = {}) {
++  async function appendToTicket(t, text, { sender = null, senderSessionId = '', human = false, force = false, header = '', context = '', chat = null, key = '', logged = false, images: refs = [], files = [], fileAttachments = [] } = {}) {
+     const body = String(text ?? '').trim();
+     if (body === '' && !refs.length && !files.length) throw new Error('text must not be empty');
+     if (t.archivedAt) throw new Error(`task ${t.id} is archived; open a new task instead`);
+@@ -2878,6 +2881,7 @@ export function apply(ctx, config, deps = {}) {
+       const more = refs.length ? { images: idList([...(cur.images ?? []), ...refs.map((r) => r.attachmentId)]).slice(-MAX_MESSAGE_IMAGES) } : {};
+       // So do the files it references.
+       if (files.length) more.files = fileRefs([...(cur.files ?? []), ...files]);
++      if (fileAttachments.length) more.fileAttachments = attachmentRefs([...(cur.fileAttachments ?? []), ...fileAttachments]);
+       cur = tickets.patch(cur.id, { text: `${cur.text}\n\n--- Added by ${who} ---\n${body || wordless(refs)}${context ? `\n\n${context}` : ''}`, ...more }) ?? cur;
+       void pump();
+       return cur;
+@@ -2900,6 +2904,7 @@ export function apply(ctx, config, deps = {}) {
+             : []),
+       ...fileBlocks(files),
+       ...imageBlocks(refs),
++      ...fileAttachmentBlocks(fileAttachments),
+     ];
+     // A person's follow-up may take the extra slot (new work cannot crowd it out); a bot's may not.
+     await toTicket(cur, { content, source: sender && senderSessionId ? { kind: 'agent-message', form: 'relay', senderSessionId } : { kind: 'user' }, key: key || `msg:${cur.id}:${randomUUID()}`, human: human && !sender });
+@@ -2921,7 +2926,7 @@ export function apply(ctx, config, deps = {}) {
+    * once the ticket exists and before it starts (the dispatcher counts it toward a need there, which
+    * may file it under a project).
+    */
+-  async function openTicket(sender, target, text, senderSessionId, { title, thread: chosen, relay = false, projectId = '', onCreate = null, images: refs = [], files = [] } = {}) {
++  async function openTicket(sender, target, text, senderSessionId, { title, thread: chosen, relay = false, projectId = '', onCreate = null, images: refs = [], files = [], fileAttachments = [], mediaScope } = {}) {
+     const body = String(text ?? '').trim();
+     if (body === '') throw new Error('text must not be empty');
+     // The dispatcher only hands out (Bots 0.10; 0.9 let it hand work to itself): the work goes to a teammate.
+@@ -2949,6 +2954,8 @@ export function apply(ctx, config, deps = {}) {
+       projectId: parent?.projectId || projectId,
+       images: refs.map((r) => r.attachmentId),
+       files,
++      fileAttachments,
++      mediaScope: parent?.mediaScope || mediaScope,
+     });
+     store.log({ from: sender.id, to: target.id, text: body, kind: 'dm', ticket: t.id, ...topicFieldsOf(t), ...imageIdsOf(refs), ...filesOf(files) });
+     if (onCreate) {
+@@ -2968,7 +2975,7 @@ export function apply(ctx, config, deps = {}) {
+   }
+ 
+   /** A worker reports on its ticket. `progress` is only recorded; the rest reach the requester. */
+-  async function reportTicket(t, status, text) {
++  async function reportTicket(t, status, text, media) {
+     if (!REPORT_STATUSES.includes(status)) throw new Error('a report to whoever asked needs a status: progress, done, blocked or question');
+     const body = String(text ?? '').trim();
+     if (body === '') throw new Error('text must not be empty');
+@@ -2977,7 +2984,9 @@ export function apply(ctx, config, deps = {}) {
+     // A person wrote to the task while it worked, and the worker has not read it yet (Bots 0.14): its
+     // `done` is passed on, but the task stays open for that message, so the answer to it reaches them too.
+     const waits = status === 'done' && wasOpen && personWaits(t);
+-    const next = tickets.addReport(t.id, { status, text: body }, { keepOpen: waits });
++    const kept = media ? { ...imageIdsOf(media.images), ...filesOf(media.files),
++      ...(media.fileAttachments.length ? { fileAttachments: media.fileAttachments } : {}) } : {};
++    const next = tickets.addReport(t.id, { status, text: body, ...kept }, { keepOpen: waits });
+     const index = next.reports.length - 1;
+     const report = next.reports[index];
+     let relayed = false;
+@@ -2998,7 +3007,8 @@ export function apply(ctx, config, deps = {}) {
+       if (next.requester?.kind === 'session') {
+         // The requester's turn takes this ticket's origin Thread as an input when the relay arrives in it
+         // (its `user/message`, see RELAY_KINDS below), not here: a turn ending in between would lose it.
+-        relayed = await notifyRequester(next, reportRelayText(next, report, cardCtx()), { key: `report:${next.id}:${index}:${report.at}` });
++        const blocks = media ? [...imageBlocks(media.images), ...fileBlocks(media.files), ...fileAttachmentBlocks(media.fileAttachments)] : [];
++        relayed = await notifyRequester(next, reportRelayText(next, report, cardCtx()), { key: `report:${next.id}:${index}:${report.at}`, blocks });
+       }
+     }
+     if (status === 'done' && wasOpen && !waits) ticketEnded(next);
+@@ -3297,9 +3307,9 @@ export function apply(ctx, config, deps = {}) {
+         // own id keeps one still in the inbox from doubling.
+         const neverTook = Array.isArray(events) && events.length < HISTORY_TAIL && !events.some((e) => e?.type === 'user/message');
+         if (info.created) {
+-          await sendTo(agent, { content: [{ type: 'text', text: `${recoveryNoteText(cur)}\n\n${assignmentText(cur, cardCtx())}` }, ...fileBlocks(cur.files), ...ticketImageBlocks(cur)], source: sourceFrom(cur.requester), mode: 'steer', key: `recover:${cur.id}:new` });
++          await sendTo(agent, { content: [{ type: 'text', text: `${recoveryNoteText(cur)}\n\n${assignmentText(cur, cardCtx())}` }, ...fileBlocks(cur.files), ...ticketMediaBlocks(cur)], source: sourceFrom(cur.requester), mode: 'steer', key: `recover:${cur.id}:new` });
+         } else if (neverTook) {
+-          await sendTo(agent, { content: [{ type: 'text', text: assignmentText(cur, cardCtx()) }, ...fileBlocks(cur.files), ...ticketImageBlocks(cur)], source: sourceFrom(cur.requester), mode: 'steer', key: `assign:${cur.id}` });
++          await sendTo(agent, { content: [{ type: 'text', text: assignmentText(cur, cardCtx()) }, ...fileBlocks(cur.files), ...ticketMediaBlocks(cur)], source: sourceFrom(cur.requester), mode: 'steer', key: `assign:${cur.id}` });
+         } else if (interrupted !== null || pending) {
+           const mark = interrupted !== null ? `t${interrupted}` : `p${lastEnd}`;
+           await sendTo(agent, { content: [{ type: 'text', text: recoveryNoteText(cur) }], source: sourceFrom(cur.requester), mode: 'steer', key: `recover:${cur.id}:${mark}` });
+@@ -3537,6 +3547,82 @@ export function apply(ctx, config, deps = {}) {
+    * with bot_send_message (`ticket`), and `acted`, any other bot_send_message (a new task, say).
+    */
+   const turnState = new Map();
++  // A router may steer several conversations into one model turn. Scope each source's
++  // media separately; the underlying attachment store is global and is not an access list.
++  const turnMedia = new Map();
++  function rememberMedia(sid, thread, message, seen, files = []) {
++    const origins = turnMedia.get(sid) ?? new Map();
++    const part = origins.get(thread) ?? { images: [], files: [], fileAttachments: [], inputs: new Set() };
++    part.inputs.add(message.id);
++    part.images = idList([...part.images, ...seen.map(ref => ref.attachmentId)]).slice(-MAX_MESSAGE_IMAGES);
++    part.files = fileRefs([...part.files, ...files]);
++    part.fileAttachments = attachmentRefs([...part.fileAttachments, ...message.content.filter(b => b.type === 'file').map(b => b.attachment)]);
++    origins.set(thread, part);
++    turnMedia.set(sid, origins);
++  }
++  function mediaForCall(sessionId, sender, mine, args, chosen, targetTicket, exec) {
++    const origins = turnMedia.get(sessionId);
++    const homeKey = homeThreadOf(sessionId);
++    const hint = chosen === 'panel' ? homeKey : chosen;
++    const ticketKey = !mine && targetTicket ? targetTicket.mediaScope || service(ctx, 'botMediaOrigins')?.forTicket?.(targetTicket.id) || targetTicket.origin?.threadKey : undefined;
++    const route = mine ? sessionId : hint && origins?.has(hint) ? hint : ticketKey && origins?.has(ticketKey)
++      ? ticketKey : origins?.size === 1 ? origins.keys().next().value : hint || ticketKey || homeKey;
++    const current = origins?.get(route);
++    const hasMedia = part => part.images.length || part.files.length || part.fileAttachments.length;
++    if (origins?.size > 1 && [...origins.values()].some(hasMedia) && (!current || !(mine || hint || ticketKey))) {
++      throw new Error('Attachments came from separate conversations. Choose the source thread; send separate requests for unaddressable inputs.');
++    }
++    if (current && hasMedia(current) && !mine && ((hint && hint !== route && !(hint === homeKey && origins.size === 1)) ||
++        (ticketKey && ticketKey !== route))) {
++      throw new Error('These attachments came from another conversation. Add them from the task’s own source.');
++    }
++    const scoped = current ?? { images: [], files: [], fileAttachments: [] };
++    if (scoped.inputs?.size > 1 && ((scoped.images.length && args.images == null) ||
++        ((scoped.files.length || scoped.fileAttachments.length) && args.files == null))) {
++      throw new Error('Multiple messages share this turn and at least one carries attachments. Select the image IDs in images and the file IDs or filenames in files for this recipient; [] sends none of that type.');
++    }
++    let ids = scoped.images;
++    if (args.images != null) {
++      ids = idList(args.images);
++      if (ids.some(id => !scoped.images.includes(id))) {
++        const allowed = new Set(scoped.images);
++        if (mine || !sender) {
++          for (const id of mine?.images ?? []) allowed.add(id);
++          const session = agents()?.get?.(sessionId)?.session ?? exec?.agent?.session;
++          if (session?.id === sessionId) for (const e of session.snapshotEvents?.() ?? []) {
++            if (e.type === 'user/message' && (mine || !e.data?.source?.rpcId)) for (const ref of refsInContent(e.data?.content)) allowed.add(ref.attachmentId);
++          }
++        } else {
++          for (const m of store.messages({ bot: sender.id, limit: 2000, roots: false })) {
++            if (m.to === sender.id && !m.ticket && (m.mediaScope || m.thread) === route) for (const id of m.images ?? []) allowed.add(id);
++          }
++        }
++        if (ids.some(id => !allowed.has(id))) throw new Error('Choose images received in the selected conversation or task.');
++      }
++    }
++    let { files, fileAttachments } = scoped;
++    if (args.files != null) {
++      if (!Array.isArray(args.files)) throw new Error('files must be an array');
++      if (mine && args.files.length) {
++        // Explicit selectors may refer back to a file actually delivered to this task.
++        const session = agents()?.get?.(sessionId)?.session ?? exec?.agent?.session;
++        const received = session?.id === sessionId ? (session.snapshotEvents?.() ?? []).flatMap(e =>
++          e.type === 'user/message' ? (e.data.content ?? []).filter(b => b.type === 'file').map(b => b.attachment) : []) : [];
++        fileAttachments = attachmentRefs([...(mine.fileAttachments ?? []), ...received, ...fileAttachments]);
++        files = fileRefs([...(mine.files ?? []), ...files]);
++      }
++      const candidates = [...files, ...fileAttachments];
++      const selected = new Set();
++      for (const selector of args.files) {
++        const matches = candidates.filter(f => [f.attachmentId, f.path, f.name].some(v => v && v === selector));
++        if (matches.length !== 1) throw new Error('Choose a unique file ID, received filename or referenced path from this input.');
++        selected.add(matches[0]);
++      }
++      files = files.filter(f => selected.has(f));
++      fileAttachments = fileAttachments.filter(f => selected.has(f));
++    }
++    return { images: imageRefs(ids), files, fileAttachments, mediaScope: route };
++  }
+   /**
+    * Closing words that reach no one: the turn's only inputs were reports, and all the bot did about
+    * them was answer those tasks. Anything more (a person in the turn, a new task) and its text is a
+@@ -3604,6 +3690,7 @@ export function apply(ctx, config, deps = {}) {
+     trigger.delete(sessionId);
+     answered.delete(sessionId);
+     turnState.delete(sessionId);
++    turnMedia.delete(sessionId);
+     activity.clear(sessionId);
+     heldNotes.delete(sessionId);
+   }
+@@ -3624,6 +3711,7 @@ export function apply(ctx, config, deps = {}) {
+   /** sessionId → the seq of its latest event: where a tool's chat message was said, as an anchor. */
+   const lastSeq = new Map();
+   ctx.on('session/event', (session, event) => {
++    if (event?.type === 'turn/end') turnMedia.delete(session?.id);
+     if (Number.isSafeInteger(event?.seq) && session?.id) lastSeq.set(session.id, event.seq);
+     // A thread's Session starts with its source's events; should Harness ever report them, they were logged already.
+     const forkedFrom = session?.id ? discussions.bySession(session.id)?.source : undefined;
+@@ -3647,7 +3735,11 @@ export function apply(ctx, config, deps = {}) {
+           kind = event.data?.source?.kind;
+           trigger.set(session.id, kind);
+           // Its images can be passed on by id (Bots 0.17).
+-          images.remember(refsInContent(event.data?.content));
++          const seen = images.remember(refsInContent(event.data?.content));
++          if (TASK_KINDS.has(kind) && !/^bots:(?:shown|report|stalled|remind|failed|ended):/.test(event.data.id)) {
++            const assigned = /^bots:(?:assign|recover|retry):/.test(event.data.id);
++            rememberMedia(session.id, session.id, event.data, seen, assigned ? ticket.files : []);
++          }
+         } else if (event.type === 'turn/end') {
+           channels.noteTurnEnd(session.id);
+           // A turn that went through ends a run of temporary errors.
+@@ -3676,7 +3768,6 @@ export function apply(ctx, config, deps = {}) {
+           st.acted = false;
+           // The images that came with this turn's messages (Bots 0.17): the work it hands out carries them.
+           const seen = images.remember(refsInContent(event.data?.content));
+-          if (seen.length && !isReport) st.images = idList([...(st.images ?? []), ...seen.map((r) => r.attachmentId)]).slice(-MAX_MESSAGE_IMAGES);
+           turnState.set(session.id, st);
+           // The router's list of open needs before a chat message is context, not what the person said.
+           let said = kind === 'user' ? withoutNeedsLine(textOf(event.data.content)) : textOf(event.data.content);
+@@ -3685,7 +3776,6 @@ export function apply(ctx, config, deps = {}) {
+           const typed = panelId ? store.message(panelId) : undefined;
+           if (typed) said = typedText = typed.text;
+           // The files it references: the work this turn hands out carries them, as it does the images.
+-          if (typed?.files?.length) st.files = fileRefs([...(st.files ?? []), ...typed.files]);
+           // Where it sits in the conversation, so a reply to it can fork there (Bots 0.10); again at the turn's end.
+           const home = bot.sessionId === session.id;
+           if (typed && home) {
+@@ -3714,7 +3804,12 @@ export function apply(ctx, config, deps = {}) {
+             // The answer quotes the message that started the task, not whatever was said there last.
+             channels.noteInput(session.id, { threadKey: key, origin: { ...(t.origin?.who ? { who: t.origin.who } : {}), ...(th?.label ? { label: th.label } : {}), ...(t.origin?.replyTo ? { replyTo: t.origin.replyTo } : {}) }, ticket: t.id });
+           }
+-          const thread = via ? via.threadKey : homeThreadOf(session.id);
++          const thread = via?.threadKey ?? typed?.thread ?? homeThreadOf(session.id);
++          const rpc = !via && !typed && kind === 'user' && event.data.source?.rpcId;
++          const scope = rpc ? service(ctx, 'botMediaOrigins')?.forMessage(session.id, event.data) || 'rpc:' + id : thread;
++          if (TASK_KINDS.has(kind) && !isReport) {
++            rememberMedia(session.id, scope, event.data, seen, typed?.files);
++          }
+           // The cards the person names, so the dispatcher may start one in To do they name (Bots 0.13).
+           const refsOf = (text) => {
+             const named = cardsNamed(text).map((n) => n.id);
+@@ -3732,7 +3827,7 @@ export function apply(ctx, config, deps = {}) {
+             // A GitHub issue filed as a card (Bots 0.14): the chat links the card, and the dispatcher's work counts toward it.
+             const issueCard = issueDeliveries.get(id);
+             issueDeliveries.delete(id);
+-            const logged = store.log(via ? { from: 'user', to: bot.id, text: via.body, kind: 'user', via: via.kind, who: via.who, ...(thread ? { thread } : {}), ...(issueCard ? { need: issueCard } : {}), ...imageIdsOf(seen) } : { from: 'user', to: bot.id, text: said, kind: 'user', ...(thread ? { thread } : {}), ...(topic ? { topic } : {}) });
++            const logged = store.log(via ? { from: 'user', to: bot.id, text: via.body, kind: 'user', via: via.kind, who: via.who, ...(thread ? { thread } : {}), ...(issueCard ? { need: issueCard } : {}), ...imageIdsOf(seen) } : { from: 'user', to: bot.id, text: said, kind: 'user', ...(scope !== thread ? { mediaScope: scope } : {}), ...imageIdsOf(seen), ...(thread ? { thread } : {}), ...(topic ? { topic } : {}) });
+             asked(logged);
+             if (home) {
+               const refs = [messageRef(logged.id)];
+@@ -4792,8 +4887,8 @@ export function apply(ctx, config, deps = {}) {
+         '- To add to an open task you asked for (an answer to its question, a change, a message of the person\'s that continues it): `ticket` (its id) and `text`.',
+         '- In a task conversation, to report to whoever asked: leave out `to`, give `text` and a `status` (progress, done, blocked, question).',
+         '- The dispatcher names the person\'s request a task serves with `need`: a short restatement for a new request, or the id of a need already open; and, for a new request that belongs to one of the projects, that project with `project`.',
+-        '- Images: a new task or message carries the images that came with this turn (or with the task this conversation works on) by itself. To send other images you were sent, or only some, name their ids in `images`; `images: []` sends none.',
+-        '- Files: the files the person referenced in this turn (or that came with the task this conversation works on) go along with a new task or message by themselves, as full paths.',
++        '- Images: new tasks and follow-ups automatically carry images from the selected conversation in this turn. To send other images you were sent, or only some, name their ids in `images`; `images: []` sends none.',
++        '- Files: the files the person referenced in this turn, including original file attachments, go along with a new task or message by themselves, as full paths.',
+       ].join('\n'),
+       parameters: {
+         to: { type: 'string', description: '@handle (or id / name) of the bot. Leave it out to report on your own task.' },
+@@ -4805,7 +4900,8 @@ export function apply(ctx, config, deps = {}) {
+         report_to: { type: 'string', enum: ['thread', 'me'], description: 'For a new task: "thread" (default) — its bot answers the person in the topic or chat the request came from; "me" — its reports come back to you.' },
+         need: { type: 'string', description: 'Dispatcher only: the person\'s request this task serves. For a new request, restate it for the person in one short line in their language, saying what they get (not who does it); tasks for the same request pass the same line or the need id the first call returned. For more work on an open need ("Open needs: …"), its id (n…) or its card (OPC-12).' },
+         project: { type: 'string', description: 'Dispatcher only: the key of the project a new request belongs to (as "## Projects" lists them, e.g. OPC). Its tasks then work in the project\'s folder. Leave it out when no project clearly fits.' },
+-        images: { type: 'array', items: { type: 'string' }, description: 'Ids of images you were sent (as the line after them names them) that the other bot should see. Left out: the images of this turn go along by themselves. [] sends none. Not for reports.' },
++        files: { type: 'array', items: { type: 'string' }, description: 'Files received with this input to share with this recipient, by exact file ID, unique filename, or a referenced path. Omit for all files of a single input; [] sends none. For a report returning to the requesting bot, only explicitly selected attachments are sent.' },
++        images: { type: 'array', items: { type: 'string' }, description: 'Ids of images you were sent (as the line after them names them) that the other bot should see. Left out: the images of this turn go along by themselves. [] sends none. For a report returning to the requesting bot, only explicitly selected attachments are sent.' },
+       },
+       output: { schema: anyValue, render: (_a, v) => text(v.text), presentationMeta: (_a, v) => lossless({ to: v.to, from: v.from, ...(v.ticket ? { ticket: v.ticket } : {}) }) },
+       isConcurrencySafe: () => true,
+@@ -4823,7 +4919,13 @@ export function apply(ctx, config, deps = {}) {
+           const isReport = wantTicket ? wantTicket === mine.id : !named || (named.id === requesterBot && named.id !== sender.id);
+           if (isReport) {
+             if (!status) throw new Error(`a report on task ${mine.id} needs a status: progress (an update), done (with the result), blocked or question`);
+-            const { ticket, relayed, unread, parent, shown, waits } = await reportTicket(mine, status, args.text);
++            let media;
++            if (args.images?.length || args.files?.length) {
++              if (reportsGoDirect(mine) || mine.requester?.kind !== 'session' || status === 'progress')
++                throw new Error('Attach selected media only to a report sent to the original requesting bot. To return a file to a person use that channel’s explicit file-return action.');
++              media = mediaForCall(sessionId, sender, mine, { ...args, images: args.images ?? [], files: args.files ?? [] }, '', null, exec);
++            }
++            const { ticket, relayed, unread, parent, shown, waits } = await reportTicket(mine, status, args.text, media);
+             const to = requesterBot ? store.get(requesterBot) : null;
+             const said =
+               waits
+@@ -4842,10 +4944,7 @@ export function apply(ctx, config, deps = {}) {
+ 
+         const chosen = typeof args.thread === 'string' && args.thread.trim() !== '' ? threadRef(args.thread, sessionId) : '';
+         // The images it carries (Bots 0.17): those named, else the ones that came with this turn (or with this task).
+-        const namedImages = args.images !== undefined && args.images !== null;
+-        const ownImages = namedImages ? imageRefs(args.images) : idList(mine ? mine.images : turnState.get(sessionId)?.images).map((id) => images.get(id)).filter(Boolean);
+-        // The files the person referenced go along the same way: this turn's, or this task's.
+-        const ownFiles = fileRefs(mine ? mine.files : turnState.get(sessionId)?.files);
++        const { images: ownImages, files: ownFiles, fileAttachments, mediaScope } = mediaForCall(sessionId, sender, mine, args, chosen, wantTicket && tickets.get(wantTicket), exec);
+         const carries = (refs, files = []) => {
+           const parts = [refs.length ? (refs.length === 1 ? 'an image' : `${refs.length} images`) : '', files.length ? (files.length === 1 ? 'a file reference' : `${files.length} file references`) : ''].filter(Boolean);
+           return parts.length ? ` It carries ${parts.join(' and ')}.` : '';
+@@ -4896,11 +4995,10 @@ export function apply(ctx, config, deps = {}) {
+           if (named && named.id !== t.botId) throw new Error(`task ${t.id} belongs to ${handleOf(t.botId)}, not @${named.handle}; leave out "to" or name its bot`);
+           if (!mayAppend(t, sender, sessionId)) throw new Error(`task ${t.id} was not asked for from this conversation; message its bot with a new task instead`);
+           if (!needOfTicket(t)) checkCardTurn();
+-          // A task has the images it was given already; from its own conversation, only those named go along.
+-          const added = (namedImages || !mine ? ownImages : []).filter((r) => !(t.images ?? []).includes(r.attachmentId));
+-          // Nor does it get again the file references it has.
+-          const addedFiles = (mine ? [] : ownFiles).filter((f) => !(t.files ?? []).some((x) => x.path === f.path));
+-          let next = await appendToTicket(t, args.text, { sender: sender ?? null, senderSessionId: sessionId, images: added, files: addedFiles });
++          // A follow-up carries its actual current inputs, even if the child saw an older assignment.
++          const added = ownImages;
++          const addedFiles = ownFiles;
++          let next = await appendToTicket(t, args.text, { sender: sender ?? null, senderSessionId: sessionId, images: added, files: addedFiles, fileAttachments });
+           // Carried on from a thread (Bots 0.10): the task follows the thread, and its reports show there.
+           const here = !mine ? discussions.bySession(sessionId) : undefined;
+           if (here && reportsGoDirect(next) && (next.showIn ?? next.origin?.threadKey) !== here.key) {
+@@ -4920,7 +5018,7 @@ export function apply(ctx, config, deps = {}) {
+         // A teammate's message to the router dispatcher (0.10.1): no task for it (it does no work itself),
+         // the text goes into its own conversation, where its router limits hold and it routes it.
+         if (sender && named.id !== sender.id && isRouter(named)) {
+-          await deliver(sender, named, args.text, sessionId, ownImages, ownFiles);
++          await deliver(sender, named, args.text, sessionId, ownImages, ownFiles, fileAttachments);
+           return {
+             ok: true,
+             text: `Delivered to @${named.handle}, the dispatcher, in its own conversation:${carries(ownImages, ownFiles)} it does no work itself, so this opens no task. It tells the person what they should know; if it answers you, the answer ${mine ? 'arrives here' : 'reaches you'} by itself (do not wait for it). Work you need done goes to the teammate who does it.`,
+@@ -4950,7 +5048,7 @@ export function apply(ctx, config, deps = {}) {
+             const pid = need?.projectId ?? projectArg?.id;
+             if (pid && made.projectId !== pid) tickets.patch(made.id, { projectId: pid });
+           };
+-          const t = await openTicket(sender, named, args.text, sessionId, { title: args.title, thread: chosen, relay, projectId: projectArg?.id ?? '', onCreate, images: ownImages, files: ownFiles });
++          const t = await openTicket(sender, named, args.text, sessionId, { title: args.title, thread: chosen, relay, projectId: projectArg?.id ?? '', onCreate, images: ownImages, files: ownFiles, fileAttachments, mediaScope });
+           if (need) need = needs.get(need.id) ?? need;
+           const stage = stageOf(t);
+           const who = named.id === sender.id ? 'yourself' : `@${named.handle}`;
+@@ -4965,7 +5063,7 @@ export function apply(ctx, config, deps = {}) {
+         }
+         // Into the other bot's home: the user, from a conversation that belongs to no bot.
+         if (chosen) throw new Error('`thread` is for opening a task; this message goes to the bot\'s own conversation, so leave it out');
+-        await deliver(sender ?? null, named, args.text, sessionId, ownImages, ownFiles);
++        await deliver(sender ?? null, named, args.text, sessionId, ownImages, ownFiles, fileAttachments);
+         return { ok: true, text: `Delivered to @${named.handle}.${carries(ownImages, ownFiles)} Its answer will arrive as a new message; continue with other work or end your turn.`, to: face(named), from: face(sender) };
+       },
+     }),
+diff --git a/lib/files.mjs b/lib/files.mjs
+index 59d43e8..f8b39db 100644
+--- a/lib/files.mjs
++++ b/lib/files.mjs
+@@ -189,3 +189,15 @@ export function fileNoteText(refs, { gone = (ref) => !existsSync(ref.path) } = {
+   const one = refs.length === 1;
+   return `[${one ? 'File referenced' : `${refs.length} files referenced`}: ${list}. The person points you to ${one ? 'this file' : 'these files'} on this computer: read ${one ? 'it' : 'them'} at ${one ? 'this full path' : 'these full paths'} (your working folder may be another one). A task or message you send a teammate from here carries ${one ? 'the reference' : 'the references'} by itself.]`;
+ }
++
++/** Native user-file references stay opaque. Only the receiving Harness resolves the saved file. */
++export function attachmentRefs(list) {
++  const refs = new Map();
++  for (const ref of Array.isArray(list) ? list : []) {
++    if (!ref || typeof ref.attachmentId !== 'string' || !/^[a-zA-Z0-9_.:-]{6,160}$/.test(ref.attachmentId) ||
++        typeof ref.name !== 'string' || !ref.name || /[\/\\\0]/.test(ref.name) ||
++        !Number.isSafeInteger(ref.bytes) || ref.bytes < 0) continue;
++    refs.set(ref.attachmentId, { attachmentId: ref.attachmentId, name: ref.name, bytes: ref.bytes });
++  }
++  return [...refs.values()];
++}
+diff --git a/lib/tickets.mjs b/lib/tickets.mjs
+index 4e33fa2..7d1bf86 100644
+--- a/lib/tickets.mjs
++++ b/lib/tickets.mjs
+@@ -44,7 +44,7 @@
+ import { randomInt } from 'node:crypto';
+ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+ import { join } from 'node:path';
+-import { fileRefs } from './files.mjs';
++import { attachmentRefs, fileRefs } from './files.mjs';
+ 
+ export const STAGES = ['failed', 'question', 'stalled', 'queued', 'working', 'done', 'stopped'];
+ export const REPORT_STATUSES = ['progress', 'done', 'blocked', 'question'];
+@@ -210,9 +210,16 @@ function normalizeOrigin(o) {
+   return out;
+ }
+ 
++function reportMedia(value) {
++  const images = imageIds(value.images);
++  const files = fileRefs(value.files);
++  const saved = attachmentRefs(value.fileAttachments);
++  return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}), ...(saved.length ? { fileAttachments: saved } : {}) };
++}
++
+ function normalizeReport(r) {
+   if (!r || !REPORT_STATUSES.includes(r.status)) return null;
+-  return { at: time(r.at), status: r.status, text: str(r.text, MAX_REPORT) };
++  return { at: time(r.at), status: r.status, text: str(r.text, MAX_REPORT), ...reportMedia(r) };
+ }
+ 
+ const OPTIONAL_TIMES = ['startedAt', 'lastEventAt', 'lastHumanAt', 'lastRequesterAt', 'nudgedAt', 'stalledAt', 'archivedAt'];
+@@ -239,6 +246,9 @@ function normalizeTicket(raw) {
+   const imgs = imageIds(raw.images);
+   if (imgs.length) t.images = imgs;
+   else delete t.images;
++  const saved = attachmentRefs(raw.fileAttachments);
++  if (saved.length) t.fileAttachments = saved;
++  else delete t.fileAttachments;
+   const files = fileRefs(raw.files);
+   if (files.length) t.files = files;
+   else delete t.files;
+@@ -438,12 +448,13 @@ export function createTickets(dir, { now = Date.now } = {}) {
+      * `files`: the workspace files its assignment references (`{path, name}` each, lib/files.mjs).
+      * @param {{title?: string, text: string, botId: string, requester?: object, parentId?: string, origin?: {threadKey?: string, via?: string, who?: string, replyTo?: string, said?: string, context?: string, ids?: {chat?: string, message?: string, root?: string}}, threads?: Array<string|{key: string}>, relay?: boolean, projectId?: string, board?: boolean, images?: string[], files?: Array<{path: string, name?: string}>}} input
+      */
+-    create({ title, text, botId, requester, parentId, origin, threads = [], relay = false, projectId = '', board = false, images = [], files = [] } = {}) {
++    create({ title, text, botId, requester, parentId, origin, threads = [], relay = false, projectId = '', board = false, images = [], files = [], fileAttachments = [], mediaScope } = {}) {
+       load();
+       if (typeof botId !== 'string' || botId === '') throw new Error('a ticket needs the bot that does the work');
+       const body = str(text);
+       const imgs = imageIds(images);
+       const refs = fileRefs(files);
++      const saved = attachmentRefs(fileAttachments);
+       const name = clampTitle(title) || titleFrom(body) || (imgs.length ? 'Images' : '');
+       if (name === '') throw new Error('a ticket needs a title or text');
+       let id = newTicketId();
+@@ -467,6 +478,8 @@ export function createTickets(dir, { now = Date.now } = {}) {
+         ...(board ? { board: true } : {}),
+         ...(imgs.length ? { images: imgs } : {}),
+         ...(refs.length ? { files: refs } : {}),
++        ...(saved.length ? { fileAttachments: saved } : {}),
++        ...(typeof mediaScope === 'string' && mediaScope ? { mediaScope } : {}),
+         createdAt: at,
+         updatedAt: at,
+         retries: 0,
+@@ -577,12 +590,12 @@ export function createTickets(dir, { now = Date.now } = {}) {
+      * @param {{status: 'progress'|'done'|'blocked'|'question', text?: string}} report
+      * @param {{keepOpen?: boolean}} [options]
+      */
+-    addReport(id, { status, text } = {}, { keepOpen = false } = {}) {
++    addReport(id, { status, text, ...media } = {}, { keepOpen = false } = {}) {
+       if (!REPORT_STATUSES.includes(status)) throw new Error(`a report status is one of ${REPORT_STATUSES.join(', ')}`);
+       const t = find(id);
+       if (!t) return undefined;
+       const at = now();
+-      t.reports = [...t.reports, { at, status, text: str(text, MAX_REPORT) }].slice(-KEEP_REPORTS);
++      t.reports = [...t.reports, { at, status, text: str(text, MAX_REPORT), ...reportMedia(media) }].slice(-KEEP_REPORTS);
+       delete t.nudgedAt;
+       delete t.stalledAt;
+       t.lastEventAt = at;

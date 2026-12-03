@@ -1,0 +1,89 @@
+--- a/index.js
++++ b/index.js
+@@ -38,7 +38,7 @@
+ 
+ import { installSkillPreload } from './lib/skill-preload.mjs';
+ import { createStore, initialsOf, slugify, SKILL_RE, PALETTE, MAX_SKILLS, MAX_SKILLS_ON } from './lib/store.mjs';
+-import { addRolePersonaDefaults, addRoleSkillDefaults } from './lib/role-skill-defaults.mjs';
++import { addRolePersonaDefaults, addRoleSkillDefaults, isAstraSpecialist } from './lib/role-skill-defaults.mjs';
+ import { catalog as appCatalog, CATEGORIES, IMAGES_PLUGIN, mcpConfigFor } from './lib/apps.mjs';
+ import { ABILITIES } from './lib/abilities.mjs';
+ import { SKILL_SOURCES, importGithubSkill, importUrlSkill, inMagpieLibrary, linkLocalSkill, listGithubSkills, listLocalSkills, listMagpieSkills, magpieLibraryDir, mergeImported, parseGithub, readLinkedSkill, resolveLocalPath } from './lib/skills.mjs';
+@@ -249,6 +249,11 @@
+   const store = createStore(dir, {
+     defaultsForNewBot: roleSkillDefaults,
+     personaForNewBot: (bot) => addRolePersonaDefaults(bot, roleTeamName(bot)),
++    defaultModelForNewWorker: (bot) => ({
++      provider: 'codex-cli',
++      model: isAstraSpecialist(bot) ? 'gpt-6.2-astra' : 'gpt-6.2-sol',
++      reasoningEffort: 'high',
++    }),
+   });
+   const ledger = createLedger(dir);
+   const memory = createMemory(join(dir, 'memory'));
+--- a/lib/store.mjs
++++ b/lib/store.mjs
+@@ -44,6 +44,10 @@
+     .replace(/-+$/g, '');
+   return s || fallback;
+ }
++
++const LEADERSHIP_MODEL = Object.freeze({
++  provider: 'codex-cli-fast', model: 'gpt-6.2-sol', reasoningEffort: 'high',
++});
+ 
+ const str = (v, max = 100_000) => (typeof v === 'string' ? v.slice(0, max) : '');
+ const bool = (v, d) => (typeof v === 'boolean' ? v : d);
+@@ -237,9 +241,10 @@
+ /**
+  * The store under `dir`.
+  * @param {string} dir
+- * @param {{defaultsForNewBot?: (input: object) => object[], personaForNewBot?: (input: object) => string | undefined}} [options] Skills to normalize on first save, including those explicitly supplied.
+- */
+-export function createStore(dir, { defaultsForNewBot, personaForNewBot } = {}) {
++ * @param {{defaultsForNewBot?: (input: object) => object[], personaForNewBot?: (input: object) => string | undefined,
++ *   defaultModelForNewWorker?: (bot: object) => object}} [options] Defaults applied only on first save.
++ */
++export function createStore(dir, { defaultsForNewBot, personaForNewBot, defaultModelForNewWorker } = {}) {
+   const file = join(dir, 'bots.json');
+   const log = join(dir, 'messages.jsonl');
+   let state = { version: 0, bots: [] };
+@@ -356,14 +361,18 @@
+       const prev = input?.id ? state.bots.find((b) => b.id === input.id) : undefined;
+       if (input?.id && !prev) throw new Error(`no bot with id ${input.id}`);
+       const draft = prev ? input : { ...input, createdBy: createdBy ?? input?.createdBy };
+-      // The first bot becomes the primary even when the caller supplied no role.
++      // Resolve the implicit dispatcher before choosing a department lead or a role default.
++      if (state.bots.length === 0) draft.role = 'primary';
+       if (!prev && state.bots.length > 0 && personaForNewBot) draft.persona = personaForNewBot(draft);
+       if (!prev && state.bots.length > 0 && defaultsForNewBot) draft.skills = defaultsForNewBot(draft);
+       const bot = normalizeBot(draft, prev, state.bots.length);
+-      // An appointment establishes the department lead's route once. Later explicit
+-      // edits belong to that Bot and loading existing records keeps their settings.
+-      if (bot.lead && (!prev?.lead || prev.team !== bot.team)) {
+-        bot.model = { provider: 'codex-cli-fast', model: 'gpt-6.2-sol', reasoningEffort: 'high' };
++      const needsModel = !prev && !bot.model && draft.model !== null;
++      const dispatcherAppointment = prev && prev.role !== 'primary' && bot.role === 'primary';
++      const leadAppointment = prev && bot.lead && (!prev.lead || prev.team !== bot.team);
++      if (dispatcherAppointment || leadAppointment || (needsModel && (bot.role === 'primary' || bot.lead))) {
++        bot.model = { ...LEADERSHIP_MODEL };
++      } else if (needsModel && defaultModelForNewWorker) {
++        bot.model = defaultModelForNewWorker(bot);
+       }
+       if (bot.handle === '') bot.handle = slugify(bot.name);
+       if (!HANDLE_RE.test(bot.handle)) throw new Error(`handle "${bot.handle}" must be lowercase letters, digits and dashes`);
+@@ -401,10 +410,12 @@
+     },
+     setPrimary(id) {
+       reload();
+-      if (!state.bots.some((b) => b.id === id)) return false;
++      const bot = state.bots.find((b) => b.id === id);
++      if (!bot) return false;
++      if (bot.role !== 'primary') bot.model = { ...LEADERSHIP_MODEL };
+       for (const b of state.bots) b.role = b.id === id ? 'primary' : 'bot';
+       // The dispatcher leads no team: it hands out the work of all of them.
+-      delete state.bots.find((b) => b.id === id).lead;
++      delete bot.lead;
+       write();
+       return true;
+     },

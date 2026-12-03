@@ -1,0 +1,328 @@
+--- a/index.js
++++ b/index.js
+@@ -41,7 +41,7 @@
+ import { catalog as appCatalog, CATEGORIES, IMAGES_PLUGIN, mcpConfigFor } from './lib/apps.mjs';
+ import { ABILITIES } from './lib/abilities.mjs';
+ import { SKILL_SOURCES, importGithubSkill, importUrlSkill, inMagpieLibrary, linkLocalSkill, listGithubSkills, listLocalSkills, listMagpieSkills, magpieLibraryDir, mergeImported, parseGithub, readLinkedSkill, resolveLocalPath } from './lib/skills.mjs';
+-import { ADDED_LEADS, OLD_LEADS, TEAMS, turnNamesBot, ownTeamView, teamIdFor, teamTiming, teamView } from './lib/teams.mjs';
++import { ADDED_LEADS, OLD_LEADS, TEAMS, departmentHead, visibleColleagues, ownTeamView, teamIdFor, teamTiming, teamView } from './lib/teams.mjs';
+ import { deskTasksOfLead, planLeadMigration, planTeamMigration } from './lib/team-migration.mjs';
+ import { maskedApp, scanExternalMcp } from './lib/mcp-import.mjs';
+ import { createUnfurler } from './lib/unfurl.mjs';
+@@ -4975,10 +4975,10 @@
+       return isPanelThread(key) ? { key, kind: 'panel', label: threadLabel(key) } : undefined;
+     },
+     subscribers: (key) => tickets.subscribers(key),
+-    recent: (key) =>
++    recent: (key, allowed) =>
+       store
+         .messages({ limit: 2000 })
+-        .filter((m) => m.thread === key)
++        .filter((m) => m.thread === key && (!allowed || allowed.has(m.from)))
+         .slice(-10)
+         .map((m) => ({ at: m.at, who: m.from === 'user' ? m.who || 'the user' : m.from === 'schedule' ? 'schedule' : handleOf(m.from), text: m.text })),
+   };
+@@ -5022,9 +5022,24 @@
+ 
+   // --- the model's tools ------------------------------------------------------------------
+   const callerBot = (exec) => actor(exec).bot;
+-  const resolve = (ref, what = 'bot') => {
++  // Restrict model-side discovery by the same formal directory used to send work.
++  // Unfiltered stores and the desktop routes retain the complete organization and history.
++  const headIdsFor = bot => bot?.role === 'primary'
++    ? new Set(visibleColleagues(store.list(), bot).map(b => b.id)) : null;
++  const canManageHeadTask = (sender, task, sid) => sender?.role !== 'primary' ||
++    (task.requester?.botId === sender.id && (task.requester.sessionId === sid || !task.requester.ticketId && isHomeOf(sender, sid))
++      && departmentHead(store.list(), store.get(task.botId))?.id === task.botId);
++  const scopeNeed = (need, allowed) => need && allowed
++    ? { ...need, tickets: need.tickets.filter(id => allowed.has(tickets.get(id)?.botId)) } : need;
++  const resolve = (ref, viewer, { forDelegation = false } = {}) => {
+     const bot = store.find(ref);
+-    if (!bot) throw new Error(`no ${what} "${ref}". Known bots: ${store.list().map((b) => `@${b.handle}`).join(', ') || 'none'}`);
++    if (viewer?.role === 'primary') {
++      if (bot?.id === viewer.id) return bot;
++      const head = departmentHead(store.list(), bot);
++      if (head && (forDelegation || head.id === bot?.id)) return bot;
++      throw new Error('Choose an authorized department head from bot_list.');
++    }
++    if (!bot) throw new Error(`no bot "${ref}". Known bots: ${store.list().map((b) => `@${b.handle}`).join(', ') || 'none'}`);
+     return bot;
+   };
+   const anyValue = { type: 'object', additionalProperties: true, properties: { ok: { type: 'boolean', required: true } } };
+@@ -5051,8 +5066,8 @@
+       parameters: {},
+       output: { schema: anyValue, render: (_a, v) => text(v.text), presentationMeta: (_a, v) => lossless({ bots: v.bots }) },
+       isConcurrencySafe: () => true,
+-      execute: async () => {
+-        const bots = store.list();
++      execute: async (_args, exec) => {
++        const bots = visibleColleagues(store.list(), actorOf(exec).bot);
+         let tasks = [];
+         try {
+           tasks = await schedulesOf(null);
+@@ -5084,6 +5099,7 @@
+         color: { type: 'string', description: 'Avatar background colour, CSS hex.' },
+         ...AVATAR_PARAMS,
+         skills: { ...skillInput, description: 'Skills to give it.' },
++        lead: { type: 'boolean', description: 'Create the formal head for an existing department without one. Required when the dispatcher creates a bot.' },
+         team: { type: 'string', description: 'A team it joins (its id or name, as bot_list shows them: a hired one or one the person made); leave it out for none. Its work then comes through the team\'s lead, if it has one.' },
+       },
+       output: { schema: anyValue, render: (_a, v) => text(v.text), presentationMeta: (_a, v) => lossless({ bot: v.bot }) },
+@@ -5091,7 +5107,15 @@
+         const caller = actor(exec);
+         const by = caller.bot;
+         tooManySkills((args.skills ?? []).length);
+-        const team = teamArg(args.team);
++        if (by?.role === 'primary' && args.lead !== true) throw new Error('Ask the department head to create specialists. The dispatcher can create department heads only.');
++        if (by && by.role !== 'primary' && (departmentHead(store.list(), by)?.id !== by.id || args.lead === true)) {
++          throw new Error('Staff appointments are made by the department head or the person managing the organization.');
++        }
++        const team = teamArg(args.team) || (by?.role !== 'primary' ? by?.team : undefined);
++        if (by && by.role !== 'primary' && team !== by.team) throw new Error('A department head can create staff only in their own department.');
++        if (args.lead === true && (!team || store.list().some(b => b.team === team && b.lead))) {
++          throw new Error('Choose an existing department with no assigned head.');
++        }
+         const bot = store.save(
+           {
+             name: args.name,
+@@ -5100,7 +5124,7 @@
+             persona: args.persona ?? '',
+             avatar: { kind: 'initials', ...(args.initials ? { text: args.initials } : {}), ...(args.color ? { color: args.color } : {}) },
+             skills: (args.skills ?? []).map((s) => ({ ...s, enabled: true })),
+-            ...(team ? { team } : {}),
++            ...(team ? { team } : {}), ...(args.lead === true ? { lead: true } : {}),
+           },
+           { createdBy: by?.id ?? 'user' },
+         );
+@@ -5130,7 +5154,7 @@
+       execute: async (args, exec) => {
+         // A helper whose line cannot be traced still changes bots, as before; it waits for a drawing.
+         const caller = actorOf(exec);
+-        const bot = resolve(args.bot);
++        const bot = resolve(args.bot, caller.bot);
+         const next = { id: bot.id };
+         for (const k of ['name', 'bio', 'persona']) if (typeof args[k] === 'string') next[k] = args[k];
+         if (args.initials || args.color) next.avatar = { ...(bot.avatar.kind === 'image' ? { kind: 'initials' } : bot.avatar), kind: 'initials', ...(args.initials ? { text: args.initials } : {}), color: args.color ?? bot.avatar.color };
+@@ -5160,7 +5184,7 @@
+       parameters: { bot: { type: 'string', required: true, description: '@handle, id or name.' } },
+       output: { schema: anyValue, render: (_a, v) => text(v.text), presentationMeta: (_a, v) => lossless({ bot: v.bot }) },
+       execute: async (args, exec) => {
+-        const bot = resolve(args.bot);
++        const bot = resolve(args.bot, actorOf(exec).bot);
+         if (callerBot(exec)?.id === bot.id) throw new Error('a bot cannot delete itself; ask the dispatcher or the user');
+         if (bot.role === 'primary' && store.list().length > 1) throw new Error('make another bot the dispatcher first (bot_update make_dispatcher)');
+         await removeBot(bot);
+@@ -5171,7 +5195,7 @@
+       name: 'bot_send_message',
+       description: [
+         'Message another bot, or report on the task this conversation works on. Make the text self-contained: the other bot cannot see this conversation. Do not reply to acknowledgements.',
+-        "- To delegate: `to` (the bot's @handle) and `text`. From a bot's own conversation or a task this opens a task (ticket) that the bot works on in a conversation of its own; from elsewhere it drops the text into that bot's own conversation; the result says which. The call returns at once. A sub-task reports back to its parent automatically. The reporting destination for a new home task is described below. Never wait or poll for a reply.",
++        "- To delegate: `to` (the bot's @handle) and `text`. The dispatcher always addresses a department head and includes the requested subject and deliverable in the task. From a bot's own conversation or a task this opens a task (ticket) that the bot works on in a conversation of its own; from elsewhere it drops the text into that bot's own conversation; the result says which. The call returns at once. A sub-task reports back to its parent automatically. The reporting destination for a new home task is described below. Never wait or poll for a reply.",
+         '- When this turn involves several topics or chats, name the one a new task is for with `thread` (as its message header shows it), so its answer goes there.',
+         '- When the dispatcher only routes, a message to it opens no task: it goes into its own conversation, and it passes on to the person what they should know. Work goes to the teammate who does it.',
+         '- Put independent delegations in one step. Once all handoffs succeed, your turn ends automatically and reports resume your conversation. Set wait_for_reports to false on a handoff when you have other immediate work. A new task normally reports to you; use report_to: "thread" for a worker to answer the person directly. External RPC chats keep their configured direct reply route by default.',
+@@ -5202,7 +5226,9 @@
+       execute: async (args, exec) => {
+         const { sessionId, bot: sender } = actor(exec);
+         const mine = ticketOf(sessionId);
+-        const named = args.to !== undefined && String(args.to).trim() !== '' ? resolve(args.to) : null;
++        let named = args.to !== undefined && String(args.to).trim() !== '' ? resolve(args.to, sender, {
++          forDelegation: !args.ticket && !args.status,
++        }) : null;
+         const wantTicket = typeof args.ticket === 'string' && args.ticket.trim() !== '' ? args.ticket.trim().replace(/^ticket\//, '') : '';
+         const row = (t) => ticketRow(t);
+         const status = typeof args.status === 'string' && args.status.trim() !== '' ? args.status.trim().toLowerCase() : '';
+@@ -5292,8 +5318,11 @@
+         if (wantTicket) {
+           const t = tickets.get(wantTicket);
+           if (!t) throw new Error(`no task ${wantTicket}`);
++          if (!mayAppend(t, sender, sessionId)) throw new Error(`task ${t.id} was not asked for from this conversation; message its bot with a new task instead`);
++          if (!canManageHeadTask(sender, t, sessionId)) {
++            throw new Error('This historical task cannot receive new instructions from the dispatcher. Assign new work to a department head.');
++          }
+           if (named && named.id !== t.botId) throw new Error(`task ${t.id} belongs to ${handleOf(t.botId)}, not @${named.handle}; leave out "to" or name its bot`);
+-          if (!mayAppend(t, sender, sessionId)) throw new Error(`task ${t.id} was not asked for from this conversation; message its bot with a new task instead`);
+           if (!needOfTicket(t)) checkCardTurn();
+           // A follow-up carries its actual current inputs, even if the child saw an older assignment.
+           const added = ownImages;
+@@ -5328,12 +5357,16 @@
+           };
+         }
+ 
+-        // A team with a lead takes its work through it (Bots 0.15): the dispatcher hands a member of that team
+-        // work past its lead only when the person named that member in this turn.
+-        if (routing) {
+-          const lead = leadOf(named);
+-          if (lead && lead.id !== named.id && !turnNamesBot(turnAsks.map((a) => a.text), named, store.list())) {
+-            throw new Error(`@${named.handle} is on ${teamNamesNow()[named.team] ?? named.team}, which @${lead.handle} leads: hand the team's work to @${lead.handle}, which plans it and brings in @${named.handle} and the others when they are needed. Hand it to @${named.handle} directly only when the person names @${named.handle} themselves.`);
++        // An older prompt can address a member. Only the actual head gets the new
++        // assignment. A legacy target is a hint, never proof of the person's intent.
++        let brief = args.text;
++        if (sender?.role === 'primary' && named.id !== sender.id) {
++          const head = departmentHead(store.list(), named);
++          if (!head) throw new Error('Choose an authorized department head from bot_list.');
++          if (head.id !== named.id) {
++            if (!String(brief ?? '').trim()) throw new Error('text must not be empty');
++            brief = `${brief}\n\n[Department routing] Requested target: ${String(args.to).trim()}. Verify the subject and scope against the original request before delegating within your department.`;
++            named = head;
+           }
+         }
+ 
+@@ -5353,7 +5386,7 @@
+             const pid = need?.projectId ?? projectArg?.id;
+             if (pid && made.projectId !== pid) tickets.patch(made.id, { projectId: pid });
+           };
+-          const t = await openTicket(sender, named, args.text, sessionId, { title: args.title, thread: chosen, relay, projectId: projectArg?.id ?? '', onCreate, images: ownImages, files: ownFiles, fileAttachments, mediaScope });
++          const t = await openTicket(sender, named, brief, sessionId, { title: args.title, thread: chosen, relay, projectId: projectArg?.id ?? '', onCreate, images: ownImages, files: ownFiles, fileAttachments, mediaScope });
+           if (need) need = needs.get(need.id) ?? need;
+           const stage = stageOf(t);
+           const who = named.id === sender.id ? 'yourself' : `@${named.handle}`;
+@@ -5439,22 +5472,28 @@
+       isConcurrencySafe: () => true,
+       execute: async (args, exec) => {
+         const ref = String(args.ref ?? '').trim();
++        const caller = actorOf(exec);
++        const allowed = headIdsFor(caller.bot);
+         // The person's requests (Bots 0.11): what each asked for and how far it got.
+         if (ref === 'needs' || /^need\/(?:n[a-z0-9]{8}|[A-Za-z][A-Za-z0-9]{1,5}-[1-9][0-9]*)$/.test(ref)) {
+           if (ref === 'needs') {
+-            const items = needs.list().slice(0, 30).map((n) => ({ id: n.id, ...(cardRefOf(n) ? { card: cardRefOf(n) } : {}), title: n.title, ...needStatusOf(n), tasks: n.tickets }));
++            const items = needs.list().slice(0, 30).map(n => scopeNeed(n, allowed)).map((n) => ({ id: n.id, ...(cardRefOf(n) ? { card: cardRefOf(n) } : {}), title: n.title, ...needStatusOf(n), tasks: n.tickets }));
+             return { ok: true, items, text: JSON.stringify({ needs: items }, null, 1) };
+           }
+-          const n = needByRef(ref.slice(5));
++          const n = scopeNeed(needByRef(ref.slice(5)), allowed);
+           if (!n) throw new Error(`no ${ref}`);
+           const v = { ...needRow(n), asks: n.asks.map((a) => ({ at: a.at, text: a.text })), tasks: n.tickets };
+           return { ok: true, ...v, text: JSON.stringify(v, null, 1) };
+         }
+         const result = await readResource(String(args.ref ?? ''), {
+-          viewer: viewerOf(actorOf(exec)),
+-          tickets,
+-          threads: recallThreads,
+-          bots: store.list(),
++          viewer: viewerOf(caller),
++          tickets: allowed ? tickets.list().filter(t => allowed.has(t.botId)) : tickets,
++          threads: allowed ? {
++            thread: recallThreads.thread,
++            subscribers: key => tickets.subscribers(key).filter(t => allowed.has(t.botId)),
++            recent: key => recallThreads.recent(key, new Set([...allowed, caller.bot.id, 'user', 'schedule'])),
++          } : recallThreads,
++          bots: visibleColleagues(store.list(), caller.bot),
+           stageOf,
+           waitingFor: (t) => waitingFor(t),
+           transcript: (t) => transcriptOf(t),
+@@ -5482,6 +5521,9 @@
+         if (!['stop', 'close', 'retry', 'status'].includes(action)) throw new Error('action is one of stop, close, retry, status');
+         const t = tickets.get(id);
+         if (!t) throw new Error(`no task ${id}. bot_recall {"ref":"tickets"} lists them.`);
++        if (!canManageHeadTask(sender, t, sessionId)) {
++          throw new Error('The dispatcher can contact only department heads about their tasks.');
++        }
+         const mine = ticketOf(sessionId);
+         if (mine) {
+           if (t.parentId !== mine.id) throw new Error(`from task ${mine.id} you can act only on the sub-tasks it opened${t.id === mine.id ? '; to finish this task, report "done" with bot_send_message' : ''}`);
+@@ -5568,11 +5610,12 @@
+           next = fileNeed(n, p);
+           said = p ? `Need ${n.id} is card ${cardRefOf(next)} of project ${p.key} (${p.name}).` : `Need ${n.id} is filed under no project.`;
+         } else if (action === 'after') {
++          if (front && args.start_with) resolve(args.start_with, sender);
+           next = waitCard(n, { after: String(args.after ?? ''), ...(args.start_with !== undefined ? { startWith: args.start_with } : {}) });
+           const list = afterOf(next).map((x) => cardRefOf(x) || x.id);
+           said = list.length ? `${cardRefOf(next) || `Need ${n.id}`} starts by itself once ${list.join(', ')} ${list.length > 1 ? 'are' : 'is'} done${next.startWith ? `, with ${handleOf(next.startWith)}` : ', with you'}.` : `${cardRefOf(next) || `Need ${n.id}`} waits for no card now.`;
+         } else throw new Error('action is one of rename, merge, drop, done, file, after');
+-        return { ok: true, text: said, need: needRow(next) };
++        return { ok: true, text: said, need: needRow(scopeNeed(next, headIdsFor(sender))) };
+       },
+     }),
+     defineTool({
+@@ -5596,7 +5639,15 @@
+       output: { schema: anyValue, render: (_a, v) => text(v.text), presentationMeta: (_a, v) => lossless({ bot: v.bot, task: v.task }) },
+       execute: async (args, exec) => {
+         const actorId = exec?.agent?.session?.id;
+-        const bot = args.bot ? resolve(args.bot) : callerBot(exec) ?? store.primary();
++        const caller = callerBot(exec);
++        const bot = args.bot ? resolve(args.bot, caller) : caller ?? store.primary();
++        if (caller?.role === 'primary' && ['update', 'run', 'pause', 'resume', 'delete'].includes(args.action)) {
++          const entry = (await schedule().catalog()).find(item => item.id === args.id);
++          const target = entry?.target?.kind === 'session' ? store.bySession(entry.target.sessionId) : null;
++          if (!target || (target.id !== caller.id && departmentHead(store.list(), target)?.id !== target.id)) {
++            throw new Error('The dispatcher can manage schedules only for itself and department heads.');
++          }
++        }
+         if (!bot && (args.action === 'create' || args.action === 'list')) throw new Error('say which bot with `bot`');
+         switch (args.action) {
+           case 'list': {
+@@ -5701,9 +5752,11 @@
+         const tz = tzMinutes();
+         const when = (ms) => new Date(ms + tz * 60_000).toISOString().slice(0, 16).replace('T', ' ');
+         const scope = mine ? new Set([mine.id, mine.parentId, ...tickets.children(mine.id).map((c) => c.id)].filter(Boolean)) : null;
+-        const found = searchTickets(args.query, tickets.list().filter((t) => !scope || scope.has(t.id)));
+-        const journal = scope ? r.journal.filter((j) => j.ticket && scope.has(j.ticket)) : r.journal;
+-        const digests = scope ? [] : r.digests;
++        const allowed = headIdsFor(me);
++        const found = searchTickets(args.query, tickets.list().filter(t => (!scope || scope.has(t.id)) && (!allowed || allowed.has(t.botId))));
++        const journal = r.journal.filter(j => (!scope || (j.ticket && scope.has(j.ticket)))
++          && (!allowed || ((j.bot === me.id || allowed.has(j.bot)) && (!j.ticket || allowed.has(tickets.get(j.ticket)?.botId)))));
++        const digests = scope || allowed ? [] : r.digests;
+         const lines = [
+           ...r.notes.map((n) => `[${n.id}] (${n.scope === 'team' ? 'team' : n.scope === 'project' ? `project ${projects.get(n.project)?.key ?? '?'}` : 'yours'}) ${n.text}${n.until ? ` (until ${n.until})` : ''}`),
+           ...journal.map((j) => `${when(j.at)} @${store.get(j.bot)?.handle ?? 'removed'}: ${j.summary || j.title}${j.ticket ? ` (task ${j.ticket})` : ''}`),
+--- a/lib/teams.mjs
++++ b/lib/teams.mjs
+@@ -387,6 +387,19 @@
+   if (!Array.isArray(args) || args.length !== 3 || args[1] !== 'context' || typeof args[2] !== 'string' || !args[2]) return '';
+   const expected = 'wx-' + createHash('sha256').update(args[2]).digest('hex').slice(0, 24);
+   return expected === bot.handle ? label : '';
++}
++
++/** A department has one formally assigned head. No name/handle heuristics or fallback manager. */
++export function departmentHead(roster, member) {
++  if (!member?.team || member.role === 'primary') return null;
++  const heads = roster.filter(bot => bot.team === member.team && bot.lead === true && bot.role !== 'primary');
++  return heads.length === 1 ? heads[0] : null;
++}
++
++/** The model-facing directory. Desktop organization management uses the unfiltered store. */
++export function visibleColleagues(roster, actor) {
++  if (actor?.role !== 'primary') return roster;
++  return roster.filter(bot => bot.lead === true && departmentHead(roster, bot)?.id === bot.id);
+ }
+ 
+ /** Decide whether the person's request explicitly selected this member of a led team. */
+--- a/lib/prompt.mjs
++++ b/lib/prompt.mjs
+@@ -7,6 +7,7 @@
+  * @module @kadaliao/dsh-bots/lib/prompt
+  */
+ 
++import { visibleColleagues } from './teams.mjs';
+ import { ABILITIES } from './abilities.mjs';
+ 
+ /** One roster line: `@handle — Name (dispatcher): bio`; a team's lead (Bots 0.15) is tagged `lead`. */
+@@ -211,6 +212,7 @@
+  *   `projects`: the projects requests are filed under (0.12), which a router dispatcher reads; `project`: the ticket's own, whose brief and folder its task reads.
+  */
+ export function personaText(bot, roster, extra = {}) {
++  if (bot.role === 'primary') roster = [bot, ...visibleColleagues(roster, bot)];
+   const ticket = extra.ticket ?? null;
+   const router = !ticket && bot.role === 'primary' && extra.dispatcher === 'router';
+   const homeTickets = !ticket && !router && bot.role !== 'primary' && extra.tickets === true;
+@@ -219,7 +221,7 @@
+   if (bot.persona.trim()) lines.push('', '## Your persona', bot.persona.trim());
+   const others = roster.filter((b) => b.id !== bot.id);
+   lines.push('', '## The bot team');
+-  lines.push(roster.length > 1 ? 'These bots work for the same user and can message each other:' : 'You are the only bot so far.');
++  lines.push(roster.length > 1 ? 'These bots work for the same user and can message each other:' : (bot.role === 'primary' ? 'No department head is available for delegation.' : 'You are the only bot so far.'));
+   if (roster.length > 1) lines.push(...rosterLines(roster, bot.id, extra.teamNames));
+   lines.push('', '## Working with other bots', ...(ticket ? TICKET_TEAM : router ? routerTeam(bot.handle) : homeTickets ? HOME_TICKETS_TEAM : HANDS_ON_TEAM));
+   if (others.length) lines.push(HANDOFF_LINE);
+@@ -259,7 +261,7 @@
+       '- A conversation that starts with "[Thread]" is a thread: the person replies to one earlier message, and you see the conversation up to it, not what came after. Stay on that message; tasks you open there answer in the thread.',
+       '- A chat message may come with "[Chat context, read from …]": the message the person replies to, the earlier messages of the topic or reply chain, or chat history they forwarded. It is part of the request: "this", "the above" or "summarize" mean that context. The task you open from that message gets the person\'s words and that context by itself (forwarded history also goes with the next message, the one that asks about it), so do not copy it into the task; say what to do with it. When the work is about context from an earlier message, put what the task needs from it in the task.',
+       '- Every delegation with `bot_send_message` opens a task (ticket) for that bot and returns at once. Hand independent parts to several bots in parallel: research splits by angle (money and funding to the one closest to finance, market and product to the one closest to growth, and so on), and the bot that builds something from the results gets it once they are in.',
+-      "- A team led by one of its bots (\"led by @…\" in the roster) takes its work through its lead: hand the team's work to the lead as the person put it, and the lead plans it, brings in its teammates and answers once. Hand a member of such a team work directly only when the person names that member. In a team without a lead, hand each member its own part.",
++      "- Your directory contains department heads. Delegate every new request to the head of the responsible department. Name the subject and requested outcome in the brief. Each head assigns work within their department, including when the user names a contact or specialist. If no authorized head fits, report the missing department assignment.",
+       HOME_REPORT_ROUTE,
+       '- Notes ("[Shown]", "[follow_up]", "[Threads]") are for you, not the person: never answer them, and never mention them or their tags in what you say, in that turn or a later one. When a task you still depend on closes or stops, respect the closure and resolve any remaining work. Your plain answer goes to the chat of the message you answer (for a task\'s report or notice, the chat that task came from), and the people there know nothing of your other tasks: tell them only what is about their own request.',
+       '- Reports, notes ("[Shown]", "[follow_up]") and new messages arrive by themselves. Never wait, sleep or poll for them: end your turn, and you are woken when something needs you. A `question` or `blocked` report that comes to you needs an answer: give it with `bot_send_message` (ticket: its id), or ask the person. A follow-up note needs no reply: the message already went to the task; stop the task only if the person asks.',

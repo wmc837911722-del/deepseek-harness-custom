@@ -1,0 +1,232 @@
+--- a/client.js
++++ b/client.js
+@@ -851,6 +851,19 @@
+ .dshb-seg button[data-active=true]{background:${C.layer1};color:${C.primary};box-shadow:0 1px 2px rgba(0,0,0,.12),0 0 0 1px ${C.border1}}
+ .dshb-chatwrap{display:flex;flex:1;min-height:0;min-width:0;position:relative;container-type:inline-size}
+ .dshb-chatmain{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
++.dshb-chat-work{min-width:0;margin-bottom:8px;border:1px solid ${C.border1};border-radius:12px;background:${C.layer1}}
++.dshb-chat-work-head{display:flex;align-items:center;flex-wrap:wrap;gap:3px 8px;padding:6px 9px;font-size:${TINY};color:${C.muted}}
++.dshb-chat-work-title{display:inline-flex;align-items:center;gap:5px;color:${C.primary};font-weight:650}
++.dshb-chat-work-counts{display:flex;gap:4px 9px;flex-wrap:wrap;flex:1}
++.dshb-chat-work-list{max-height:min(30vh,232px);overflow:auto;overscroll-behavior:contain}
++.dshb-chat-work-item{padding:5px 9px 7px;border-top:1px solid ${C.border1}}
++.dshb-chat-work-line{display:flex;align-items:center;gap:7px;min-width:0;font-size:${SMALL}}
++.dshb-chat-work-name{flex:0 1 auto;max-width:33%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${C.primary};font-weight:600}
++.dshb-chat-work-subject{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:${C.muted}}
++.dshb-chat-work-note{margin:2px 0 0 23px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere;font-size:${TINY};color:${C.muted}}
++.dshb-chat-work-action{display:inline-flex;align-items:center;justify-content:flex-end;gap:4px;min-height:24px;padding:0 3px;flex:none}
++.dshb-chat-work-action:focus-visible{outline:2px solid ${C.label};outline-offset:1px;border-radius:4px}
++.dshb-chat-work-form{margin:5px 0 0 23px}
+ .dshb-composer{display:flex;flex-direction:column;gap:6px;padding:6px;border-radius:14px;border:1px solid ${C.border};background:${C.layer1};min-width:0}
+ .dshb-quote{display:flex;align-items:center;gap:6px;min-width:0;padding:5px 8px;border-radius:9px;background:${tint(C.label, 9)};border-left:3px solid ${C.label};font-size:${TINY}}
+ .dshb-msg{position:relative;min-width:0}
+@@ -2920,7 +2933,147 @@
+       const list = asksIn(sessionId);
+       return list.length ? h('div', { 'data-dsh-bots-asks': list.length, className: 'dshb-scroll', style: { maxHeight: '45vh' } }, list.map((a) => h(AskCard, { key: a.id, t, ask: a, env, onAnswered }))) : null;
+     };
++
++    const CHAT_WORK_ORDER = ['approval', 'question', 'blocked', 'failed', 'stalled', 'working', 'queued'];
++    /** Join current activity only to tasks already belonging to this chat's messages or threads. */
++    function chatWorkRows({ items = [], threads = {}, home = [], attention = [], asks = [], activity = {}, tickets = new Map() }) {
++      const scoped = new Map();
++      const failures = new Map();
++      const fresher = (before, after) => !before || (toMs(after.updatedAt) || 0) >= (toMs(before.updatedAt) || 0);
++      const add = (row) => {
++        if (typeof row?.id === 'string' && fresher(scoped.get(row.id), row)) scoped.set(row.id, row);
++      };
++      for (const m of items) {
++        const id = messageTicket(m);
++        if (!id) continue;
++        if (!scoped.has(id)) scoped.set(id, null);
++        if (m.error || messageNotice(m) === 'failed') failures.set(id, plainPreview(m.text).replace(/^Task \S+ failed:\s*/i, ''));
++      }
++      for (const row of home) add(row);
++      for (const summary of Object.values(threads)) {
++        for (const row of Array.isArray(summary?.tickets) ? summary.tickets : []) add(row);
++      }
++      const current = new Map(attention.filter((row) => scoped.has(row?.id)).map((row) => [row.id, row]));
++      const pending = new Map();
++      for (const ask of asks) {
++        if (!scoped.has(ask?.ticketId) || !ask.id || !ask.sessionId || !Array.isArray(ask.questions) || !ask.questions.some((q) => typeof q?.id === 'string')) continue;
++        if (!pending.has(ask.ticketId) || (ask.approval && !pending.get(ask.ticketId).approval)) pending.set(ask.ticketId, ask);
++      }
++      const rows = [];
++      for (const [id, summary] of scoped) {
++        const detail = tickets.get(id)?.view;
++        const attentionRow = current.get(id);
++        let row = summary;
++        if (detail && fresher(row, detail)) row = detail;
++        if (attentionRow && fresher(row, attentionRow)) row = attentionRow;
++        if (row?.archivedAt || row?.archived || (detail?.archivedAt && fresher(row, detail)) || FINISHED.includes(row?.stage)) continue;
++        const live = activity[id];
++        const ask = pending.get(id);
++        if (!row && live?.botId) row = { id, botId: live.botId, title: live.title, stage: 'working' };
++        if (!row) continue;
++        const retainedDetail = detail && fresher(row, detail) ? detail : null;
++        const ended = row.ended || retainedDetail?.ended;
++        const sessionId = row.sessionId || retainedDetail?.sessionId;
++        const matchingAsk = ask && !ended && ask.botId === row.botId && (!sessionId || ask.sessionId === sessionId) ? ask : null;
++        const short = row.lastReport;
++        const state = matchingAsk?.approval ? 'approval'
++          : !ended && (matchingAsk || row.stage === 'question') ? 'question'
++            : row.stage === 'failed' && !ended && short?.status === 'blocked' ? 'blocked' : row.stage;
++        if (!CHAT_WORK_ORDER.includes(state)) continue;
++        const reason = state === 'blocked' || (state === 'question' && short?.status === 'question') ? plainPreview(short?.preview)
++          : state === 'failed' ? str(row.error || detail?.error || failures.get(id)).trim() : '';
++        rows.push({ row, state, ask: matchingAsk, live: state === 'working' ? live ?? row.activity : null, reason });
++      }
++      return rows.sort((a, b) => CHAT_WORK_ORDER.indexOf(a.state) - CHAT_WORK_ORDER.indexOf(b.state) || newestFirst(a.row, b.row));
++    }
+ 
++    function ChatWork({ t, rows, env, onAnswered }) {
++      const [expanded, setExpanded] = useState(false);
++      const [open, setOpen] = useState('');
++      if (!rows.length) return null;
++      const total = { attention: 0, blocked: 0, working: 0, queued: 0 };
++      const group = { approval: 'attention', question: 'attention', blocked: 'blocked', failed: 'blocked', stalled: 'blocked', working: 'working', queued: 'queued' };
++      for (const { state } of rows) total[group[state]] += 1;
++      const featured = rows.find((entry) => entry.state === 'working' && entry !== rows[0]) ?? rows[1];
++      const shown = expanded ? rows : [rows[0], featured].filter(Boolean);
++      return h(
++        'section',
++        { className: 'dshb-chat-work', 'data-dsh-bots-chat-work': rows.length, 'aria-label': t('chatWorkTitle') },
++        h(
++          'div',
++          { className: 'dshb-chat-work-head' },
++          h('strong', { className: 'dshb-chat-work-title' }, Icon.tasks(13), t('chatWorkTitle')),
++          h('span', { className: 'dshb-chat-work-counts' }, Object.entries(total).filter(([, n]) => n).map(([kind, n]) =>
++            h('span', { key: kind, style: { color: kind === 'attention' ? C.warn : C.muted } }, t('chatWorkCount_' + kind, { n })),
++          )),
++          rows.length > 2 ? h('button', { type: 'button', className: 'dshb-link dshb-chat-work-action', 'aria-expanded': expanded, onClick: () => setExpanded(!expanded), 'data-dsh-bots-chat-work-toggle': true }, t(expanded ? 'showLess' : 'chatWorkShowAll', { n: rows.length }), Icon.chevron(10)) : null,
++        ),
++        h('div', { className: 'dshb-chat-work-list dshb-scroll' }, shown.map(({ row, state, ask, live, reason }) => {
++          const question = ask?.questions.find((q) => typeof q?.id === 'string');
++          const decision = str(ask?.approval?.display?.[langOf(t)] || ask?.approval?.display?.en || question?.question).trim();
++          const note = excerpt(decision || reason || (state === 'stalled' ? t('chatWorkStalled') : ''), 180);
++          const name = botName(t, row.botId);
++          const title = taskTitle(t, row);
++          const status = t(state === 'approval' ? 'approvalChip' : state === 'blocked' ? 'report_blocked' : 'stage_' + state);
++          const showAsk = Boolean(ask && open === ask.id);
++          const action = t(ask ? 'chatWorkHandle' : state === 'question' ? 'chatWorkReply' : 'openTask');
++          return h(
++            'div',
++            { key: row.id, className: 'dshb-chat-work-item', 'data-dsh-bots-chat-work-row': row.id, 'data-state': state },
++            h(
++              'div',
++              { className: 'dshb-chat-work-line' },
++              h(BotFace, { id: row.botId, size: 16 }),
++              h('span', { className: 'dshb-chat-work-name', title: name }, name),
++              h('span', { className: 'dshb-chat-work-subject', title }, title),
++              h(Badge, { color: state === 'approval' ? C.warn : state === 'blocked' ? C.error : STAGE_COLOR[state] }, status),
++              h('button', {
++                type: 'button',
++                className: 'dshb-link dshb-chat-work-action',
++                title: status + ' · ' + title,
++                'aria-label': [showAsk ? t('showLess') : action, name, title, status].join(' · '),
++                'aria-expanded': ask ? showAsk : undefined,
++                'data-dsh-bots-chat-work-ask': ask?.id,
++                'data-dsh-bots-chat-work-open': ask ? undefined : row.id,
++                onClick: () => ask ? setOpen(showAsk ? '' : ask.id) : openTicket(row.id),
++              }, showAsk ? t('showLess') : action, Icon.arrow(11)),
++            ),
++            live || note ? h('div', { className: 'dshb-chat-work-note', title: live ? activityLine(t, live) : note }, live ? h(ActivityWords, { t, a: live }) : note) : null,
++            showAsk ? h('div', { className: 'dshb-chat-work-form' }, h(AskCard, { key: ask.id, t, ask, env, onAnswered: () => {
++              setOpen((current) => current === ask.id ? '' : current);
++              onAnswered?.();
++            } })) : null,
++          );
++        })),
++      );
++    }
++
++    /** The Bot's timeline retains older home sessions. Only this home and its panel threads act here. */
++    function homeTaskScopes(scope, items, threads) {
++      const belongs = (key) => typeof key === 'string' && (key === scope || key.startsWith(scope + ':'));
++      return {
++        items: (items ?? []).filter((message) => belongs(message?.thread)),
++        threads: Object.fromEntries(Object.entries(threads ?? {}).filter(([, summary]) => belongs(summary?.key))),
++      };
++    }
++    /** The exact home thread also contains tasks whose opening message has scrolled out of the page. */
++    function HomeChatWork({ t, sessionId, items, threads, env, onAnswered }) {
++      const scope = 'panel:' + sessionId.replace(/%/g, '%25').replace(/:/g, '%3A');
++      const { data, reload } = useJson('threads/' + encodeURIComponent(scope), STATE_POLL_MS);
++      const attention = store.state?.attention ?? [];
++      const asks = store.state?.asks ?? [];
++      const needingAttention = new Set([...attention.map((r) => r.id), ...asks.map((ask) => ask.ticketId)]);
++      // The home route includes archived rows. Its working/queued rows and the live attention list exclude them.
++      const home = data?.key === scope && Array.isArray(data.tickets)
++        ? data.tickets.filter((r) => r.stage === 'working' || r.stage === 'queued' || r.asking || needingAttention.has(r.id))
++        : [];
++      const rows = chatWorkRows({ ...homeTaskScopes(scope, items, threads), home, attention, asks, activity: liveTasks(), tickets: store.tickets });
++      return h(ChatWork, { t, rows, env, onAnswered: () => {
++        void reload();
++        onAnswered?.();
++      } });
++    }
++
+     /** A chat's messages with the ones being sent from here (`local`) that the Host has not listed yet. */
+     function mergeLocal(items, local) {
+       if (!Array.isArray(items)) return items;
+@@ -3099,8 +3252,9 @@
+             h(
+               'div',
+               { style: { maxWidth: 880, margin: '0 auto' } },
+-              // Questions of its own conversation; a task's wait in the task.
++              // Keep the home conversation's own questions beside the scoped work of its delegates.
+               h(AskCards, { t, sessionId: bot.sessionId, env, onAnswered: () => void reload() }),
++              bot.sessionId && !open ? h(HomeChatWork, { key: bot.sessionId, t, sessionId: bot.sessionId, items: listed, threads, env, onAnswered: () => void reload() }) : null,
+               previewUrl ? h('div', { 'data-dsh-bots-composer-preview': previewUrl, style: { marginBottom: 8, maxHeight: 260, overflow: 'auto' } }, h(LinkCard, { t, url: previewUrl })) : null,
+               h(
+                 'div',
+@@ -3193,6 +3347,8 @@
+         .sort((a, b) => (toMs(a.at) || 0) - (toMs(b.at) || 0));
+       const summary = Array.isArray(items) ? summaryOf(threads, rootId) : known?.summary ?? null;
+       const facts = threadFacts({ summary, replies: [] });
++      const threadWork = chatWorkRows({ items: [root, ...replies].filter(Boolean), threads: { [rootId]: summary }, attention: store.state?.attention, asks: store.state?.asks, activity: liveTasks(), tickets: store.tickets });
++      const otherTasks = facts.tickets.filter((row) => !threadWork.some((entry) => entry.row.id === row.id));
+       const stick = useStickToBottom(`${replies.length}:${replies[replies.length - 1]?.id ?? ''}`);
+       useEffect(() => {
+         if (Array.isArray(items)) onListed?.(items);
+@@ -3245,7 +3401,8 @@
+           ),
+           h('button', { type: 'button', className: 'dshb-btn dshb-btn-ghost dshb-btn-sm dshb-btn-icon', 'data-dsh-bots-thread-close': rootId, title: t('closeThread'), 'aria-label': t('closeThread'), onClick: onClose }, Icon.close(14)),
+         ),
+-        facts.tickets.length ? h('div', { 'data-dsh-bots-thread-tasks': facts.tickets.length, style: { padding: '6px 10px', borderBottom: `1px solid ${C.border1}`, display: 'flex', flexDirection: 'column', gap: 2, maxHeight: '32%', overflow: 'auto' } }, facts.tickets.map((row) => h(TaskRow, { key: row.id, t, row }))) : null,
++        threadWork.length ? h('div', { style: { padding: '8px 10px 0' } }, h(ChatWork, { t, rows: threadWork, env, onAnswered: () => void reload() })) : null,
++        otherTasks.length ? h('div', { 'data-dsh-bots-thread-tasks': otherTasks.length, style: { padding: '6px 10px', borderBottom: `1px solid ${C.border1}`, display: 'flex', flexDirection: 'column', gap: 2, maxHeight: '32%', overflow: 'auto' } }, otherTasks.map((row) => h(TaskRow, { key: row.id, t, row }))) : null,
+         h(
+           'div',
+           { className: 'dshb-scroll', 'data-dsh-bots-thread-body': rootId, ref: stick.box, onScroll: stick.onScroll, style: { flex: 1, padding: '4px 16px 12px' } },
+@@ -10190,6 +10347,15 @@
+         chatEmptyBody: 'Messages you send land in this bot’s own conversation, where it works on them with its persona, skills and apps.',
+         working: '{name} is working…',
+         workingPlain: 'Working…',
++        chatWorkTitle: 'Tasks in this chat',
++        chatWorkCount_attention: '{n} need you',
++        chatWorkCount_blocked: '{n} blocked or failed',
++        chatWorkCount_working: '{n} working',
++        chatWorkCount_queued: '{n} queued',
++        chatWorkShowAll: 'Show all {n}',
++        chatWorkStalled: 'No new progress reported',
++        chatWorkHandle: 'Review',
++        chatWorkReply: 'Open to reply',
+         liveTotal: 'step {n} · {time} so far',
+         elapsedS: '{s}s',
+         elapsedM: '{m}m {s}s',
+@@ -11366,6 +11532,15 @@
+         chatEmptyBody: '你发的消息会进入这个 Bot 自己的会话，它会用自己的人设、技能和应用来处理。',
+         working: '{name} 正在工作…',
+         workingPlain: '工作中…',
++        chatWorkTitle: '本聊天的任务',
++        chatWorkCount_attention: '{n} 项待你处理',
++        chatWorkCount_blocked: '{n} 项受阻或失败',
++        chatWorkCount_working: '{n} 项进行中',
++        chatWorkCount_queued: '{n} 项排队',
++        chatWorkShowAll: '查看全部 {n} 项',
++        chatWorkStalled: '暂未收到新进展',
++        chatWorkHandle: '查看待处理',
++        chatWorkReply: '查看并答复',
+         liveTotal: '第 {n} 步 · 已用 {time}',
+         elapsedS: '{s} 秒',
+         elapsedM: '{m} 分 {s} 秒',

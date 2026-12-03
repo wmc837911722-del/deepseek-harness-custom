@@ -1,0 +1,690 @@
+--- a/client.js
++++ b/client.js
+@@ -733,7 +733,6 @@
+ .dshb-destination-heading h1{margin:0;color:${C.primary};font-size:20px;font-weight:650;line-height:1.25;letter-spacing:-.02em;overflow-wrap:anywhere}
+ .dshb-destination-heading p{margin:4px 0 0;color:${C.muted};font-size:${SMALL};line-height:1.5;overflow-wrap:anywhere}
+ .dshb-destination-actions{display:flex;flex:0 1 auto;align-items:center;flex-wrap:wrap;gap:6px;max-width:100%;min-width:0}
+-.dshb-destination-actions>.dshb-btn{min-height:30px;max-width:100%;height:auto}
+ .dshb-destination-scroll{flex:1 1 auto;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:16px var(--dshb-destination-gutter) 26px}
+ 
+ .dshb-needs-destination { container: dshb-needs / inline-size; }
+@@ -806,7 +805,6 @@
+ .dshb-activity-metadata{display:flex;align-items:center;flex-wrap:wrap;gap:4px 7px;padding-inline-start:43px}
+ .dshb-activity-open{display:inline-flex;align-items:center;gap:4px;min-height:24px;font-size:${TINY}}
+ .dshb-usage-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px clamp(12px,2.4vw,24px);border-block-end:1px solid ${C.border1}}
+-.dshb-usage-toolbar [role=tablist]{flex-wrap:wrap;max-width:100%}
+ .dshb-usage-content{display:flex;flex-direction:column;gap:22px;max-width:72rem;margin-inline:auto;min-width:0;container-type:inline-size}
+ .dshb-usage-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;margin:0;overflow:hidden;background:${C.border1};border:1px solid ${C.border1};border-radius:12px}
+ .dshb-usage-metric{display:grid;align-content:start;gap:4px;min-width:0;padding:14px;background:${C.base}}
+@@ -849,7 +847,7 @@
+ .dshb-team-memory .dshb-team-memory-project{width:min(100%,360px)}
+ .dshb-team-memory [data-dsh-bots-notes]>div:first-child{flex-wrap:wrap}
+ .dshb-team-memory [data-dsh-bots-note-input]{min-width:min(100%,200px)}
+-.dshb-team-memory [data-dsh-bots-note]>div{min-width:0;flex-wrap:wrap}
++.dshb-team-memory [data-dsh-bots-note]>div:not(.dshb-note-actions){min-width:0;flex-wrap:wrap}
+ .dshb-team-memory [data-dsh-bots-note]>div>input{min-width:0;max-width:100%}
+ .dshb-team-memory-digests>article{display:flex;flex-direction:column;gap:5px;padding-block:10px;overflow-wrap:anywhere}
+ .dshb-team-memory-digests>article+article{border-top:1px solid ${C.border1}}
+@@ -883,10 +881,9 @@
+ .dshb-team-template-preview p{color:${C.muted};font-size:${SMALL};line-height:1.55}
+ .dshb-team-template-lead,.dshb-team-template-counts{color:${C.muted};font-size:${TINY};line-height:1.55}
+ .dshb-team-template-footer{border-top:1px solid ${C.border1}}
+-.dshb-team-template-actions>.dshb-btn{height:auto;min-height:28px;max-width:100%;white-space:normal;text-align:start}
+ @container (max-width:560px){
+   .dshb-team-memory [data-dsh-bots-note-input]{flex-basis:100%!important}
+-  .dshb-team-memory [data-dsh-bots-note]>div{flex:1 1 min(100%,156px)!important}
++  .dshb-team-memory [data-dsh-bots-note]>div:not(.dshb-note-actions){flex:1 1 min(100%,156px)!important}
+   .dshb-team-memory [data-dsh-bots-journal]>div{flex-wrap:wrap;column-gap:8px!important;row-gap:2px!important}
+   .dshb-team-memory [data-dsh-bots-journal]>div>span:last-child{flex-basis:100%!important}
+   .dshb-your-team-row{gap:7px}
+@@ -1133,6 +1130,57 @@
+ .dshb-lightbox-bar{position:absolute;left:0;right:0;bottom:18px;display:flex;justify-content:center;align-items:center;gap:12px;color:#fff;font-size:12.5px}
+ .dshb-lightbox-btn{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border:none;border-radius:50%;background:rgba(255,255,255,.14);color:#fff;cursor:pointer}
+ .dshb-lightbox-btn:hover{background:rgba(255,255,255,.26)}
++/* The six destination pages use one set of action and filter states. */
++.dshb-destination{--dshb-control-height:32px;--dshb-compact-control-height:28px;--dshb-control-radius:7px}
++.dshb-destination .dshb-btn{min-height:var(--dshb-control-height);height:auto;max-width:100%;padding:5px 10px;border-radius:var(--dshb-control-radius);font-weight:550;line-height:1.35;white-space:normal;text-align:center;transition:background-color .12s,border-color .12s,color .12s}
++.dshb-destination .dshb-btn:is(.dshb-btn-icon,[data-dsh-bots-tasks-more],[data-dsh-bots-needs-more],[data-dsh-bots-need-restore]){min-height:var(--dshb-compact-control-height)}
++.dshb-destination .dshb-btn-icon{width:var(--dshb-compact-control-height);padding:0;flex:none}
++.dshb-destination .dshb-btn>svg{width:14px;height:14px;flex:none}
++.dshb-destination .dshb-btn:not(.dshb-btn-primary,.dshb-btn-ghost){background:${C.base};border-color:${C.border}}
++.dshb-destination .dshb-btn-ghost{color:${C.muted};background:transparent}
++.dshb-destination .dshb-btn:hover:not(:disabled){color:${C.primary};background:${C.hover}}
++.dshb-destination .dshb-btn:active:not(:disabled){background:${C.layer2}}
++.dshb-destination .dshb-btn-primary:hover:not(:disabled){color:${C.onLabel};background:color-mix(in srgb,${C.label} 90%,${C.base});filter:none}
++.dshb-destination .dshb-btn-primary:active:not(:disabled){background:color-mix(in srgb,${C.label} 80%,${C.base})}
++.dshb-destination .dshb-btn:disabled,.dshb-destination .dshb-btn:disabled:hover{cursor:default;filter:none;opacity:.5}
++.dshb-destination .dshb-btn:not(.dshb-btn-primary,.dshb-btn-ghost):disabled{background:${C.base}}
++.dshb-destination .dshb-btn-primary:disabled,.dshb-destination .dshb-btn-primary:disabled:hover{background:${C.label};color:${C.onLabel}}
++.dshb-destination .dshb-btn[aria-pressed=true]:not(:disabled){background:${tint(C.label, 12)};color:${C.primary}}
++.dshb-destination .dshb-note-actions{display:flex;flex:none;align-items:center;gap:2px;margin-inline-start:auto}
++.dshb-destination .dshb-note-actions [data-dsh-bots-note-delete]:hover:not(:disabled){color:${C.error};background:${tint(C.error, 10)}}
++.dshb-destination .dshb-btn-ghost[data-dsh-bots-board-archived=on]{background:${tint(C.label, 12)};color:${C.primary}}
++.dshb-destination .dshb-input:not(textarea){height:var(--dshb-control-height);font-size:${SMALL}}
++.dshb-destination select.dshb-input{appearance:none;padding-inline:10px 27px;background-image:linear-gradient(45deg,transparent 49%,${C.muted} 51%),linear-gradient(135deg,${C.muted} 49%,transparent 51%);background-repeat:no-repeat;background-size:4px 4px;background-position:right 14px center,right 10px center;cursor:pointer;text-overflow:ellipsis}
++.dshb-destination select.dshb-input:hover:not(:disabled){border-color:${tint(C.label, 64)}}
++.dshb-destination .dshb-need-filter-search{position:relative}
++.dshb-destination .dshb-need-filter-search>svg{position:absolute;inset-inline-start:9px;top:9px;color:${C.muted};pointer-events:none}
++.dshb-destination .dshb-need-filter-search>.dshb-input{padding-inline-start:30px}
++.dshb-destination .dshb-chip{height:auto;min-height:var(--dshb-control-height);padding:4px 8px;border-radius:var(--dshb-control-radius);border-color:${C.border1};line-height:1.35;transition:background-color .12s,border-color .12s,color .12s}
++.dshb-destination .dshb-chip[aria-pressed=true]{color:${C.primary};border-color:${tint(C.label, 34)};background:${tint(C.label, 13)}}
++.dshb-destination .dshb-chip:active,.dshb-destination .dshb-task-rows .dshb-row:active{background:${C.layer2}}
++.dshb-destination .dshb-usage-range{display:inline-flex;flex-wrap:wrap;gap:2px;padding:2px;border-radius:9px;border:1px solid ${C.border1};background:${C.layer1};max-width:100%}
++.dshb-destination .dshb-usage-range>button{min-height:var(--dshb-compact-control-height);padding:4px 10px;border:1px solid transparent;border-radius:6px;background:transparent;color:${C.muted};font:inherit;font-size:${SMALL};font-weight:550;line-height:1.25;white-space:nowrap;cursor:pointer}
++.dshb-destination .dshb-usage-range>button:hover{color:${C.primary};background:${C.hover}}
++.dshb-destination .dshb-usage-range>button:active{background:${C.layer2}}
++.dshb-destination .dshb-usage-range>button[aria-pressed=true]{background:${C.base};border-color:${C.border};color:${C.primary};font-weight:650}
++.dshb-destination .dshb-usage-toolbar{padding-inline:var(--dshb-destination-gutter)}
++.dshb-destination .dshb-destination-text-action{display:inline-flex;align-items:center;gap:4px;min-height:24px;min-width:0;padding:2px 5px;border-radius:5px;color:${C.muted};font-size:${SMALL};line-height:1.3;text-decoration:none}
++.dshb-destination .dshb-destination-text-action:hover{color:${C.primary};background:${C.hover};text-decoration:none}
++.dshb-destination .dshb-destination-text-action:active{background:${C.layer2}}
++.dshb-destination .dshb-board-card:has(.dshb-board-open:focus-visible){outline:2px solid ${C.label};outline-offset:-2px}
++.dshb-destination .dshb-board-open{display:block;width:100%;min-width:0;padding:0;border:0;background:transparent;color:${C.primary};font:inherit;font-weight:600;text-align:start;line-height:1.4;cursor:pointer}
++.dshb-destination .dshb-board-open>span{overflow-wrap:anywhere}
++.dshb-destination :is(.dshb-chip,.dshb-usage-range>button,.dshb-destination-text-action,.dshb-btn):focus-visible{outline:2px solid ${C.label};outline-offset:2px}
++.dshb-destination .dshb-board-open:focus-visible{outline:none}
++.dshb-destination .dshb-team-template-actions{gap:6px}
++.dshb-destination .dshb-team-template-actions>.dshb-btn{min-height:var(--dshb-control-height);text-align:center}
++@container (max-width:350px){
++  .dshb-team-memory [data-dsh-bots-note]:has(.dshb-note-actions){display:grid!important;grid-template-columns:auto minmax(0,1fr);row-gap:5px}
++  .dshb-team-memory [data-dsh-bots-note]>.dshb-note-actions{grid-column:2;justify-self:end}
++}
++@media (forced-colors:active){.dshb-destination select.dshb-input{appearance:auto;background-image:none}}
++@media (prefers-reduced-motion:reduce){.dshb-destination :is(.dshb-btn,.dshb-chip,.dshb-input){transition:none}}
++
+ @keyframes dshb-blink{0%,100%{opacity:.25}50%{opacity:1}}
+ @keyframes dshb-spin{to{transform:rotate(360deg)}}
+ `;
+@@ -3969,7 +4017,7 @@
+           m.via ? h(Badge, { color: CHANNEL_COLORS[m.via] ?? C.muted, 'data-dsh-bots-via': m.via }, m.from === 'user' && m.who ? `${channelName(m.via, t)} · ${str(m.who)}` : isChatThread(m.thread) ? threadName(t, m.thread, names) : channelName(m.via, t)) : null,
+           str(m.error) ? h(Badge, { color: C.error, 'data-dsh-bots-turn-failed': true, title: str(m.error) }, t('turnFailed')) : null,
+           m.notSent === true ? h(Badge, { color: C.warn, 'data-dsh-bots-not-sent': true, title: (Array.isArray(m.choices) ? m.choices.filter(isChatThread) : []).map((key) => threadName(t, key, names)).join(t('listSep')) }, t('notSent')) : null,
+-          ticket ? h('button', { type: 'button', className: 'dshb-link dshb-activity-open', 'data-dsh-bots-event-task': ticket, onClick: () => openTicket(ticket) }, t('openTask'), Icon.arrow(11)) : null,
++          ticket ? h('button', { type: 'button', className: 'dshb-link dshb-activity-open dshb-destination-text-action', 'data-dsh-bots-event-task': ticket, onClick: () => openTicket(ticket) }, t('openTask'), Icon.arrow(11)) : null,
+         ),
+       );
+     }
+@@ -4511,10 +4559,8 @@
+       const when = row.status === 'done' && row.endedAt ? t('needDelivered', { when: fmtAgo(t, row.endedAt) }) : fmtAgo(t, row.updatedAt);
+       const chip = row.status === 'waiting' || row.status === 'failed' || (row.status === 'working' && Number(row.total) > 1);
+       return h(
+-        'div',
++        'article',
+         {
+-          role: 'button',
+-          tabIndex: 0,
+           className: 'dshb-card dshb-board-card',
+           'data-dsh-bots-need': row.id,
+           'data-status': row.status,
+@@ -4530,12 +4576,6 @@
+           },
+           onDragEnd: () => onDrag?.(null),
+           onClick: () => onOpen(row.id),
+-          onKeyDown: (e) => {
+-            if (e.key === 'Enter' || e.key === ' ') {
+-              e.preventDefault?.();
+-              onOpen(row.id);
+-            }
+-          },
+           style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', cursor: 'pointer', minWidth: 0 },
+         },
+         row.ref || chip || issueLinks(row).length
+@@ -4548,7 +4588,11 @@
+               issueLinks(row).map((l) => h('span', { key: l.ref, onClick: (e) => e.stopPropagation?.(), style: { marginLeft: 'auto' } }, h(IssueLink, { link: l }))),
+             )
+           : null,
+-        h('div', { style: { fontWeight: 600, lineHeight: 1.4, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', overflowWrap: 'anywhere' } }, str(row.title).trim() || t('untitledTask')),
++        h(
++          'button',
++          { type: 'button', className: 'dshb-board-open', onClick: (event) => { event.stopPropagation(); onOpen(row.id); } },
++          h('span', { className: 'dshb-clamp2' }, str(row.title).trim() || t('untitledTask')),
++        ),
+         latest
+           ? h(
+               'div',
+@@ -4973,6 +5017,7 @@
+           h(
+             'div',
+             { className: 'dshb-need-filter-search' },
++            Icon.search(13),
+             h(Input, {
+               type: 'search',
+               value: typed,
+@@ -5016,7 +5061,7 @@
+               h(
+                 'div',
+                 { className: 'dshb-need-card-grid', 'data-dsh-bots-board-archive': items.length },
+-                [...items].sort(byNewest).map((r) => h(BoardCard, { key: r.id, t, row: r, onOpen, action: h('button', { type: 'button', className: 'dshb-link', 'data-dsh-bots-need-restore': r.id, onClick: () => void act(r, 'unarchive'), style: { fontSize: TINY } }, t('cardRestore')) })),
++                [...items].sort(byNewest).map((r) => h(BoardCard, { key: r.id, t, row: r, onOpen, action: h(Btn, { kind: 'ghost', size: 'sm', 'data-dsh-bots-need-restore': r.id, onClick: () => void act(r, 'unarchive') }, t('cardRestore')) })),
+               )
+             : [
+                 h(
+@@ -5049,8 +5094,8 @@
+           title: t('needs'),
+           subtitle: t('needsSub'),
+           actions: [
+-            onTasks ? h(Btn, { key: 'tasks', size: 'sm', kind: 'ghost', icon: Icon.tasks(13), onClick: onTasks, 'data-dsh-bots-needs-tasks': true }, t('needsAllTasks')) : null,
+-            h(Btn, { key: 'archive', size: 'sm', kind: 'ghost', icon: view.archived ? Icon.back(12) : Icon.layers(13), onClick: () => look({ archived: !view.archived }), 'data-dsh-bots-board-archived': view.archived ? 'on' : 'off' }, view.archived ? t('boardBack') : t('boardArchived')),
++            onTasks ? h(Btn, { key: 'tasks', size: 'sm', kind: 'ghost', onClick: onTasks, 'data-dsh-bots-needs-tasks': true }, t('needsAllTasks')) : null,
++            h(Btn, { key: 'archive', size: 'sm', kind: 'ghost', icon: view.archived ? Icon.back(13) : null, onClick: () => look({ archived: !view.archived }), 'data-dsh-bots-board-archived': view.archived ? 'on' : 'off' }, view.archived ? t('boardBack') : t('boardArchived')),
+             h(Btn, { key: 'projects', size: 'sm', icon: Icon.folder(13), onClick: () => setManaging(true), 'data-dsh-bots-board-projects': true }, t('projects')),
+             h(Btn, { key: 'new', size: 'sm', kind: 'primary', icon: Icon.plus(12), onClick: () => setCreating(true), 'data-dsh-bots-board-new': true }, t('newCard')),
+           ],
+@@ -9483,26 +9528,15 @@
+       const b = botById(id);
+       return b ? b.name || `@${b.handle}` : id === 'team' ? t('teamMemoryTitle') : t('removedBot');
+     };
+-    const Seg = ({ items, value, onChange, attr }) =>
+-      h(
++    function UsageRange({ t, value, onChange }) {
++      return h(
+         'div',
+-        { role: 'tablist', style: { display: 'inline-flex', padding: 2, borderRadius: 9, background: C.layer2, gap: 2 } },
+-        items.map((it) =>
+-          h(
+-            'button',
+-            {
+-              key: it.id,
+-              type: 'button',
+-              role: 'tab',
+-              'aria-selected': value === it.id,
+-              [attr]: it.id,
+-              onClick: () => onChange(it.id),
+-              style: { height: 26, padding: '0 10px', border: 'none', borderRadius: 7, font: 'inherit', fontSize: SMALL, fontWeight: 600, cursor: 'pointer', color: value === it.id ? C.primary : C.muted, background: value === it.id ? C.layer1 : 'transparent', boxShadow: value === it.id ? '0 1px 2px rgba(0,0,0,.12)' : 'none' },
+-            },
+-            it.label,
+-          ),
++        { className: 'dshb-usage-range', role: 'group', 'aria-label': t('usageRange') },
++        ['today', '7d', '30d', '90d', 'all'].map((id) =>
++          h('button', { key: id, type: 'button', 'aria-pressed': value === id, 'data-dsh-bots-range': id, onClick: () => onChange(id) }, t(`range_${id}`)),
+         ),
+       );
++    }
+     function Tile({ label, value, sub, delta, attr }) {
+       return h(
+         'div',
+@@ -9707,171 +9741,185 @@
+     function UsageView({ t, bots }) {
+       const [range, setRange] = useState('7d');
+       const [bot, setBot] = useState('');
++      const botFilter = useRef(null);
++      const selectReportBot = (id) => {
++        setBot(bot === id ? '' : id);
++        botFilter.current?.focus();
++      };
+       const [prices, setPrices] = useState(false);
+-      const { data, failed, reload } = useJson(`usage?range=${range}&tz=${tzNow()}${bot ? `&bot=${encodeURIComponent(bot)}` : ''}`, 30_000);
+-      const tot = data?.totals;
+-      const prev = data?.prev;
+-      const empty = tot && tot.calls === 0;
+-      const allTickets = usageTickets(data);
+       const [moreTasks, setMoreTasks] = useState(false);
+-      const TASK_ROWS = 8;
+-      const tickets = moreTasks ? allTickets : allTickets.slice(0, TASK_ROWS);
+-      const tokenDelta = pctDelta(tot?.tokens, prev?.tokens);
+-      const runDelta = pctDelta(tot?.tasks, prev?.tasks);
++      const path = `usage?range=${range}&tz=${tzNow()}${bot ? `&bot=${encodeURIComponent(bot)}` : ''}`;
+       return h(
+         'div',
+         { className: 'dshb-destination dshb-usage-destination', 'data-dsh-bots-usage': true },
+         h(DestinationHeader, {
+           title: t('usage'),
+           subtitle: t('usageSub'),
+-          actions: h(Btn, { size: 'sm', icon: Icon.edit(12), onClick: () => setPrices(true), 'data-dsh-bots-prices': true }, t('prices')),
++          actions: h(Btn, { size: 'sm', onClick: () => setPrices(true), 'data-dsh-bots-prices': true }, t('prices')),
+         }),
+         h(
+           'div',
+           { className: 'dshb-usage-toolbar' },
+-          h(Seg, { attr: 'data-dsh-bots-range', value: range, onChange: setRange, items: ['today', '7d', '30d', '90d', 'all'].map((id) => ({ id, label: t(`range_${id}`) })) }),
+-          h('select', { className: 'dshb-input dshb-destination-bot-filter', 'data-dsh-bots-usage-bot': true, value: bot, onChange: (e) => setBot(e.target.value), 'aria-label': t('filterBot') }, h('option', { value: '' }, t('allBots')), bots.map((b) => h('option', { key: b.id, value: b.id }, b.name || `@${b.handle}`))),
++          h(UsageRange, { t, value: range, onChange: setRange }),
++          h('select', { ref: botFilter, className: 'dshb-input dshb-destination-bot-filter', 'data-dsh-bots-usage-bot': true, value: bot, onChange: (e) => setBot(e.target.value), 'aria-label': t('filterBot') }, h('option', { value: '' }, t('allBots')), bots.map((b) => h('option', { key: b.id, value: b.id }, b.name || `@${b.handle}`))),
+         ),
+         h(
+           'div',
+           { className: 'dshb-destination-scroll dshb-scroll' },
+-          !data
+-            ? h('div', { className: 'dshb-destination-read-state', role: 'status' }, t(failed ? 'unavailable' : 'loading'))
+-            : h(
+-                'div',
+-                { className: 'dshb-usage-content' },
+-                h(
+-                  'dl',
+-                  { className: 'dshb-usage-metrics' },
+-                  h(UsageMetric, { attr: 'tokens', label: t('tileTokens'), value: fmtNum(tot.tokens), sub: t('tileCacheRate', { pct: Math.round((tot.cacheRate ?? 0) * 100) }), delta: tokenDelta ? t('vsPrev', { delta: tokenDelta }) : '' }),
+-                  h(UsageMetric, { attr: 'cost', label: t('tileCost'), value: fmtCost(tot.cost), sub: tot.unpriced > 0 ? t('tileUnpriced', { tokens: fmtNum(tot.unpriced) }) : '' }),
+-                  h(UsageMetric, { attr: 'runs', label: t('tileRuns'), value: String(tot.tasks ?? 0), delta: runDelta ? t('vsPrev', { delta: runDelta }) : '' }),
+-                  h(UsageMetric, { attr: 'calls', label: t('tileCalls'), value: String(tot.calls ?? 0), sub: t('tileInOut', { input: fmtNum(tot.input + tot.cacheRead + tot.cacheWrite), output: fmtNum(tot.output) }) }),
+-                ),
+-                empty ? h('div', { className: 'dshb-destination-read-state' }, t('noUsage')) : usageSection(t('usageChart'), h(UsageChart, { key: `${range}:${bot}`, t, data }), 'chart'),
+-                empty
+-                  ? null
+-                  : h(
+-                      'div',
+-                      { className: 'dshb-usage-breakdown' },
+-                      usageSection(
+-                        t('byBot'),
+-                        h(Table, {
+-                          attr: 'data-dsh-bots-usage-bots',
+-                          head: [th(t('colBot')), th(t('colRunCount'), true), th(t('colTokens'), true), th(t('colCost'), true)],
+-                          rows: data.bots.map((r) => h('tr', { key: r.bot, onClick: () => setBot(bot === r.bot ? '' : r.bot), style: { cursor: 'pointer' } }, td(h('button', {
+-                            type: 'button', className: 'dshb-usage-row-action', 'aria-pressed': bot === r.bot,
+-                            onClick: (event) => { event.stopPropagation(); setBot(bot === r.bot ? '' : r.bot); },
+-                          }, h(BotCell, { t, id: r.bot }))), td(String(r.tasks), true), td(fmtNum(r.tokens), true), td(fmtCost(r.cost), true))),
+-                        }),
+-                      ),
+-                      usageSection(
+-                        t('byModel'),
+-                        h(Table, {
+-                          attr: 'data-dsh-bots-usage-models',
+-                          head: [th(t('colModel')), th(t('colCalls'), true), th(t('colTokens'), true), th(t('colCost'), true)],
+-                          rows: data.models.map((r) =>
+-                            h(
+-                              'tr',
+-                              { key: `${r.provider}/${r.model}` },
+-                              td(h('span', { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } }, h('span', { className: 'dshb-mono', style: { fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: r.model }, r.model), h('span', { style: { fontSize: TINY, color: C.faint } }, r.provider))),
+-                              td(String(r.calls), true),
+-                              td(fmtNum(r.tokens), true),
+-                              td(r.priced ? fmtCost(r.cost) : h('button', { type: 'button', className: 'dshb-link', style: { fontSize: TINY }, onClick: () => setPrices(r.model) }, t('setPrice')), true),
+-                            ),
+-                          ),
+-                        }),
+-                      ),
+-                      usageSection(
+-                        t('byKind'),
+-                        h(Table, {
+-                          attr: 'data-dsh-bots-usage-kinds',
+-                          head: [th(''), th(t('colCalls'), true), th(t('colTokens'), true), th(t('colCost'), true)],
+-                          rows: data.kinds.map((r) => h('tr', { key: r.kind }, td(t(`work_${r.kind}`)), td(String(r.calls), true), td(fmtNum(r.tokens), true), td(fmtCost(r.cost), true))),
+-                        }),
+-                      ),
+-                      tickets.length
+-                        ? usageSection(
+-                            t('byTask'),
+-                            h(
+-                              'div',
+-                              { style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 } },
+-                              h(Table, {
+-                              attr: 'data-dsh-bots-usage-tickets',
+-                              head: [th(t('colTask')), th(t('colRunCount'), true), th(t('colTokens'), true), th(t('colCost'), true)],
+-                              rows: tickets.map((r) =>
+-                                h(
+-                                  'tr',
+-                                  { key: r.id, 'data-dsh-bots-usage-ticket': r.id, onClick: () => openTicket(r.id), style: { cursor: 'pointer' } },
+-                                  td(
+-                                    h(
+-                                      'span',
+-                                      { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } },
+-                                      h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 } }, h('button', {
+-                                        type: 'button', className: 'dshb-usage-row-action', title: taskTitle(t, r),
+-                                        onClick: (event) => { event.stopPropagation(); openTicket(r.id); },
+-                                      }, taskTitle(t, r)), h(StageChip, { t, stage: r.stage })),
+-                                      h('span', { style: { fontSize: TINY, color: C.faint } }, botName(t, r.bot)),
+-                                    ),
+-                                  ),
+-                                  td(String(r.runs ?? 0), true),
+-                                  td(fmtNum(r.tokens), true),
+-                                  td(fmtCost(r.cost), true),
+-                                ),
+-                              ),
+-                              }),
+-                              allTickets.length > TASK_ROWS ? h('button', { type: 'button', className: 'dshb-link', 'data-dsh-bots-usage-more-tasks': true, style: { fontSize: TINY, alignSelf: 'flex-start' }, onClick: () => setMoreTasks((v) => !v) }, moreTasks ? t('showLess') : t('usageAllTasks', { n: allTickets.length })) : null,
+-                            ),
+-                          )
+-                        : null,
+-                      data.schedules.length
+-                        ? usageSection(
+-                            t('bySchedule'),
+-                            h(Table, {
+-                              attr: 'data-dsh-bots-usage-schedules',
+-                              head: [th(t('colTask')), th(t('colRuns'), true), th(t('colTokens'), true), th(t('colCost'), true)],
+-                              rows: data.schedules.map((r) => h('tr', { key: r.id }, td(h('span', { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } }, h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: r.title }, r.title), h('span', { style: { fontSize: TINY, color: C.faint } }, botName(t, r.bot)))), td(String(r.runs), true), td(fmtNum(r.tokens), true), td(fmtCost(r.cost), true))),
+-                            }),
+-                          )
+-                        : null,
++          h(UsageReport, { key: path, t, path, bot, selectReportBot, prices, setPrices, moreTasks, setMoreTasks }),
++        ),
++      );
++    }
++
++    function UsageReport({ t, path, bot, selectReportBot, prices, setPrices, moreTasks, setMoreTasks }) {
++      const { data, failed, reload } = useJson(path, 30_000);
++      const tot = data?.totals;
++      const prev = data?.prev;
++      const empty = tot && tot.calls === 0;
++      const allTickets = usageTickets(data);
++      const TASK_ROWS = 8;
++      const tickets = moreTasks ? allTickets : allTickets.slice(0, TASK_ROWS);
++      const tokenDelta = pctDelta(tot?.tokens, prev?.tokens);
++      const runDelta = pctDelta(tot?.tasks, prev?.tasks);
++      return h(
++        React.Fragment,
++        null,
++        !data
++          ? h('div', { className: 'dshb-destination-read-state', role: 'status' }, t(failed ? 'unavailable' : 'usageLoading'))
++          : h(
++              'div',
++              { className: 'dshb-usage-content' },
++              h(
++                'dl',
++                { className: 'dshb-usage-metrics' },
++                h(UsageMetric, { attr: 'tokens', label: t('tileTokens'), value: fmtNum(tot.tokens), sub: t('tileCacheRate', { pct: Math.round((tot.cacheRate ?? 0) * 100) }), delta: tokenDelta ? t('vsPrev', { delta: tokenDelta }) : '' }),
++                h(UsageMetric, { attr: 'cost', label: t('tileCost'), value: fmtCost(tot.cost), sub: tot.unpriced > 0 ? t('tileUnpriced', { tokens: fmtNum(tot.unpriced) }) : '' }),
++                h(UsageMetric, { attr: 'runs', label: t('tileRuns'), value: String(tot.tasks ?? 0), delta: runDelta ? t('vsPrev', { delta: runDelta }) : '' }),
++                h(UsageMetric, { attr: 'calls', label: t('tileCalls'), value: String(tot.calls ?? 0), sub: t('tileInOut', { input: fmtNum(tot.input + tot.cacheRead + tot.cacheWrite), output: fmtNum(tot.output) }) }),
++              ),
++              empty ? h('div', { className: 'dshb-destination-read-state' }, t('noUsage')) : usageSection(t('usageChart'), h(UsageChart, { t, data }), 'chart'),
++              empty
++                ? null
++                : h(
++                    'div',
++                    { className: 'dshb-usage-breakdown' },
++                    usageSection(
++                      t('byBot'),
++                      h(Table, {
++                        attr: 'data-dsh-bots-usage-bots',
++                        head: [th(t('colBot')), th(t('colRunCount'), true), th(t('colTokens'), true), th(t('colCost'), true)],
++                        rows: data.bots.map((r) => h('tr', { key: r.bot, onClick: () => selectReportBot(r.bot), style: { cursor: 'pointer' } }, td(h('button', {
++                          type: 'button', className: 'dshb-usage-row-action', 'aria-pressed': bot === r.bot,
++                          onClick: (event) => { event.stopPropagation(); selectReportBot(r.bot); },
++                        }, h(BotCell, { t, id: r.bot }))), td(String(r.tasks), true), td(fmtNum(r.tokens), true), td(fmtCost(r.cost), true))),
++                      }),
+                     ),
+-                empty || data.tasks.length === 0
+-                  ? null
+-                  : usageSection(
+-                      t('recentRuns'),
++                    usageSection(
++                      t('byModel'),
+                       h(Table, {
+-                        attr: 'data-dsh-bots-usage-tasks',
+-                        cols: [null, 124, 104, 72, 84],
+-                        head: [th(t('colRun')), th(t('colBot')), th(t('colWhen')), th(t('colTokens'), true), th(t('colCost'), true)],
+-                        rows: data.tasks.map((r) =>
++                        attr: 'data-dsh-bots-usage-models',
++                        head: [th(t('colModel')), th(t('colCalls'), true), th(t('colTokens'), true), th(t('colCost'), true)],
++                        rows: data.models.map((r) =>
+                           h(
+                             'tr',
+-                            { key: r.id, 'data-dsh-bots-usage-task': r.id },
+-                            td(
+-                              h(
+-                                'span',
+-                                { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } },
+-                                h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: r.title }, r.title),
+-                                h(
+-                                  'span',
+-                                  { style: { fontSize: TINY, color: C.faint, display: 'inline-flex', gap: 6, alignItems: 'center' } },
+-                                  triggerText(t, r),
+-                                  r.status === 'running' ? h(Badge, { color: C.ok }, t('taskRunning')) : r.status === 'error' || r.status === 'stopped' ? h(Badge, { color: C.error }, t(`taskState_${r.status}`)) : null,
+-                                  runTicket(r) ? h('button', { type: 'button', className: 'dshb-link', 'data-dsh-bots-usage-run-task': runTicket(r), onClick: () => openTicket(runTicket(r)), style: { fontSize: TINY } }, t('openTask')) : null,
+-                                ),
+-                              ),
+-                            ),
+-                            td(h(BotCell, { t, id: r.bot })),
+-                            td(h('span', { style: { color: C.muted, fontSize: TINY, whiteSpace: 'nowrap' } }, fmtDate(r.end ?? r.start))),
++                            { key: `${r.provider}/${r.model}` },
++                            td(h('span', { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } }, h('span', { className: 'dshb-mono', style: { fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: r.model }, r.model), h('span', { style: { fontSize: TINY, color: C.faint } }, r.provider))),
++                            td(String(r.calls), true),
+                             td(fmtNum(r.tokens), true),
+-                            td(fmtCost(r.cost), true),
++                            td(r.priced ? fmtCost(r.cost) : h('button', { type: 'button', className: 'dshb-link', style: { fontSize: TINY }, onClick: () => setPrices(r.model) }, t('setPrice')), true),
+                           ),
+                         ),
+                       }),
+-                      'recent',
+                     ),
+-              ),
+-        ),
++                    usageSection(
++                      t('byKind'),
++                      h(Table, {
++                        attr: 'data-dsh-bots-usage-kinds',
++                        head: [th(''), th(t('colCalls'), true), th(t('colTokens'), true), th(t('colCost'), true)],
++                        rows: data.kinds.map((r) => h('tr', { key: r.kind }, td(t(`work_${r.kind}`)), td(String(r.calls), true), td(fmtNum(r.tokens), true), td(fmtCost(r.cost), true))),
++                      }),
++                    ),
++                    tickets.length
++                      ? usageSection(
++                          t('byTask'),
++                          h(
++                            'div',
++                            { style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 } },
++                            h(Table, {
++                            attr: 'data-dsh-bots-usage-tickets',
++                            head: [th(t('colTask')), th(t('colRunCount'), true), th(t('colTokens'), true), th(t('colCost'), true)],
++                            rows: tickets.map((r) =>
++                              h(
++                                'tr',
++                                { key: r.id, 'data-dsh-bots-usage-ticket': r.id, onClick: () => openTicket(r.id), style: { cursor: 'pointer' } },
++                                td(
++                                  h(
++                                    'span',
++                                    { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } },
++                                    h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 } }, h('button', {
++                                      type: 'button', className: 'dshb-usage-row-action', title: taskTitle(t, r),
++                                      onClick: (event) => { event.stopPropagation(); openTicket(r.id); },
++                                    }, taskTitle(t, r)), h(StageChip, { t, stage: r.stage })),
++                                    h('span', { style: { fontSize: TINY, color: C.faint } }, botName(t, r.bot)),
++                                  ),
++                                ),
++                                td(String(r.runs ?? 0), true),
++                                td(fmtNum(r.tokens), true),
++                                td(fmtCost(r.cost), true),
++                              ),
++                            ),
++                            }),
++                            allTickets.length > TASK_ROWS ? h('button', { type: 'button', className: 'dshb-link dshb-destination-text-action', 'data-dsh-bots-usage-more-tasks': true, style: { fontSize: TINY, alignSelf: 'flex-start' }, onClick: () => setMoreTasks((v) => !v) }, moreTasks ? t('showLess') : t('usageAllTasks', { n: allTickets.length })) : null,
++                          ),
++                        )
++                      : null,
++                    data.schedules.length
++                      ? usageSection(
++                          t('bySchedule'),
++                          h(Table, {
++                            attr: 'data-dsh-bots-usage-schedules',
++                            head: [th(t('colTask')), th(t('colRuns'), true), th(t('colTokens'), true), th(t('colCost'), true)],
++                            rows: data.schedules.map((r) => h('tr', { key: r.id }, td(h('span', { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } }, h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: r.title }, r.title), h('span', { style: { fontSize: TINY, color: C.faint } }, botName(t, r.bot)))), td(String(r.runs), true), td(fmtNum(r.tokens), true), td(fmtCost(r.cost), true))),
++                          }),
++                        )
++                      : null,
++                  ),
++              empty || data.tasks.length === 0
++                ? null
++                : usageSection(
++                    t('recentRuns'),
++                    h(Table, {
++                      attr: 'data-dsh-bots-usage-tasks',
++                      cols: [null, 124, 104, 72, 84],
++                      head: [th(t('colRun')), th(t('colBot')), th(t('colWhen')), th(t('colTokens'), true), th(t('colCost'), true)],
++                      rows: data.tasks.map((r) =>
++                        h(
++                          'tr',
++                          { key: r.id, 'data-dsh-bots-usage-task': r.id },
++                          td(
++                            h(
++                              'span',
++                              { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } },
++                              h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: r.title }, r.title),
++                              h(
++                                'span',
++                                { style: { fontSize: TINY, color: C.faint, display: 'inline-flex', gap: 6, alignItems: 'center' } },
++                                triggerText(t, r),
++                                r.status === 'running' ? h(Badge, { color: C.ok }, t('taskRunning')) : r.status === 'error' || r.status === 'stopped' ? h(Badge, { color: C.error }, t(`taskState_${r.status}`)) : null,
++                                runTicket(r) ? h('button', { type: 'button', className: 'dshb-link dshb-destination-text-action', 'data-dsh-bots-usage-run-task': runTicket(r), onClick: () => openTicket(runTicket(r)), style: { fontSize: TINY } }, t('openTask')) : null,
++                              ),
++                            ),
++                          ),
++                          td(h(BotCell, { t, id: r.bot })),
++                          td(h('span', { style: { color: C.muted, fontSize: TINY, whiteSpace: 'nowrap' } }, fmtDate(r.end ?? r.start))),
++                          td(fmtNum(r.tokens), true),
++                          td(fmtCost(r.cost), true),
++                        ),
++                      ),
++                    }),
++                    'recent',
++                  ),
++            ),
+         prices ? h(PricesModal, { t, focus: typeof prices === 'string' ? prices : '', onClose: () => (setPrices(false), void reload()) }) : null,
+       );
+     }
+@@ -9951,12 +9999,20 @@
+     /** A note's last day (Bots 0.16), as its row says it: until then, or past. */
+     const untilText = (t, n, today) => (!n?.until ? '' : today && n.until < today && !n.pinned ? t('noteExpired', { date: n.until }) : t('noteUntil', { date: n.until }));
+     /** A list of memory notes the user can add to, edit, pin and delete; a note may have a last day (`until`, Bots 0.16). */
+-    function NotesEditor({ t, scope, notes, today = '', reload, toast }) {
++    function NotesEditor({ t, scope, notes, today = '', reload, toast, showActions = false }) {
+       const [text, setText] = useState('');
+       const [kind, setKind] = useState('fact');
+       const [until, setUntil] = useState('');
+       const [q, setQ] = useState('');
+       const [editing, setEditing] = useState(null);
++      const editor = useRef(null);
++      const returnFocusTo = useRef(null);
++      useLayoutEffect(() => {
++        if (!showActions || editing || !returnFocusTo.current) return;
++        const buttons = editor.current?.querySelectorAll('[data-dsh-bots-note-edit]') ?? [];
++        [...buttons].find((button) => button.dataset.dshBotsNoteEdit === returnFocusTo.current)?.focus();
++        returnFocusTo.current = null;
++      }, [editing, showActions]);
+       const put = (note, ok) =>
+         postJson('memory/put', { scope, note }).then((r) => {
+           if (r?.ok) {
+@@ -9983,6 +10039,10 @@
+             void refreshState();
+           } else toast(r?.reason || t('actionFailed'), 'error');
+         });
++      const editNote = (note) => {
++        if (showActions) returnFocusTo.current = note.id;
++        setEditing({ id: note.id, text: note.text, until: str(note.until) });
++      };
+       const needle = q.trim().toLowerCase();
+       const list = (notes ?? [])
+         .filter((n) => !needle || n.text.toLowerCase().includes(needle))
+@@ -9990,12 +10050,12 @@
+         .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updated - a.updated);
+       return h(
+         'div',
+-        { 'data-dsh-bots-notes': scope, style: { display: 'flex', flexDirection: 'column', gap: 10 } },
++        { ref: showActions ? editor : undefined, 'data-dsh-bots-notes': scope, style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+         h(
+           'div',
+           { style: { display: 'flex', gap: 8 } },
+           h(Input, { value: text, placeholder: t('addNote'), maxLength: 400, 'data-dsh-bots-note-input': true, onChange: (e) => setText(e.target.value), onKeyDown: (e) => e.key === 'Enter' && !e.isComposing && add(), style: { flex: 1 } }),
+-          h('select', { className: 'dshb-input', value: kind, onChange: (e) => setKind(e.target.value), style: { width: 110 } }, NOTE_KINDS.map((k) => h('option', { key: k, value: k }, t(`note_${k}`)))),
++          h('select', { className: 'dshb-input', value: kind, 'aria-label': showActions ? t('noteCategory') : undefined, onChange: (e) => setKind(e.target.value), style: { width: 110 } }, NOTE_KINDS.map((k) => h('option', { key: k, value: k }, t(`note_${k}`)))),
+           h(Input, { type: 'date', value: until, title: t('untilLabel'), 'aria-label': t('untilLabel'), 'data-dsh-bots-note-until': true, onChange: (e) => setUntil(e.target.value), style: { width: 150, flex: 'none' } }),
+           h(Btn, { kind: 'primary', icon: Icon.plus(13), disabled: !text.trim(), onClick: add, 'data-dsh-bots-note-add': true }, t('add')),
+         ),
+@@ -10013,20 +10073,37 @@
+                   editing?.id === n.id
+                     ? h(
+                         'div',
+-                        { style: { flex: 1, display: 'flex', gap: 6 } },
+-                        h(Input, { value: editing.text, maxLength: 400, onChange: (e) => setEditing({ ...editing, text: e.target.value }), onKeyDown: (e) => e.key === 'Enter' && !e.isComposing && put({ id: n.id, text: editing.text, until: editing.until }), style: { flex: 1, height: 28 } }),
+-                        h(Input, { type: 'date', value: editing.until, title: t('untilLabel'), 'aria-label': t('untilLabel'), 'data-dsh-bots-note-edit-until': n.id, onChange: (e) => setEditing({ ...editing, until: e.target.value }), style: { width: 150, flex: 'none', height: 28 } }),
++                        {
++                          style: { flex: 1, display: 'flex', gap: 6 },
++                          onKeyDown: showActions ? (event) => {
++                            if (event.key !== 'Escape' || event.isComposing || event.nativeEvent?.isComposing) return;
++                            event.preventDefault();
++                            setEditing(null);
++                          } : undefined,
++                        },
++                        h(Input, { value: editing.text, autoFocus: showActions, 'aria-label': showActions ? t('edit') : undefined, maxLength: 400, onChange: (e) => setEditing({ ...editing, text: e.target.value }), onKeyDown: (e) => {
++                          if (e.key === 'Enter' && !e.isComposing && (!showActions || !e.nativeEvent?.isComposing)) void put({ id: n.id, text: editing.text, until: editing.until });
++                        }, style: { flex: 1, height: showActions ? undefined : 28 } }),
++                        h(Input, { type: 'date', value: editing.until, title: t('untilLabel'), 'aria-label': t('untilLabel'), 'data-dsh-bots-note-edit-until': n.id, onChange: (e) => setEditing({ ...editing, until: e.target.value }), style: { width: 150, flex: 'none', height: showActions ? undefined : 28 } }),
+                         h(Btn, { size: 'sm', kind: 'primary', onClick: () => put({ id: n.id, text: editing.text, until: editing.until }), 'data-dsh-bots-note-save': n.id }, t('save')),
+                         h(Btn, { size: 'sm', kind: 'ghost', onClick: () => setEditing(null) }, t('cancel')),
+                       )
+                     : h(
+                         'div',
+                         { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 } },
+-                        h('span', { style: { fontSize: SMALL, color: C.primary, lineHeight: 1.5, wordBreak: 'break-word', cursor: 'text' }, onClick: () => setEditing({ id: n.id, text: n.text, until: str(n.until) }) }, n.text),
++                        h('span', { style: { fontSize: SMALL, color: C.primary, lineHeight: 1.5, wordBreak: 'break-word', cursor: 'text' }, onClick: () => editNote(n) }, n.text),
+                         h('span', { style: { fontSize: TINY, color: C.faint } }, [t(`src_${n.source}`), fmtAgo(t, n.updated), untilText(t, n, today)].filter(Boolean).join(' · ')),
+                       ),
+-                  h('button', { type: 'button', className: 'dshb-link', title: n.pinned ? t('unpin') : t('pin'), 'data-dsh-bots-note-pin': n.id, onClick: () => put({ id: n.id, pinned: !n.pinned }), style: { color: n.pinned ? '#d99a00' : C.faint, display: 'inline-flex', paddingTop: 2 } }, Icon.star(13)),
+-                  h('button', { type: 'button', className: 'dshb-link', title: t('delete'), 'data-dsh-bots-note-delete': n.id, onClick: () => remove(n.id), style: { color: C.faint, display: 'inline-flex', paddingTop: 2 } }, Icon.trash(13)),
++                  showActions ? h(
++                    'div',
++                    { className: 'dshb-note-actions' },
++                    editing?.id === n.id ? null : h(Btn, { kind: 'ghost', size: 'sm', icon: Icon.edit(13), title: t('edit'), 'data-dsh-bots-note-edit': n.id, onClick: () => editNote(n) }),
++                    h(Btn, { kind: 'ghost', size: 'sm', icon: Icon.star(13), title: t(n.pinned ? 'unpin' : 'pin'), 'aria-label': t('pin'), 'aria-pressed': Boolean(n.pinned), 'data-dsh-bots-note-pin': n.id, onClick: () => put({ id: n.id, pinned: !n.pinned }) }),
++                    h(Btn, { kind: 'ghost', size: 'sm', icon: Icon.trash(13), title: t('delete'), 'data-dsh-bots-note-delete': n.id, onClick: () => remove(n.id) }),
++                  ) : [
++                  h('button', { key: 'pin', type: 'button', className: 'dshb-link', title: n.pinned ? t('unpin') : t('pin'), 'data-dsh-bots-note-pin': n.id, onClick: () => put({ id: n.id, pinned: !n.pinned }), style: { color: n.pinned ? '#d99a00' : C.faint, display: 'inline-flex', paddingTop: 2 } }, Icon.star(13)),
++                  h('button', { key: 'delete', type: 'button', className: 'dshb-link', title: t('delete'), 'data-dsh-bots-note-delete': n.id, onClick: () => remove(n.id), style: { color: C.faint, display: 'inline-flex', paddingTop: 2 } }, Icon.trash(13)),
++                  ],
+                 ),
+               ),
+             ),
+@@ -10107,7 +10184,7 @@
+     function ProjectNotes({ t, project, toast, onChanged }) {
+       const { data, reload } = useJson(`memory?bot=${encodeURIComponent(project.id)}`, 20_000);
+       const again = () => Promise.resolve(reload()).then(() => onChanged?.());
+-      return data ? h(NotesEditor, { t, scope: project.id, notes: data.notes ?? [], today: data.today, reload: again, toast }) : h('div', { style: { fontSize: SMALL, color: C.faint } }, t('loading'));
++      return data ? h(NotesEditor, { t, scope: project.id, showActions: true, notes: data.notes ?? [], today: data.today, reload: again, toast }) : h('div', { style: { fontSize: SMALL, color: C.faint } }, t('loading'));
+     }
+     /** The projects' memory (Bots 0.16): pick a project, see and edit its notes. */
+     function ProjectMemory({ t, projects, toast, onChanged }) {
+@@ -10146,7 +10223,7 @@
+       const last = data?.dream?.lastAt;
+       const subtitle = !st ? '' : !st.dream ? t('dreamOff') : last ? `${t('lastDream', { when: fmtAgo(t, last) })} · ${t('dreamDaily', { time: st.dreamTime })}` : t('neverDreamed', { time: st.dreamTime });
+       const sections = [
+-        { id: 'notes', title: 'teamNotes', hint: 'teamNotesHint', body: data ? h(NotesEditor, { t, scope: 'team', notes: data.notes, today: data.today, reload, toast }) : t('loading') },
++        { id: 'notes', title: 'teamNotes', hint: 'teamNotesHint', body: data ? h(NotesEditor, { t, scope: 'team', showActions: true, notes: data.notes, today: data.today, reload, toast }) : t('loading') },
+         { id: 'project', title: 'projectMemory', hint: 'projectMemoryHint', body: data ? h(ProjectMemory, { t, projects: Array.isArray(data.projects) ? data.projects : [], toast, onChanged: reload }) : t('loading') },
+         {
+           id: 'digests',
+@@ -10183,7 +10260,7 @@
+           title: t('teamMemoryTitle'),
+           subtitle,
+           actions: [
+-            h(Btn, { key: 'settings', kind: 'ghost', size: 'sm', icon: Icon.edit(12), onClick: onSettings }, t('settings')),
++            h(Btn, { key: 'settings', kind: 'ghost', size: 'sm', icon: Icon.gear(13), onClick: onSettings }, t('settings')),
+             h(Btn, { key: 'dream', kind: 'primary', size: 'sm', icon: busy ? h('span', { className: 'dshb-spinner' }) : Icon.sparkle(13), disabled: busy, onClick: dream, 'data-dsh-bots-dream': true }, busy ? t('dreaming') : t('dreamNow')),
+           ],
+         }),
+@@ -10863,7 +10940,7 @@
+                       ),
+                       h('span', null, t('teamBotCount', { n: bots.length })),
+                     ),
+-                    h(Btn, { kind: 'ghost', size: 'sm', icon: Icon.edit(13), title: t('editTeam'), 'aria-label': `${t('editTeam')} · ${name}`, onClick: () => onEditTeam(team.id), 'data-dsh-bots-your-team-edit': team.id }),
++                    h(Btn, { kind: 'ghost', size: 'sm', icon: Icon.edit(13), title: t('editTeam'), 'aria-label': `${t('editTeam')} · ${name}`, onClick: () => onEditTeam(team.id), 'data-dsh-bots-your-team-edit': team.id }, t('edit')),
+                   ),
+                 );
+               }),
+@@ -10901,8 +10978,8 @@
+           h(
+             'div',
+             { className: 'dshb-team-template-actions' },
+-            h(Btn, { kind: 'primary', size: 'sm', icon: Icon.team(13), disabled: busy, onClick: () => onHire(team), 'aria-label': `${t('hireTeam')} · ${name}`, 'data-dsh-bots-hire': team.id }, t('hireTeam')),
+-            h(Btn, { kind: 'ghost', size: 'sm', onClick: () => onDetail(team), 'aria-label': `${t('teamDetails')} · ${name}`, 'data-dsh-bots-team-detail': team.id }, t('teamDetails')),
++            h(Btn, { size: 'sm', onClick: () => onDetail(team), 'aria-label': `${t('teamDetails')} · ${name}`, 'data-dsh-bots-team-detail': team.id }, t('teamDetails')),
++            h(Btn, { kind: 'ghost', size: 'sm', disabled: busy, onClick: () => onHire(team), 'aria-label': `${t('hireTeam')} · ${name}`, 'data-dsh-bots-hire': team.id }, t('hireTeam')),
+           ),
+         ),
+       );
+@@ -12819,6 +12896,9 @@
+         other: 'Other',
+         removedBot: 'Removed bot',
+         range_today: 'Today',
++        usageRange: 'Usage period',
++        usageLoading: 'Loading usage…',
++        noteCategory: 'Note category',
+         range_7d: '7 days',
+         range_30d: '30 days',
+         range_90d: '90 days',
+@@ -14057,6 +14137,9 @@
+         other: '其他',
+         removedBot: '已删除的 Bot',
+         range_today: '今天',
++        usageRange: '用量时间范围',
++        usageLoading: '正在加载用量…',
++        noteCategory: '笔记类型',
+         range_7d: '7 天',
+         range_30d: '30 天',
+         range_90d: '90 天',

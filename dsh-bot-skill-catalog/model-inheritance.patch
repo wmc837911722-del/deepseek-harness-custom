@@ -1,0 +1,132 @@
+--- a/index.js
++++ b/index.js
+@@ -315,7 +315,9 @@
+ 
+   // --- which bot a conversation belongs to ---------------------------------------------
+   /** Ticket Sessions the controller named something other than `ticket-<id>`. */
+-  const otherTicketSessions = new Set();
++  const otherTicketSessions = new Set(tickets.list()
++    .map(ticket => ticket.sessionId)
++    .filter(id => typeof id === 'string' && !id.startsWith('ticket-')));
+   /** The ticket a Session runs, if it is a ticket Session. */
+   const ticketOf = (sessionId) => (typeof sessionId === 'string' && (sessionId.startsWith('ticket-') || otherTicketSessions.has(sessionId)) ? tickets.bySession(sessionId) : undefined);
+   // --- what each bot does right now (the panel's live status) -----------------------------
+@@ -564,6 +566,15 @@
+       }
+     }
+     installed.set(sessionId, { agent, botId: bot.id, catalogNames: new Set(Object.values(skillNames)), signature: signatureOf(bot, sessionId), disposers });
++  }
++
++  function selectionOf(model) {
++    return { provider: model.provider, model: model.model, ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}) };
++  }
++
++  // Harness deduplicates model.select against the persisted pending or last-used choice.
++  function syncBotModel(agent, bot) {
++    if (bot?.model && agent?.model) agent.model.select(selectionOf(bot.model));
+   }
+ 
+   function reconcile(agent) {
+@@ -575,6 +586,7 @@
+       if (rec) uninstall(sessionId);
+       return;
+     }
++    syncBotModel(agent, bot);
+     if (rec && rec.agent === agent && rec.signature === signatureOf(bot, sessionId)) return;
+     if (rec) uninstall(sessionId);
+     install(agent, bot);
+@@ -601,6 +613,27 @@
+   };
+   ctx.inject?.(['agents'], (scope) => {
+     scope.on('agent/created', ({ agent }) => reconcile(agent));
++    scope.on('agent/status', ({ agent, status }) => {
++      if (status === 'running') syncBotModel(agent, botOfSession(agent.session.id));
++    });
++    // The host can seed or edit a session selection after the agent was attached.
++    // Session journals reject reentrant appends. Reconcile after publication and let
++    // the Agent keep the immutable selection it already captured for an in-flight step.
++    scope.on('session/event', (session, event) => {
++      if (event.type !== 'model/selection') return;
++      const model = botOfSession(session.id)?.model;
++      if (!model || (model.provider === event.data.provider && model.model === event.data.model
++        && model.reasoningEffort === event.data.reasoningEffort)) return;
++      queueMicrotask(() => {
++        const agent = installed.get(session.id)?.agent;
++        if (agent?.session !== session) return;
++        try {
++          syncBotModel(agent, botOfSession(session.id));
++        } catch (error) {
++          ctx.logger?.warn?.(`bots: could not restore the configured model for ${session.id}: ${error?.message ?? error}`);
++        }
++      });
++    });
+     scope.on('agent/disposed', (payload) => {
+       const id = payload?.agent?.session?.id ?? payload?.agent?.id;
+       if (id && installed.get(id)?.agent === payload?.agent) installed.delete(id);
+@@ -730,14 +763,7 @@
+       } catch {
+         // A title is cosmetic.
+       }
+-      const fresh = store.get(bot.id) ?? bot;
+-      if (fresh.model) {
+-        try {
+-          agent.model?.select?.(selectionOf(fresh.model));
+-        } catch {
+-          // The default model stays.
+-        }
+-      }
++      syncBotModel(agent, store.get(bot.id) ?? bot);
+     }
+     return id;
+   }
+@@ -758,7 +784,6 @@
+   }
+ 
+   // --- models ----------------------------------------------------------------------------
+-  const selectionOf = (m) => ({ provider: m.provider, model: m.model, ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}) });
+   /** The model a bot runs on now: its own choice, its conversation's, else the Harness default. */
+   function modelOfBot(bot) {
+     if (bot?.model) return selectionOf(bot.model);
+@@ -1553,14 +1578,7 @@
+     } catch {
+       // A title is cosmetic.
+     }
+-    const fresh = store.get(bot.id) ?? bot;
+-    if (fresh.model) {
+-      try {
+-        agent.model?.select?.(selectionOf(fresh.model));
+-      } catch {
+-        // The default model stays.
+-      }
+-    }
++    syncBotModel(agent, store.get(bot.id) ?? bot);
+   }
+   /** A discussion's Session again: taken out of the archive when it was put there. Null when it cannot come back. */
+   async function reopenDiscussion(d) {
+@@ -2653,13 +2671,6 @@
+       else await controller.rename?.({ sessionId: id, title });
+     } catch {
+       // A title is cosmetic.
+-    }
+-    if (bot.model) {
+-      try {
+-        agent.model?.select?.(selectionOf(bot.model));
+-      } catch {
+-        // The default model stays.
+-      }
+     }
+     return agent;
+   }
+@@ -4606,11 +4617,7 @@
+     const live = agents();
+     const ids = [bot.sessionId, ...discussions.list({ botId: bot.id, archived: false }).map((d) => d.sessionId), ...tickets.list({ botId: bot.id, open: true }).map((t) => t.sessionId)].filter(Boolean);
+     for (const id of ids) {
+-      try {
+-        live?.get?.(id)?.model?.select?.(selectionOf(bot.model));
+-      } catch {
+-        // Kept on its current model.
+-      }
++      syncBotModel(live?.get?.(id), bot);
+     }
+   }
+ 

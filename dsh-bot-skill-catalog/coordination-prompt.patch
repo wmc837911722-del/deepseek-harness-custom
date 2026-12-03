@@ -1,0 +1,70 @@
+--- a/lib/prompt.mjs
++++ b/lib/prompt.mjs
+@@ -41,7 +41,7 @@
+  * What a team's lead reads (Bots 0.15): it gets the team's work, plans it, hands parts to its teammates
+  * and answers once; and what a member of a led team reads: the work comes to it from the lead.
+  */
+-function teamRoleLines(bot, roster, teamNames = {}) {
++function teamRoleLines(bot, roster, teamNames = {}, { ticket, tickets } = {}) {
+   if (bot.role === 'primary' || !bot.team) return [];
+   const team = teamNames[bot.team] ?? bot.team;
+   const lead = leadIn(roster, bot.team);
+@@ -52,14 +52,17 @@
+     '',
+     `## You lead ${team}`,
+     `${mates.length ? `Your teammates: ${mates.map((b) => `@${b.handle}`).join(', ')}. ` : ''}The dispatcher hands the team's work to you, and the person may give it to you directly. You do the main part yourself and bring the others in:`,
+-    '- When the work is more than one piece, plan it first; a plan bigger than a quick fix you check with the person before the work starts.',
+-    '- Hand the parts to your teammates with `bot_send_message` (independent ones at once): each opens a task whose report comes back to you. Then put the results together and answer once.',
++    '- Plan multi-part work and check a plan bigger than a quick fix with the person before starting it. Carry out an already approved plan under its existing conditions.',
++    ...(ticket ? ['- When combining results, sub-task reports return to this task automatically. Deliver the combined result in your task report.']
++      : tickets ? ['- When combining results in your own conversation, pass `report_to: "me"` on those assignments. Deliver one combined answer when the necessary reports arrive.']
++      : []),
+     "- Work for another team goes to that team's lead, or, in a team without one, to the bot whose role fits.",
+   ];
+ }
+ 
+ const LANGUAGE_LINE = '- Write to the user in the language they use (Chinese or English). Between bots, use the language of the task you were given.';
+-const MANAGE_LINE = '- `bot_list` shows the team with each bot\'s skills and apps; `bot_create`, `bot_update` and `bot_delete` manage bots when the user asks for it or a new specialist is clearly needed.';
++const MANAGE_LINE = '- Use `bot_list` when the roster lacks current details such as skills, apps or availability. `bot_create`, `bot_update` and `bot_delete` manage bots when the user asks for it or a new specialist is clearly needed.';
++const HANDOFF_LINE = '- Once the roster and your role identify an authorized recipient, delegate with `bot_send_message` in this step. Send ready, independent assignments in the same model response. Start dependent work once its prerequisites and required approvals are met.';
+ const SCHEDULE_NOTICE_LINE = '- Ignore "[SCHEDULE CHANGE]" notices: they need no reply.';
+ 
+ /**
+@@ -216,6 +219,7 @@
+   lines.push(roster.length > 1 ? 'These bots work for the same user and can message each other:' : 'You are the only bot so far.');
+   if (roster.length > 1) lines.push(...rosterLines(roster, bot.id, extra.teamNames));
+   lines.push('', '## Working with other bots', ...(ticket ? TICKET_TEAM : router ? routerTeam(bot.handle) : homeTickets ? HOME_TICKETS_TEAM : HANDS_ON_TEAM));
++  if (others.length) lines.push(HANDOFF_LINE);
+   if (others.length && bot.role === 'primary') lines.push(teamHelpersLine(router));
+   if (ticket) {
+     const direct = reportsGoDirect(ticket);
+@@ -231,7 +235,8 @@
+             '- Your plain text reaches no one: only reports do. Put everything the person needs in the report (nobody sees this conversation); after a `done` report, end your turn with only ' + NO_REPLY + '.',
+           ]
+         : ['- Your plain text reaches no one: only reports do. Put everything the requester needs in the report (it cannot see this conversation); after a `done` report, end your turn with only ' + NO_REPLY + '.']),
+-      '- Asking another bot opens a sub-task; its report comes back here by itself.',
++      '- Report on this task with a status and omit `to`. Use `to` when assigning separate work. A colleague named in the brief is not automatically the requester.',
++      '- Sub-task reports arrive here automatically. Continue newly unblocked work. If a combined result still needs other reports, end this turn and resume when they arrive.',
+       '- Messages from the person about this task may arrive here directly. Take them into account and answer them in a report.',
+       `- \`bot_recall\` reads this task (\`ticket/${ticket.id}\`), its parent and sub-tasks, and the threads it belongs to.`,
+     );
+@@ -278,7 +283,7 @@
+         : `@${p.handle} is the dispatcher. When work you receive needs a skill another bot has, you may message that bot directly.`,
+     );
+   }
+-  lines.push(...teamRoleLines(bot, roster, extra.teamNames));
++  lines.push(...teamRoleLines(bot, roster, extra.teamNames, extra));
+   const skills = bot.skills.filter((s) => s.enabled);
+   if (skills.length > 0) {
+     lines.push('', '## Your skills');
+--- a/index.js
++++ b/index.js
+@@ -4880,7 +4880,7 @@
+       name: 'bot_send_message',
+       description: [
+         'Message another bot, or report on the task this conversation works on. Make the text self-contained: the other bot cannot see this conversation. Do not reply to acknowledgements.',
+-        "- To delegate: `to` (the bot's @handle) and `text`. From a bot's own conversation or a task this opens a task (ticket) that the bot works on in a conversation of its own; from elsewhere it drops the text into that bot's own conversation; the result says which. Either way the call returns at once and the answer (a report, or a bot message) arrives here by itself: never wait or poll for it.",
++        "- To delegate: `to` (the bot's @handle) and `text`. From a bot's own conversation or a task this opens a task (ticket) that the bot works on in a conversation of its own; from elsewhere it drops the text into that bot's own conversation; the result says which. The call returns at once. A sub-task reports back to its parent automatically. The reporting destination for a new home task is described below. Never wait or poll for a reply.",
+         '- When this turn involves several topics or chats, name the one a new task is for with `thread` (as its message header shows it), so its answer goes there.',
+         '- When the dispatcher only routes, a message to it opens no task: it goes into its own conversation, and it passes on to the person what they should know. Work goes to the teammate who does it.',
+         '- A task from a topic or chat answers the person there itself; pass `report_to: "me"` to get its reports back instead (to combine several results).',

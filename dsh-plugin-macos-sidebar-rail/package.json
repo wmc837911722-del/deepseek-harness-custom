@@ -1,0 +1,23 @@
+{
+  "name": "dsh-plugin-macos-sidebar-rail",
+  "version": "0.1.1",
+  "private": true,
+  "description": "Keep Harness's native sidebar icons visible when collapsed on macOS.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": ["index.mjs", "client.js", "cordis.patch.yml"],
+  "engines": { "dsh": "0.2.2-rc.5" },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-layout"]
+    },
+    "bundle": { "patch": "./cordis.patch.yml" }
+  }
+}

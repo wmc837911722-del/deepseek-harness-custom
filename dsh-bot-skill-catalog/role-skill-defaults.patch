@@ -1,0 +1,68 @@
+--- a/index.js
++++ b/index.js
+@@ -37,6 +37,7 @@
+ import { randomUUID } from 'node:crypto';
+ 
+ import { createStore, initialsOf, slugify, SKILL_RE, PALETTE, MAX_SKILLS, MAX_SKILLS_ON } from './lib/store.mjs';
++import { addRolePersonaDefaults, addRoleSkillDefaults } from './lib/role-skill-defaults.mjs';
+ import { catalog as appCatalog, CATEGORIES, IMAGES_PLUGIN, mcpConfigFor } from './lib/apps.mjs';
+ import { ABILITIES } from './lib/abilities.mjs';
+ import { SKILL_SOURCES, importGithubSkill, importUrlSkill, inMagpieLibrary, linkLocalSkill, listGithubSkills, listLocalSkills, listMagpieSkills, magpieLibraryDir, mergeImported, parseGithub, readLinkedSkill, resolveLocalPath } from './lib/skills.mjs';
+@@ -239,7 +240,13 @@
+   const nowMs = deps.now ?? Date.now;
+   const setTimer = deps.setTimeout ?? setTimeout;
+   const clearTimer = deps.clearTimeout ?? clearTimeout;
+-  const store = createStore(dir);
+   const settings = createSettings(dir);
++  const roleTeamName = (bot) =>
++    settings.get().teams?.[bot.team]?.name ?? TEAMS.find(team => team.id === bot.team)?.name.zh;
++  const roleSkillDefaults = (bot) => addRoleSkillDefaults(bot, roleTeamName(bot));
++  const store = createStore(dir, {
++    defaultsForNewBot: roleSkillDefaults,
++    personaForNewBot: (bot) => addRolePersonaDefaults(bot, roleTeamName(bot)),
++  });
+   const ledger = createLedger(dir);
+   const memory = createMemory(join(dir, 'memory'));
+@@ -6681,6 +6682,15 @@
+         return { ok: true, ...(await listGithubSkills(loc, { signal: AbortSignal.timeout(60_000) })) };
+       },
+     },
++    'skills/apply-role-defaults': {
++      post: ({ botId }) => {
++        const bot = store.get(botId);
++        if (!bot) return { ok: false, reason: 'no such bot' };
++        const skills = roleSkillDefaults(bot);
++        const saved = skills.length === bot.skills.length ? bot : store.save({ id: bot.id, skills });
++        return { ok: true, bot: publicBot(saved) };
++      },
++    },
+     'skills/import': {
+       post: async (body) => {
+         const bot = store.get(String(body.botId ?? ''));
+--- a/lib/store.mjs
++++ b/lib/store.mjs
+@@ -237,8 +237,9 @@
+ /**
+  * The store under `dir`.
+  * @param {string} dir
+- */
+-export function createStore(dir) {
++ * @param {{defaultsForNewBot?: (input: object) => object[], personaForNewBot?: (input: object) => string | undefined}} [options] Skills to normalize on first save, including those explicitly supplied.
++ */
++export function createStore(dir, { defaultsForNewBot, personaForNewBot } = {}) {
+   const file = join(dir, 'bots.json');
+   const log = join(dir, 'messages.jsonl');
+   let state = { version: 0, bots: [] };
+@@ -354,7 +355,11 @@
+       reload();
+       const prev = input?.id ? state.bots.find((b) => b.id === input.id) : undefined;
+       if (input?.id && !prev) throw new Error(`no bot with id ${input.id}`);
+-      const bot = normalizeBot({ ...input, ...(prev ? {} : { createdBy: createdBy ?? input?.createdBy }) }, prev, state.bots.length);
++      const draft = prev ? input : { ...input, createdBy: createdBy ?? input?.createdBy };
++      // The first bot becomes the primary even when the caller supplied no role.
++      if (!prev && state.bots.length > 0 && personaForNewBot) draft.persona = personaForNewBot(draft);
++      if (!prev && state.bots.length > 0 && defaultsForNewBot) draft.skills = defaultsForNewBot(draft);
++      const bot = normalizeBot(draft, prev, state.bots.length);
+       if (bot.handle === '') bot.handle = slugify(bot.name);
+       if (!HANDLE_RE.test(bot.handle)) throw new Error(`handle "${bot.handle}" must be lowercase letters, digits and dashes`);
+       if (!prev && state.bots.some((b) => b.handle === bot.handle)) {

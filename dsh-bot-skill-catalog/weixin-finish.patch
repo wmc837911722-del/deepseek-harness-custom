@@ -1,0 +1,112 @@
+--- a/index.js
++++ b/index.js
+@@ -2839,19 +2839,19 @@
+   // Auto-parked home conversations have no worker ticket to hold an incoming report. Keep it on
+   // the child until the original home has accepted it, including across a restart or temporary offline state.
+   const homeDeliveries = new Map();
+-  function deliverHomeNotice(t, message, mode = 'steer') {
++  function deliverHomeNotice(t, message, mode = 'steer', noticeKey = message.key, stillNeeded = () => true) {
+     const sid = t.requester.sessionId;
+     const deliveryId = JSON.stringify([sid, message.key]);
+     if (homeDeliveries.has(deliveryId)) return homeDeliveries.get(deliveryId);
+     const deliver = async () => {
+-      const stillOwns = () => t.requester.sessionId === sid && isHomeOf(store.get(t.requester.botId), sid) &&
++      const stillOwns = () => stillNeeded() && t.requester.sessionId === sid && isHomeOf(store.get(t.requester.botId), sid) &&
+         !service(ctx, 'workspaceRegistry')?.archivedSessionIds?.includes(sid);
+       if (!stillOwns()) return false;
+       const agent = (await service(ctx, 'sessionController')?.resolveAgent?.(sid))?.agent;
+       if (!agent || agent.session.id !== sid || !stillOwns()) return false;
+       const sent = await sendTo(agent, { ...message, mode, canDeliver: stillOwns, confirmSaved: mode === 'steer' });
+       if (sent.dropped) return false;
+-      acknowledgeNotice(t, message.key);
++      acknowledgeNotice(t, noticeKey);
+       return true;
+     };
+     const delivery = deliver().finally(() => homeDeliveries.delete(deliveryId));
+@@ -2865,9 +2865,48 @@
+     tickets.patch(t.id, { requesterNotices: rest.length ? rest : undefined });
+   }
+ 
+-  async function recoverRequesterNotices() {
++  function isWeixinCompletion(t, notice) {
++    const report = notice.directPanel?.report;
++    return !t.parentId && !t.requester?.ticketId && report?.status === 'done' &&
++      notice.key === `receipt:${t.id}:${report.at}`;
++  }
++
++  async function deliverReportNotice(t, notice) {
++    if (!isWeixinCompletion(t, notice)) return notifyRequester(t, notice.text, notice);
++    if (!tickets.flush() || !verifiedDirectHandoff(t)) return false;
++    const { report, rowId } = notice.directPanel;
++    if (t.ended?.by !== 'worker' || t.ended.outcome !== 'done' || t.ended.at !== report.at) {
++      // A retry or closure superseded this report. Its own actionable notice is separate.
++      acknowledgeNotice(t, notice.key);
++      return false;
++    }
++    const state = () => {
++      try {
++        return service(ctx, 'botWeixinTicketDelivery')?.state?.(t.id, t.requester.sessionId, rowId, report.at);
++      } catch (error) {
++        ctx.logger?.warn?.(`bots: could not read WeChat delivery state for task ${t.id}: ${error?.message ?? error}`);
++        return null;
++      }
++    };
++    const status = state();
++    if (status === 'sent') {
++      acknowledgeNotice(t, notice.key);
++      return true;
++    }
++    // The IM sender owns retries. Keep the durable receipt while the transport
++    // is offline, pending or in flight. A quarantined claim needs a human check.
++    if (status !== 'uncertain') return false;
++    return deliverHomeNotice(t, {
++      key: `action:weixin-delivery:${t.id}:${report.at}`,
++      content: [{ type: 'text', text: `[Action required] WeChat delivery for task ${t.id} could not be confirmed. Request a manual delivery check in the original Bot panel. Do not resend the report or send a new WeChat message.` }],
++      source: { kind: 'agent-message', form: 'relay', ...(t.sessionId ? { senderSessionId: t.sessionId } : {}) },
++    }, 'steer', notice.key, () => state() === 'uncertain');
++  }
++
++  async function recoverRequesterNotices(weixinCompletionsOnly = false) {
+     for (const t of tickets.list()) {
+       for (const notice of t.requesterNotices ?? []) {
++        if (weixinCompletionsOnly && !isWeixinCompletion(t, notice)) continue;
+         try {
+           if (!tickets.flush()) return;
+           if (notice.directPanel) {
+@@ -2876,13 +2915,17 @@
+                 (t.showIn && t.showIn !== notice.directPanel.thread)) continue;
+             showReport(t, notice.directPanel.report, notice.directPanel.rowId);
+           }
+-          await notifyRequester(t, notice.text, notice);
++          await deliverReportNotice(t, notice);
+         } catch (error) {
+           ctx.logger?.warn?.(`bots: notice for original requester of ${t.id} is still pending: ${error?.message ?? error}`);
+         }
+       }
+     }
+   }
++
++  // Hints carry no ticket contents and never establish that a delivery succeeded.
++  // Startup and upkeep also reconcile notices if either plugin missed an event.
++  ctx.on('dsh-im/weixin-ticket-deliveries-updated', () => recoverRequesterNotices(true), { global: true });
+ 
+   /** A notice for the requester's Session (steered; `inject` for one that need not wake it). */
+   async function notifyRequester(t, text, { key, mode = 'steer', blocks = [] } = {}) {
+@@ -3135,7 +3178,7 @@
+       } else if (directHandoff && !waits) {
+         const directPanel = { thread: record.origin.threadKey, rowId: `msg-handoff-${record.id}-${index}-${report.at}`, report };
+         notice = status === 'done'
+-          ? { key: `receipt:${record.id}:${report.at}`, text: `[Completion receipt] Task ${record.id} has finished. The original channel handles delivery of its result. Continue any dependent work. Otherwise end this turn without sending another message.`, directPanel }
++          ? { key: `receipt:${record.id}:${report.at}`, directPanel }
+           : { key: `action:${record.id}:${status}:${index}:${report.at}`, text: `[Action required] The original channel delivers only a finished result. Resolve this worker's request before that can happen.\n\n${reportRelayText(record, report, cardCtx())}`, directPanel };
+       }
+       return notice;
+@@ -3153,7 +3196,7 @@
+       relayed = true;
+       if (next.requester?.kind === 'session') {
+         if (directHandoff) {
+-          if (notice) await notifyRequester(next, notice.text, notice);
++          if (notice) await deliverReportNotice(next, notice);
+         } else {
+           await notifyRequester(next, shownNoticeText(next, report, { ...cardCtx(), where: shown.where }), { mode: 'inject', key: `shown:${next.id}:${index}:${report.at}` });
+         }

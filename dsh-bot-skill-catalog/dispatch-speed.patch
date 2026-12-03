@@ -1,0 +1,96 @@
+--- a/lib/teams.mjs
++++ b/lib/teams.mjs
+@@ -1,3 +1,5 @@
++import { createHash } from 'node:crypto';
++
+ /**
+  * Ready-made bot teams for the situations people reach for a bot team in:
+  * a one-person company (OPC) that needs a whole staff, and work that is
+@@ -373,6 +375,58 @@
+   if (bot?.handle && word(`@${bot.handle}`)) return true;
+   const first = String(bot?.name ?? '').trim().split(/\s+/)[0] ?? '';
+   return first.length >= 3 && /^[A-Za-z0-9_-]+$/.test(first) && word(first);
++}
++
++// Contact assistants are provisioned from one TraceMemo account. Verify that the active
++// connection still backs this handle before the chairperson's short display name can address it.
++function boundContactName(bot) {
++  const label = /^董事长助理\s*·\s*(.+)$/u.exec(bot.name ?? '')?.[1]?.trim();
++  if (!label || [...label].length < 2 || !/^wx-[a-f0-9]{24}$/.test(bot.handle ?? '')) return '';
++  const links = (bot.apps ?? []).filter(a => a.enabled && a.template === 'mcp-stdio' && a.serverName === 'secretary');
++  const args = links.length === 1 && links[0].config?.args;
++  if (!Array.isArray(args) || args.length !== 3 || args[1] !== 'context' || typeof args[2] !== 'string' || !args[2]) return '';
++  const expected = 'wx-' + createHash('sha256').update(args[2]).digest('hex').slice(0, 24);
++  return expected === bot.handle ? label : '';
++}
++
++/** Decide whether the person's request explicitly selected this member of a led team. */
++export function turnNamesBot(texts, bot, roster) {
++  // DSH IM prepends source/reply context and appends a host-authored file manifest.
++  // Names inside those envelopes cannot select a worker.
++  texts = texts.map(text => String(text ?? '').trim()
++    .replace(/^(?:<dsh_im_(source|source_guidance|reply_to)>[\s\S]*?<\/dsh_im_\1>\s*)+/u, '')
++    .split(/(?:^|\n)\s*<dsh_im_files>/u, 1)[0].trim());
++
++  const requests = texts.map(text => {
++    if (/(?:不要|别|不用|无需|不必|先不|暂不|禁止|请勿)\s*(?:再|直接)?\s*(?:找|给|派|交|查|看|分析|转|联系|委托|分给|安排|处理)/u.test(text)) return '';
++    const opening = text.split(/[\r\n「『“"'：:]/u, 1)[0].trim();
++    return /^[>`]/u.test(opening) ? '' : opening;
++  });
++  if (!/^wx-[a-f0-9]{24}$/.test(bot.handle ?? '')) {
++    if (requests.some(text => namesBot(text, bot))) return true;
++    const label = String(bot.name ?? '').trim();
++    return /\p{Script=Han}/u.test(label) && [...label].length >= 2 &&
++      roster.filter(member => member.name === bot.name).length === 1 &&
++      requests.some(text => new RegExp('^(?:请|让|找|交给|派给|安排|请教|咨询)?\\s*' + escapeRe(label) + '(?=$|[\\s\\p{P}]|处理|负责|帮|去|看|做|先)', 'u').test(text));
++  }
++  if (texts.length !== 1 || !roster.some(member => ['office-coordinator', 'secretary-coordinator'].includes(member.handle) && member.lead && member.team === bot.team)) return false;
++  const label = boundContactName(bot);
++  if (!label) return false;
++  const text = texts[0];
++  const matches = roster.filter(member => {
++    const other = boundContactName(member);
++    return other && (text.includes(other) || text.includes('@' + member.handle));
++  });
++  if (matches.length !== 1 || matches[0].id !== bot.id) return false;
++  const request = requests[0];
++  const role = escapeRe(label);
++  const handle = escapeRe('@' + bot.handle);
++  const polite = '^(?:(?:请|麻烦)(?:你)?\\s*)?(?:(?:帮我|替我|我想|我要|我|你)\\s*)?';
++  const action = '(?:看(?:看|一下)?|查看|分析|回复|怎么回(?:复)?|找|交给|派给|安排|让|给)';
++  const end = '(?=$|[\\s\\p{P}]|的|最近|怎么|发的|昨天|今天|上次|聊天|微信|回复)';
++  return new RegExp(polite + action + '\\s*(?:' + role + '|' + handle + ')' + end, 'u').test(request) ||
++    new RegExp('^' + handle + '(?=$|[\\s\\p{P}])', 'u').test(request) ||
++    new RegExp('^' + role + '[\\s，,、]+(?:我(?:该|要)?怎么回|帮我看|看看|分析|怎么回)', 'u').test(request);
+ }
+ 
+ /** `daily HH:MM` / `weekly 1,3 HH:MM` → a Schedule timing in `zone`. */
+--- a/index.js
++++ b/index.js
+@@ -40,7 +40,7 @@
+ import { catalog as appCatalog, CATEGORIES, IMAGES_PLUGIN, mcpConfigFor } from './lib/apps.mjs';
+ import { ABILITIES } from './lib/abilities.mjs';
+ import { SKILL_SOURCES, importGithubSkill, importUrlSkill, inMagpieLibrary, linkLocalSkill, listGithubSkills, listLocalSkills, listMagpieSkills, magpieLibraryDir, mergeImported, parseGithub, readLinkedSkill, resolveLocalPath } from './lib/skills.mjs';
+-import { ADDED_LEADS, OLD_LEADS, TEAMS, namesBot, ownTeamView, teamIdFor, teamTiming, teamView } from './lib/teams.mjs';
++import { ADDED_LEADS, OLD_LEADS, TEAMS, turnNamesBot, ownTeamView, teamIdFor, teamTiming, teamView } from './lib/teams.mjs';
+ import { deskTasksOfLead, planLeadMigration, planTeamMigration } from './lib/team-migration.mjs';
+ import { maskedApp, scanExternalMcp } from './lib/mcp-import.mjs';
+ import { createUnfurler } from './lib/unfurl.mjs';
+@@ -4661,7 +4661,7 @@
+   const tools = [
+     defineTool({
+       name: 'bot_list',
+-      description: "List the user's bots: handle, name, role, team, status, bio, skills, apps and scheduled tasks. Use it before delegating to find the right bot.",
++      description: "List the user's bots with status, skills, apps and schedules. The roster in your system prompt already identifies each teammate and lead. When it identifies the right assignee, call bot_send_message immediately; use this tool when you need details missing from that roster.",
+       parameters: {},
+       output: { schema: anyValue, render: (_a, v) => text(v.text), presentationMeta: (_a, v) => lossless({ bots: v.bots }) },
+       isConcurrencySafe: () => true,
+@@ -4933,7 +4933,7 @@
+         // work past its lead only when the person named that member in this turn.
+         if (routing) {
+           const lead = leadOf(named);
+-          if (lead && lead.id !== named.id && !turnAsks.some((a) => namesBot(a.text, named))) {
++          if (lead && lead.id !== named.id && !turnNamesBot(turnAsks.map((a) => a.text), named, store.list())) {
+             throw new Error(`@${named.handle} is on ${teamNamesNow()[named.team] ?? named.team}, which @${lead.handle} leads: hand the team's work to @${lead.handle}, which plans it and brings in @${named.handle} and the others when they are needed. Hand it to @${named.handle} directly only when the person names @${named.handle} themselves.`);
+           }
+         }

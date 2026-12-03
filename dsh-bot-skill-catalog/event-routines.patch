@@ -1,0 +1,426 @@
+--- a/index.js
++++ b/index.js
+@@ -36,6 +36,7 @@
+ import { fileURLToPath } from 'node:url';
+ import { randomUUID } from 'node:crypto';
+ 
++import { createEventSchedules } from './lib/event-schedules.mjs';
+ import { installSkillPreload } from './lib/skill-preload.mjs';
+ import { DESKTOP_TOOL, desktopInput, desktopOperatorOf, desktopTool } from './lib/desktop-operator.mjs';
+ import { createDesktopClient, desktopRuntimeAvailable } from './lib/desktop-client.mjs';
+@@ -3705,6 +3706,7 @@
+     }
+     await recoverRequesterNotices();
+     await recoverWeixinSummaries();
++    await recoverEventSchedules();
+     await watch(now);
+     tickets.flush();
+     tickets.prune();
+@@ -3721,6 +3723,7 @@
+     .catch((error) => ctx.logger?.warn?.(`bots: task recovery: ${error?.message ?? error}`))
+     .then(() => recoverRequesterNotices())
+     .then(() => recoverWeixinSummaries())
++    .then(() => recoverEventSchedules())
+     .then(() => migrateTeams())
+     .catch((error) => ctx.logger?.warn?.(`bots: team migration: ${error?.message ?? error}`))
+     .then(() => pump())
+@@ -4767,6 +4770,52 @@
+     const sessionId = await ensureSession(bot);
+     return entryView(await schedule().create({ title: t, prompt: p, timing, target: { kind: 'session', sessionId } }, actor));
+   }
++
++  let eventSchedulesActive = true;
++  const eventScheduleAction = async (botId, id) => {
++    const bot = store.get(botId);
++    if (!bot?.sessionId) return undefined;
++    const service = schedule();
++    const entry = typeof service.view === 'function' ? await service.view({ id }) : (await service.catalog()).find((task) => task.id === id);
++    return entry?.target?.kind === 'session' && entry.target.sessionId === store.get(botId)?.sessionId ? entry : undefined;
++  };
++  const eventSchedules = createEventSchedules({
++    directory: join(dir, 'event-schedules'),
++    findTicket: (id) => tickets.get(id),
++    findSchedule: eventScheduleAction,
++    runSchedule: async ({ botId, ticketId, scheduleId, prompt, sessionId }) => {
++      const bot = store.get(botId);
++      if (!eventSchedulesActive || !sessionId || bot?.sessionId !== sessionId) return false;
++      const target = await agentOf(bot);
++      const enabled = await eventScheduleAction(botId, scheduleId);
++      if (enabled?.status !== 'active' || enabled.prompt !== prompt || enabled.target.sessionId !== sessionId) return false;
++      // Capture the approved prompt instead of asking native run(id) to re-read a mutable schedule.
++      const result = await sendTo(target, {
++        content: [{ type: 'text', text: prompt }], source: { kind: 'schedule' },
++        mode: 'followup', key: `schedule-event:${ticketId}`, confirmSaved: true,
++        canDeliver: () => eventSchedulesActive && target.session?.id === sessionId && store.get(botId)?.sessionId === sessionId,
++      });
++      return !result.dropped;
++    },
++    flushTickets: () => tickets.flush(),
++    isActive: () => eventSchedulesActive,
++    now: nowMs,
++  });
++  const eventScheduleWarning = (error) => ctx.logger?.warn?.(`bots: event schedules: ${error?.message ?? error}`);
++  const recoverEventSchedules = () => eventSchedules.recover().catch(eventScheduleWarning);
++  ctx.effect(() => {
++    const unsubscribe = tickets.onChange((ticket) => {
++      if (ticket?.ended?.by === 'worker' && ticket.ended.outcome === 'done') {
++        queueMicrotask(() => {
++          if (eventSchedulesActive) void eventSchedules.observe(ticket).catch(eventScheduleWarning);
++        });
++      }
++    });
++    return () => {
++      eventSchedulesActive = false;
++      unsubscribe();
++    };
++  }, 'bots: observe successful task completion for opt-in schedules');
+ 
+   // --- bot lifecycle helpers -----------------------------------------------------------
+   async function removeBot(bot) {
+@@ -7199,6 +7248,33 @@
+         }
+       },
+     },
++    'schedules/events': {
++      get: (url) => {
++        const bot = store.get(url.searchParams.get('bot') ?? '');
++        if (!bot) return { ok: false, reason: 'no such Bot' };
++        const items = eventSchedules.list(bot.id);
++        const enrolled = new Set(items.map((item) => item.ticketId));
++        const sources = tickets.list({ botId: bot.id, open: true, archived: false })
++          .filter((ticket) => !enrolled.has(ticket.id)).slice(0, 100)
++          .map(({ id, title }) => ({ id, title }));
++        return { ok: true, items, sources };
++      },
++      post: async (body) => {
++        const bot = store.get(String(body.botId ?? ''));
++        if (!bot) return { ok: false, reason: 'no such Bot' };
++        return { ok: true, item: await eventSchedules.add({
++          botId: bot.id, ticketId: body.ticketId, scheduleId: body.scheduleId,
++          confirmed: body.confirmed, expectedPrompt: body.expectedPrompt,
++        }) };
++      },
++    },
++    'schedules/events/cancel': {
++      post: (body) => {
++        const bot = store.get(String(body.botId ?? ''));
++        if (!bot) return { ok: false, reason: 'no such Bot' };
++        return { ok: true, item: eventSchedules.cancel(bot.id, body.ticketId) };
++      },
++    },
+     'schedules/save': {
+       post: async (body) => {
+         const bot = store.get(String(body.botId ?? ''));
+--- a/client.js
++++ b/client.js
+@@ -7274,6 +7274,7 @@
+                     }),
+                   ),
+           ),
++          h(EventScheduleRules, { key: bot.id, t, botId: bot.id, schedules: list, toast }),
+         ),
+         confirm
+           ? h(Confirm, {
+@@ -7288,6 +7289,98 @@
+       );
+     }
+ 
++    function EventScheduleRules({ t, botId, schedules, toast }) {
++      const { data, failed, reload } = useJson(`schedules/events?bot=${encodeURIComponent(botId)}`, SCHEDULE_POLL_MS);
++      const [draft, setDraft] = useState(null);
++      const [busy, setBusy] = useState(false);
++      const [error, setError] = useState('');
++      const sources = Array.isArray(data?.sources) ? data.sources : [];
++      const targets = schedules.filter((task) => task.status === 'active');
++      const rules = Array.isArray(data?.items) ? data.items : [];
++      const source = sources.find((task) => task.id === draft?.ticketId);
++      const target = targets.find((task) => task.id === draft?.scheduleId);
++      const confirmed = Boolean(target && typeof target.prompt === 'string' && draft?.confirmedPrompt === target.prompt);
++      const change = (field, value) => setDraft((before) => ({ ...before, [field]: value, confirmedPrompt: null }));
++      const act = async (path, payload, onSuccess) => {
++        setBusy(true);
++        setError('');
++        try {
++          const result = await postJson(path, { botId, ...payload });
++          if (!result?.ok) {
++            setError(result?.reason || t('actionFailed'));
++            return;
++          }
++          onSuccess?.();
++          void reload();
++        } catch {
++          setError(t('actionFailed'));
++        } finally {
++          setBusy(false);
++        }
++      };
++      const save = (event) => {
++        event.preventDefault();
++        if (busy || !source || !target || !confirmed) return;
++        void act('schedules/events', { ticketId: source.id, scheduleId: target.id, confirmed, expectedPrompt: draft.confirmedPrompt }, () => {
++          setDraft(null);
++          toast(t('eventRuleSaved'));
++        });
++      };
++      return h(
++        'div',
++        { 'data-dsh-bots-event-rules': true },
++        h(
++          Section,
++          {
++            title: t('eventRules'),
++            hint: t('eventRuleHint'),
++            right: draft || !sources.length || !targets.length ? null : h(Btn, {
++              size: 'sm', icon: Icon.plus(12), onClick: () => { setError(''); setDraft({ ticketId: '', scheduleId: '', confirmedPrompt: null }); },
++              'data-dsh-bots-event-create': true,
++            }, t('eventRuleCreate')),
++          },
++          !data ? h('div', { role: 'status', style: { color: C.muted, fontSize: SMALL } }, t(failed ? 'eventRulesUnavailable' : 'loading')) : null,
++          draft
++            ? h(
++                'form',
++                { onSubmit: save, className: 'dshb-card', style: { display: 'grid', gap: 10 }, 'data-dsh-bots-event-form': true },
++                h(Field, { label: t('eventSource') },
++                  h('select', { className: 'dshb-input', value: draft.ticketId, disabled: busy, onChange: (e) => change('ticketId', e.target.value), 'data-dsh-bots-event-source': true },
++                    h('option', { value: '' }, t('eventChooseSource')),
++                    sources.map((item) => h('option', { key: item.id, value: item.id }, item.title)),
++                  )),
++                h(Field, { label: t('eventSchedule') },
++                  h('select', { className: 'dshb-input', value: draft.scheduleId, disabled: busy, onChange: (e) => change('scheduleId', e.target.value), 'data-dsh-bots-event-target': true },
++                    h('option', { value: '' }, t('eventChooseSchedule')),
++                    targets.map((item) => h('option', { key: item.id, value: item.id }, item.title)),
++                  )),
++                target?.prompt ? h('div', { style: { color: C.muted, fontSize: SMALL } }, h(Clamp, { t, text: target.prompt, lines: 3 })) : null,
++                h('label', { style: { display: 'flex', alignItems: 'flex-start', gap: 7, fontSize: SMALL } },
++                  h('input', { type: 'checkbox', checked: confirmed, disabled: busy || !target?.prompt, onChange: (e) => setDraft({ ...draft, confirmedPrompt: e.target.checked ? target.prompt : null }), 'data-dsh-bots-event-confirm': true }),
++                  t('eventConfirm'),
++                ),
++                h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 7 } },
++                  h(Btn, { disabled: busy, onClick: () => { setDraft(null); setError(''); } }, t('cancel')),
++                  h(Btn, { type: 'submit', kind: 'primary', disabled: busy || !source || !target || !confirmed, 'data-dsh-bots-event-save': true }, t('eventRuleEnable')),
++                ),
++              )
++            : null,
++          error ? h('div', { role: 'alert', style: { color: C.error, fontSize: SMALL } }, error) : null,
++          rules.map((rule) =>
++            h('div', { key: rule.ticketId, className: 'dshb-card', 'data-dsh-bots-event-rule': rule.ticketId, style: { display: 'flex', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' } },
++              h('div', { style: { flex: '1 1 190px', minWidth: 0, overflowWrap: 'anywhere' } },
++                h('div', { style: { fontWeight: 600 } }, rule.title),
++                h('div', { style: { color: C.muted, fontSize: SMALL } }, t('eventRuleAction', { title: rule.scheduleTitle })),
++              ),
++              h(Badge, { color: rule.state === 'waiting' ? C.label : rule.state === 'delivered' ? C.ok : C.muted }, t('eventState_' + rule.state)),
++              rule.state === 'waiting' ? h(Btn, { size: 'sm', kind: 'ghost', disabled: busy, onClick: () => void act('schedules/events/cancel', { ticketId: rule.ticketId }), 'data-dsh-bots-event-cancel': rule.ticketId }, t('eventRuleCancel')) : null,
++            ),
++          ),
++          data && !draft && !rules.length ? h('div', { style: { color: C.muted, fontSize: SMALL } }, t(!sources.length ? 'eventNoSource' : !targets.length ? 'eventNoSchedule' : 'eventNoRules')) : null,
++        ),
++      );
++    }
++
+     function ScheduleEditor({ t, value, onChange, onCancel, onSave, busy }) {
+       const f = value.form;
+       const setF = (p) => onChange({ ...value, form: { ...f, ...p } });
+@@ -11002,6 +11095,30 @@
+         schedulesTitle: 'Scheduled tasks ({n})',
+         schedulesHint: 'At each time the instruction is delivered to {name}’s conversation.',
+         newSchedule: 'New schedule',
++        eventRules: 'Event triggers',
++        eventRuleHint: 'Run an enabled schedule one extra time after the selected task is completed by its worker.',
++        eventRuleCreate: 'Add trigger',
++        eventRulesUnavailable: 'Event triggers are unavailable in the current Harness Host.',
++        eventSource: 'When this task completes',
++        eventChooseSource: 'Choose an open task assigned to this Bot',
++        eventSchedule: 'Run this schedule',
++        eventChooseSchedule: 'Choose an enabled schedule from this Bot',
++        eventConfirm: 'I authorize one automatic run of this instruction.',
++        eventRuleEnable: 'Enable trigger',
++        eventRuleSaved: 'Event trigger enabled',
++        eventRuleAction: 'Run {title} once',
++        eventRuleCancel: 'Cancel trigger',
++        eventNoSource: 'No eligible open task is assigned to this Bot.',
++        eventNoSchedule: 'Enable a schedule for this Bot to create a trigger.',
++        eventNoRules: 'No event triggers yet.',
++        eventState_waiting: 'Waiting for task completion',
++        eventState_sourceUnavailable: 'Source task no longer available',
++        eventState_claimed: 'Delivery needs verification',
++        eventState_delivered: 'Delivered to Bot conversation',
++        eventState_preflightFailed: 'Schedule could not be verified',
++        eventState_cancelled: 'Cancelled',
++        eventState_unavailable: 'Schedule unavailable or changed',
++        eventState_unverified: 'Delivery needs verification',
+         editSchedule: 'Edit schedule',
+         createSchedule: 'Create schedule',
+         noSchedulesTitle: 'Nothing scheduled',
+@@ -12192,6 +12309,30 @@
+         schedulesTitle: '定时任务（{n}）',
+         schedulesHint: '每到设定时间，指令会发送到 {name} 的会话。',
+         newSchedule: '新建定时任务',
++        eventRules: '事件触发',
++        eventRuleHint: '所选任务由执行 Bot 完成后，额外运行一次已启用的定时任务。',
++        eventRuleCreate: '添加触发',
++        eventRulesUnavailable: '当前 Harness Host 暂不支持事件触发。',
++        eventSource: '当这个任务完成',
++        eventChooseSource: '选择当前 Bot 的未结束任务',
++        eventSchedule: '运行定时任务',
++        eventChooseSchedule: '选择当前 Bot 已启用的定时任务',
++        eventConfirm: '我授权自动运行这条指令一次。',
++        eventRuleEnable: '启用触发',
++        eventRuleSaved: '事件触发已启用',
++        eventRuleAction: '运行一次 {title}',
++        eventRuleCancel: '取消触发',
++        eventNoSource: '当前 Bot 暂无可选的未结束任务。',
++        eventNoSchedule: '启用当前 Bot 的一项定时任务后，即可添加触发。',
++        eventNoRules: '暂无事件触发规则。',
++        eventState_waiting: '等待任务完成',
++        eventState_sourceUnavailable: '来源任务已归档或不可用',
++        eventState_claimed: '需核对投递',
++        eventState_delivered: '已送入 Bot 会话',
++        eventState_preflightFailed: '定时任务未能核验',
++        eventState_cancelled: '已取消',
++        eventState_unavailable: '定时任务已变更或不可用',
++        eventState_unverified: '需核对投递',
+         editSchedule: '编辑定时任务',
+         createSchedule: '创建定时任务',
+         noSchedulesTitle: '没有定时任务',
+--- /dev/null
++++ b/lib/event-schedules.mjs
+@@ -0,0 +1,139 @@
++import { createHash, randomUUID } from 'node:crypto';
++import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
++import { join } from 'node:path';
++
++const ticketIdFormat = /^t[a-z0-9]{8}$/;
++const promptHash = (prompt) => createHash('sha256').update(prompt).digest('hex');
++
++/** A temporary file is complete before it becomes visible as a rule, claim or result. */
++function writeAtomically(path, value, exclusive = false) {
++  const temporary = `${path}.${randomUUID()}`;
++  try {
++    const fd = openSync(temporary, 'wx', 0o600);
++    try {
++      writeFileSync(fd, JSON.stringify(value));
++      fsyncSync(fd);
++    } finally {
++      closeSync(fd);
++    }
++    if (exclusive) linkSync(temporary, path);
++    else renameSync(temporary, path);
++    return true;
++  } catch (error) {
++    if (exclusive && error.code === 'EEXIST') return false;
++    throw error;
++  } finally {
++    if (existsSync(temporary)) unlinkSync(temporary);
++  }
++}
++
++function read(path) {
++  try {
++    return JSON.parse(readFileSync(path, 'utf8'));
++  } catch (error) {
++    if (error.code === 'ENOENT') return null;
++    throw error;
++  }
++}
++
++/** One opt-in rule per source ticket. Claim before native delivery, so interrupted sends are never replayed. */
++export function createEventSchedules({ directory, findTicket, findSchedule, runSchedule, flushTickets, isActive = () => true, now = Date.now }) {
++  const configPath = (id) => join(directory, `${id}.rule.json`);
++  const claimPath = (id) => join(directory, `${id}.claim.json`);
++  const statusPath = (id) => join(directory, `${id}.result.json`);
++  const get = (id) => typeof id === 'string' && ticketIdFormat.test(id) ? read(configPath(id)) : null;
++  const ownedOpenTicket = (botId, ticketId) => {
++    const source = findTicket(ticketId);
++    if (!source || source.botId !== botId || source.ended || source.archivedAt) {
++      throw new Error('Choose a task still open and assigned to this Bot.');
++    }
++    return source;
++  };
++  const targetIsActive = (target) => target?.status === 'active' && typeof target.prompt === 'string' && target.prompt.trim();
++  const configRecords = () => {
++    let entries;
++    try {
++      entries = readdirSync(directory);
++    } catch (error) {
++      if (error.code === 'ENOENT') return [];
++      throw error;
++    }
++    return entries.filter((file) => file.endsWith('.rule.json')).map((file) => get(file.slice(0, -10))).filter(Boolean);
++  };
++  const view = (rule) => {
++    const claim = read(claimPath(rule.ticketId));
++    const result = claim?.state === 'claimed' ? read(statusPath(rule.ticketId)) : null;
++    const source = claim ? null : findTicket(rule.ticketId);
++    const waiting = !source || source.botId !== rule.botId || (source.archivedAt && !sourceCompleted(source, rule)) ? 'sourceUnavailable' : 'waiting';
++    const { actionPromptHash, ...visible } = rule;
++    return { ...visible, ...(result ?? claim ?? { state: waiting }) };
++  };
++  const sourceCompleted = (ticket, rule) =>
++    ticket?.id === rule.ticketId && ticket.botId === rule.botId && ticket.ended?.outcome === 'done' &&
++    ticket.ended.by === 'worker' && Number.isFinite(ticket.ended.at) && ticket.ended.at >= rule.createdAt;
++  const observe = async (ticket) => {
++    if (!isActive() || ticket?.ended?.outcome !== 'done' || ticket.ended.by !== 'worker') return;
++    const rule = get(ticket.id);
++    if (!rule || !sourceCompleted(ticket, rule) || existsSync(claimPath(ticket.id)) || !flushTickets()) return;
++    const completedAt = ticket.ended.at;
++    let action;
++    let preflightFailed = false;
++    try {
++      action = await findSchedule(rule.botId, rule.scheduleId);
++    } catch {
++      preflightFailed = true;
++    }
++    const latest = findTicket(rule.ticketId);
++    if (!isActive() || !sourceCompleted(latest, rule) || latest.ended.at !== completedAt || !flushTickets()) return;
++    const available = targetIsActive(action) && promptHash(action.prompt) === rule.actionPromptHash;
++    const claim = { state: preflightFailed ? 'preflightFailed' : available ? 'claimed' : 'unavailable', at: now() };
++    if (!writeAtomically(claimPath(rule.ticketId), claim, true) || !available) return;
++    let state;
++    try {
++      const delivered = await runSchedule({
++        botId: rule.botId, ticketId: rule.ticketId, scheduleId: rule.scheduleId,
++        prompt: action.prompt, sessionId: action.target?.sessionId,
++      });
++      state = delivered ? 'delivered' : 'unavailable';
++    } catch {
++      // The native scheduler may have accepted delivery before a failure reached this process.
++      state = 'unverified';
++    }
++    writeAtomically(statusPath(rule.ticketId), { state, at: now() });
++  };
++  return {
++    async add({ botId, ticketId, scheduleId, confirmed, expectedPrompt } = {}) {
++      if (confirmed !== true) throw new Error('Confirm the one-time automated launch before saving.');
++      if (typeof ticketId !== 'string' || !ticketIdFormat.test(ticketId) || typeof scheduleId !== 'string' || !scheduleId || scheduleId.length > 180) {
++        throw new Error('Choose a source task and an active schedule.');
++      }
++      ownedOpenTicket(botId, ticketId);
++      const target = await findSchedule(botId, scheduleId);
++      if (!targetIsActive(target)) throw new Error('Choose an active schedule from this Bot.');
++      if (target.prompt !== expectedPrompt) throw new Error('Review the changed instruction and confirm again.');
++      const source = ownedOpenTicket(botId, ticketId);
++      const rule = {
++        botId, ticketId, scheduleId, title: source.title, scheduleTitle: target.title,
++        actionPromptHash: promptHash(target.prompt), createdAt: now(),
++      };
++      mkdirSync(directory, { recursive: true, mode: 0o700 });
++      if (!writeAtomically(configPath(ticketId), rule, true)) throw new Error('This task already has a one-time rule.');
++      return view(rule);
++    },
++    list(botId) {
++      return configRecords().filter((rule) => rule.botId === botId).sort((a, b) => b.createdAt - a.createdAt).map(view);
++    },
++    cancel(botId, ticketId) {
++      const rule = get(ticketId);
++      if (!rule || rule.botId !== botId) throw new Error('No event rule for this Bot and task.');
++      if (!writeAtomically(claimPath(rule.ticketId), { state: 'cancelled', at: now() }, true) && view(rule).state !== 'cancelled') {
++        throw new Error('The event rule has already been processed.');
++      }
++      return view(rule);
++    },
++    observe,
++    async recover() {
++      for (const rule of configRecords()) await observe(findTicket(rule.ticketId));
++    },
++  };
++}

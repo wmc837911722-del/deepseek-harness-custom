@@ -1,0 +1,153 @@
+--- a/client.js
++++ b/client.js
+@@ -756,16 +756,39 @@
+ .dshb-task-rows > .dshb-row + .dshb-row { border-top: 1px solid ${C.border1}; }
+ .dshb-worklist-empty-group { padding: 9px 10px; color: ${C.muted}; font-size: ${SMALL}; line-height: 1.5; }
+ .dshb-worklist-more { padding: 6px 4px 0; }
+-.dshb-need-filters { display: flex; flex-direction: column; gap: 9px; min-width: 0; padding-bottom: 12px; border-bottom: 1px solid ${C.border1}; }
++.dshb-need-filters { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding-bottom: 12px; border-bottom: 1px solid ${C.border1}; }
++.dshb-need-project-bar,
+ .dshb-need-filter-tools,
+-.dshb-need-filter-options,
+-.dshb-need-filter-dates { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+-.dshb-need-filter-label { color: ${C.muted}; font-size: ${SMALL}; }
+-.dshb-need-filter-options .dshb-chip { max-width: 100%; min-width: 0; }
+-.dshb-need-project-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+-.dshb-need-filter-dates .dshb-input { width: auto; max-width: 100%; min-width: 0; height: 28px; font-size: ${SMALL}; }
+-.dshb-need-filter-search { flex: 1 1 142px; max-width: 252px; min-width: 0; }
+-.dshb-need-filter-search .dshb-input { height: 28px; font-size: ${SMALL}; }
++.dshb-need-period-bar,
++.dshb-need-filter-dates { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; min-width: 0; }
++.dshb-need-project-options,
++.dshb-need-period-options,
++.dshb-need-search-tools { display: flex; align-items: center; gap: 4px; min-width: 0; }
++.dshb-need-project-options,
++.dshb-need-period-options { flex-wrap: wrap; }
++.dshb-need-filter-label { flex: none; min-width: 52px; color: ${C.muted}; font-size: ${SMALL}; }
++.dshb-need-filter-choice { display: inline-flex; align-items: center; gap: 6px; min-width: 0; min-height: 30px; padding: 4px 9px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: ${C.muted}; font: inherit; font-size: ${SMALL}; line-height: 1.35; cursor: pointer; }
++.dshb-need-filter-choice:hover { background: ${C.hover}; color: ${C.primary}; }
++.dshb-need-filter-choice:active { background: ${C.layer2}; }
++.dshb-need-filter-choice:focus-visible { outline: 2px solid ${C.label}; outline-offset: 2px; }
++.dshb-need-project-options .dshb-need-filter-choice { max-width: min(100%, 244px); }
++.dshb-need-project-options .dshb-need-filter-choice[aria-pressed=true] { background: ${C.layer2}; color: ${C.primary}; font-weight: 650; }
++.dshb-need-project-code { flex: none; color: ${C.muted}; font-size: ${TINY}; }
++.dshb-need-project-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++.dshb-need-period-options { gap: 2px; padding: 2px; border: 1px solid ${C.border1}; border-radius: 8px; background: ${C.layer1}; }
++.dshb-need-period-options .dshb-need-filter-choice { min-height: 26px; padding-block: 2px; white-space: nowrap; }
++.dshb-need-period-options .dshb-need-filter-choice[aria-pressed=true] { background: ${C.base}; border-color: ${C.border}; color: ${C.primary}; font-weight: 650; }
++.dshb-need-search-tools { flex: 1 1 230px; max-width: 356px; margin-inline-start: auto; gap: 6px; }
++.dshb-need-search-tools > button { flex: none; }
++.dshb-need-filter-search { flex: 1; min-width: 0; }
++.dshb-need-filter-dates > label { flex: 0 1 auto; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
++.dshb-need-filter-dates .dshb-input { width: auto; max-width: 100%; min-width: 0; }
++@container dshb-needs (max-width: 570px) {
++  .dshb-need-search-tools { flex-basis: 100%; max-width: none; margin-inline-start: 0; }
++}
++@media (forced-colors: active) {
++  .dshb-need-filter-choice[aria-pressed=true] { border-color: Highlight; }
++}
+ .dshb-need-context,
+ .dshb-need-board-more { color: ${C.muted}; font-size: ${SMALL}; }
+ .dshb-need-board-more { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+@@ -5063,11 +5086,11 @@
+       const chip = (id, label, n) =>
+         h(
+           'button',
+-          { key: id || 'all', type: 'button', className: 'dshb-chip', 'data-dsh-bots-board-filter': id || 'all', 'data-active': filter === id, 'aria-pressed': filter === id, onClick: () => setFilter(id) },
++          { key: id || 'all', type: 'button', className: 'dshb-need-filter-choice', 'data-dsh-bots-board-filter': id || 'all', 'data-active': filter === id, 'aria-pressed': filter === id, onClick: () => setFilter(id) },
+           label,
+           n !== undefined ? h('span', { className: 'dshb-worklist-count' }, n) : null,
+         );
+-      const periodChip = (id, label) => h('button', { key: id || 'any', type: 'button', className: 'dshb-chip', 'data-dsh-bots-board-period': id || 'any', 'data-active': view.period === id, 'aria-pressed': view.period === id, onClick: () => look({ period: id }) }, label);
++      const periodChip = (id, label) => h('button', { key: id || 'any', type: 'button', className: 'dshb-need-filter-choice', 'data-dsh-bots-board-period': id || 'any', 'data-active': view.period === id, 'aria-pressed': view.period === id, onClick: () => look({ period: id }) }, label);
+       const dateInput = (key, label) =>
+         h(Input, { key, type: 'date', value: view[key], 'aria-label': label, title: label, 'data-dsh-bots-board-date': key, onChange: (e) => look({ [key]: str(e.target.value) }) });
+       const search = (value) => look({ q: str(value).trim() });
+@@ -5078,10 +5101,15 @@
+         projects.length
+           ? h(
+               'div',
+-              { className: 'dshb-need-filter-options', 'data-dsh-bots-board-filters': projects.length, role: 'group', 'aria-label': t('projects') },
+-              chip('', t('allProjects'), all.length),
+-              projects.map((p) => chip(p.id, [h(CardRef, { key: 'k', text: p.key }), h('span', { key: 'n', className: 'dshb-need-project-name', title: p.name }, p.name)], all.filter((r) => r.projectId === p.id).length)),
+-              unfiled ? chip('none', t('noProject'), unfiled) : null,
++              { className: 'dshb-need-project-bar', 'data-dsh-bots-board-filters': projects.length, role: 'group', 'aria-label': t('projects') },
++              h('span', { className: 'dshb-need-filter-label', 'aria-hidden': 'true' }, t('projects')),
++              h(
++                'div',
++                { className: 'dshb-need-project-options' },
++                chip('', t('allProjects'), all.length),
++                projects.map((p) => chip(p.id, [h('span', { key: 'n', className: 'dshb-need-project-name', title: p.name }, p.name), h('span', { key: 'k', className: 'dshb-mono dshb-need-project-code' }, p.key)], all.filter((r) => r.projectId === p.id).length)),
++                unfiled ? chip('none', t('noProject'), unfiled) : null,
++              ),
+             )
+           : null,
+         h(
+@@ -5089,35 +5117,43 @@
+           { className: 'dshb-need-filter-tools', 'data-dsh-bots-board-tools': true },
+           h(
+             'div',
+-            { className: 'dshb-need-filter-options', role: 'group', 'aria-label': t('boardFiled') },
++            { className: 'dshb-need-period-bar', role: 'group', 'aria-label': t('boardFiled') },
+             h('span', { className: 'dshb-need-filter-label', 'aria-hidden': 'true' }, t('boardFiled')),
+-            periodChip('', t('boardAnyTime')),
+-            BOARD_PERIODS.map((p) => periodChip(p, t(`boardPeriod_${p}`))),
++            h('div', { className: 'dshb-need-period-options' }, periodChip('', t('boardAnyTime')), BOARD_PERIODS.map((p) => periodChip(p, t(`boardPeriod_${p}`)))),
+           ),
+-          view.period === 'custom'
+-            ? h('div', { className: 'dshb-need-filter-dates' }, dateInput('from', t('boardFrom')), h('span', { 'aria-hidden': 'true' }, '–'), dateInput('to', t('boardTo')))
+-            : null,
+           h(
+             'div',
+-            { className: 'dshb-need-filter-search' },
+-            Icon.search(13),
+-            h(Input, {
+-              type: 'search',
+-              value: typed,
+-              placeholder: t('boardSearch'),
+-              'aria-label': t('boardSearch'),
+-              'data-dsh-bots-board-search': true,
+-              onChange: (e) => {
+-                setTyped(e.target.value);
+-                if (!e.isComposing && !e.nativeEvent?.isComposing) search(e.target.value);
+-              },
+-              onCompositionEnd: (e) => search(e.target?.value),
+-            }),
+-          ),
+-          filtering || filter
+-            ? h(Btn, { size: 'sm', kind: 'ghost', icon: Icon.close(11), onClick: () => (setTyped(''), look({ project: '', period: '', from: '', to: '', q: '' })), 'data-dsh-bots-board-clear': true }, t('boardClear'))
+-            : null,
++            { className: 'dshb-need-search-tools' },
++            h(
++              'div',
++              { className: 'dshb-need-filter-search' },
++              Icon.search(13),
++              h(Input, {
++                type: 'search',
++                value: typed,
++                placeholder: t('boardSearch'),
++                'aria-label': t('boardSearch'),
++                'data-dsh-bots-board-search': true,
++                onChange: (e) => {
++                  setTyped(e.target.value);
++                  if (!e.isComposing && !e.nativeEvent?.isComposing) search(e.target.value);
++                },
++                onCompositionEnd: (e) => search(e.target?.value),
++              }),
++            ),
++            filtering || filter
++              ? h(Btn, { size: 'sm', kind: 'ghost', icon: Icon.close(11), onClick: () => (setTyped(''), look({ project: '', period: '', from: '', to: '', q: '' })), 'data-dsh-bots-board-clear': true }, t('boardClear'))
++              : null,
++          ),
+         ),
++        view.period === 'custom'
++          ? h(
++              'div',
++              { className: 'dshb-need-filter-dates', role: 'group', 'aria-label': t('boardPeriod_custom') },
++              h('label', null, h('span', { className: 'dshb-need-filter-label', 'aria-hidden': 'true' }, t('boardFrom')), dateInput('from', t('boardFrom'))),
++              h('label', null, h('span', { className: 'dshb-need-filter-label', 'aria-hidden': 'true' }, t('boardTo')), dateInput('to', t('boardTo'))),
++            )
++          : null,
+       );
+       const more = next !== null ? h('div', { className: 'dshb-need-board-more' }, t('boardShowing', { n: all.length }), h(Btn, { size: 'sm', onClick: () => void loadMore(), 'data-dsh-bots-board-more': next }, t('boardLoadMore'))) : null;
+       let body;

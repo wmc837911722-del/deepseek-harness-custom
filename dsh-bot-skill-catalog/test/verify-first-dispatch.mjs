@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const pkg = resolve(process.argv[2] || join(homedir(), '.dsh/profiles/desktop/node_modules/@kadaliao/dsh-bots'));
+const dir = mkdtempSync(join(tmpdir(), 'bots-first-office-'));
+process.env.DSH_HOME = dir;
+const { apply } = await import(pathToFileURL(join(pkg, 'index.js')));
+const { departmentHead, visibleColleagues } = await import(pathToFileURL(join(pkg, 'lib/teams.mjs')));
+const { personaText } = await import(pathToFileURL(join(pkg, 'lib/prompt.mjs')));
+const defs = new Map(), hooks = new Map(), agents = new Map();
+function agent(id) {
+  if (agents.has(id)) return agents.get(id);
+  const events = [];
+  const session = { id, snapshotEvents: () => events };
+  const receive = data => {
+    const event = { seq: events.length + 1, type: 'user/message', data };
+    events.push(event);
+    for (const fn of hooks.get('session/event') ?? []) fn(session, event);
+  };
+  const instance = { session, ctx: { get() {} }, status: 'idle', pending: [], receive, inject: receive, followup: receive, steer: receive };
+  agents.set(id, instance);
+  return instance;
+}
+const services = { agents: { get: id => agents.get(id), list: () => [...agents.values()] },
+  sessionController: { resolveAgent: async id => ({ agent: agent(id) }) } };
+const ctx = { get: name => services[name], on(name, fn) {
+  if (!hooks.has(name)) hooks.set(name, []);
+  hooks.get(name).push(fn);
+}, tools: { register(tool) { defs.set(tool.name, tool); } }, effect(fn, name) { if (name === 'bots: tools') fn(); } };
+const cache = join(dir, 'cache/bots');
+mkdirSync(cache, { recursive: true });
+writeFileSync(join(cache, 'seeded'), '');
+try {
+  let legacyId;
+  if (process.argv[3]) {
+    const prior = await import(pathToFileURL(join(resolve(process.argv[3]), 'index.js')));
+    const previous = prior.apply(ctx, {}, { prices: false, setTimeout: () => 0, clearTimeout() {} });
+    const oldBoss = previous.store.save({ handle: 'prior-boss', name: 'Prior boss', role: 'primary', sessionId: 'prior-home' });
+    const oldEmployee = previous.store.save({ handle: 'past-assistant', name: 'Past assistant', sessionId: 'past-home' });
+    const result = await defs.get('bot_send_message').execute({ to: oldEmployee.handle, text: 'retiredfixture' }, { agent: agent(oldBoss.sessionId) });
+    legacyId = result.ticket.id;
+    defs.clear(); hooks.clear(); agents.clear();
+  }
+  const api = apply(ctx, {}, { prices: false, setTimeout: () => 0, clearTimeout() {} });
+  const create = (handle, team, extra = {}) => api.store.save({ handle, team, name: handle, sessionId: 'home-' + handle, ...extra });
+  const router = create('router', undefined, { role: 'primary' });
+  const office = create('office-coordinator', 'custom-team', { lead: true });
+  const member = create('wx-' + '1'.repeat(24), office.team);
+  const clerk = create('office-clerk', office.team);
+  const dev = create('engineering-manager', 'engineering', { lead: true });
+  const tester = create('test-engineer', dev.team);
+  const solo = create('solo', undefined);
+  const home = agent(router.sessionId);
+  const submit = (args, sender = home) => defs.get('bot_send_message').execute({ text: '请核对实际联系人后处理', ...args }, { agent: sender });
+  const input = text => home.receive({ role: 'user', id: 'fixture', source: { kind: 'user' }, content: [{ type: 'text', text }] });
+  input('请查看已提供的联系人需求。');
+  const send = await submit({ to: member.handle });
+  assert.equal(send.to.id, office.id);
+  const ticket = api.tickets.get(send.ticket.id);
+  assert.equal(ticket.botId, office.id);
+  assert.equal(ticket.requester.botId, router.id);
+  assert.match(ticket.text, new RegExp(member.handle));
+  assert.ok(ticket.text.startsWith('请核对实际联系人后处理'));
+  assert.match(ticket.text, /Verify the subject and scope against the original request/);
+  assert.equal(api.tickets.list({ botId: member.id }).length, 0);
+  const work = agent(ticket.sessionId);
+  const own = await submit({ to: member.handle }, work);
+  assert.equal(own.ticket.botId, member.id);
+  await submit({ status: 'progress', text: 'Checked scope' }, agent(api.tickets.get(own.ticket.id).sessionId));
+  assert.equal(api.tickets.get(own.ticket.id).reports.at(-1).status, 'progress');
+  const other = await submit({ to: clerk.id });
+  assert.equal(other.to.id, office.id);
+  assert.match(other.ticket.text ?? api.tickets.get(other.ticket.id).text, new RegExp(clerk.id));
+  assert.equal((await submit({ to: office.handle })).to.id, office.id);
+  await assert.rejects(submit({ to: member.id, text: ' ' }), /empty/);
+  await assert.rejects(submit({ status: 'done', to: member.id }), /only for reports|authorized department head/);
+  assert.equal((await submit({ to: tester.id })).to.id, dev.id);
+  assert.equal((await submit({ to: dev.id })).to.id, dev.id);
+  await assert.rejects(submit({ to: solo.id }), /authorized department head/);
+  assert.equal((await submit({ ticket: ticket.id, text: 'Follow up on the assigned ticket' })).to.id, office.id);
+  await assert.rejects(submit({ ticket: ticket.id, to: member.id }), /ticket|task|authorized department head/);
+  const roster = api.store.list();
+  const prompt = personaText(router, roster, { dispatcher: 'router', teamNames: { [office.team]: 'Renamed department' } });
+  assert.ok(prompt.includes('@office-coordinator') && prompt.includes('@engineering-manager'));
+  for (const hidden of [member, clerk, tester, solo]) assert.ok(!prompt.includes(hidden.handle), hidden.handle);
+  const listTool = defs.get('bot_list');
+  const directory = await listTool.execute({}, { agent: home });
+  assert.deepEqual(directory.bots.map(bot => bot.id).sort(), [office.id, dev.id].sort());
+  for (const hidden of [member, clerk, tester, solo]) assert.ok(!directory.text.includes(hidden.handle));
+  assert.equal((await listTool.execute({}, { agent: agent(office.sessionId) })).bots.some(bot => bot.id === member.id), true);
+  assert.ok(api.store.list().some(bot => bot.id === tester.id), 'management still has the full roster');
+  await assert.rejects(submit({ to: 'unknown-fixture' }), error => /authorized department head/.test(error.message)
+    && !error.message.includes(clerk.handle));
+  const recall = defs.get('bot_recall');
+  await assert.rejects(recall.execute({ ref: 'bot/' + member.handle }, { agent: home }), /no bot/);
+  assert.equal((await recall.execute({ ref: 'bot/' + office.handle }, { agent: home })).bot.name, office.name);
+  const previousHead = create('past-department-head', 'past-department', { lead: true });
+  const historical = await submit({ to: previousHead.handle, text: 'retiredfixture' });
+  api.store.save({ id: previousHead.id, lead: false });
+  for (const id of [historical.ticket.id, legacyId].filter(Boolean)) {
+    assert.ok(api.tickets.get(id), 'the human management store retains the original ticket');
+    await assert.rejects(submit({ ticket: id, text: 'additional instruction' }), /historical task|department head/i);
+    for (const action of ['retry', 'status', 'stop', 'close']) {
+      await assert.rejects(defs.get('bot_ticket').execute({ id, action }, { agent: home }), /department heads/);
+    }
+    await assert.rejects(recall.execute({ ref: 'ticket/' + id }, { agent: home }), /no task|no ticket/i);
+    const all = await recall.execute({ ref: 'tickets' }, { agent: home });
+    assert.ok(!all.text.includes(id));
+    const found = await defs.get('memory_search').execute({ query: 'retiredfixture' }, { agent: home });
+    assert.ok(!found.tickets.includes(id));
+    assert.ok(!found.text.includes('@past-'));
+  }
+  let mutations = 0;
+  const catalog = [{ id: 'past-schedule', target: { kind: 'session', sessionId: previousHead.sessionId } }];
+  services.schedule = { catalog: async () => catalog, edit: () => { mutations++; }, run: () => { mutations++; } };
+  for (const action of ['update', 'run', 'pause', 'resume', 'delete']) {
+    await assert.rejects(defs.get('bot_schedule').execute({ id: 'past-schedule', action }, { agent: home }), /department heads/);
+  }
+  assert.equal(mutations, 0);
+  await assert.rejects(defs.get('bot_create').execute({ name: 'Ordinary specialist' }, { agent: home }), /department heads only/);
+  assert.equal(departmentHead([dev, tester], tester).id, dev.id);
+  assert.equal(departmentHead([member, dev], member), null);
+  assert.equal(departmentHead([office, { ...clerk, lead: true }, member], member), null);
+  assert.deepEqual(visibleColleagues([office, { ...clerk, lead: true }, member], router), []);
+  api.store.save({ id: office.id, lead: false });
+  await assert.rejects(submit({ to: clerk.id }), /authorized department head/);
+  await assert.rejects(submit({ to: member.id }), /authorized department head/);
+  console.log('Verified department-head routing and discovery, delegation, legacy tickets, schedules, management and report scope.');
+} finally { rmSync(dir, { recursive: true, force: true }); }
