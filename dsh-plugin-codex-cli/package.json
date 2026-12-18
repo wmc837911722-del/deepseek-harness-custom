@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-codex-cli",
-  "version": "0.4.4",
+  "version": "0.4.6",
   "private": true,
   "description": "Use the signed-in local Codex CLI as a DeepSeek Harness model provider.",
   "type": "module",
@@ -27,7 +27,7 @@
     "cordis.patch.yml"
   ],
   "engines": {
-    "dsh": "0.2.2-rc.5"
+    "dsh": "0.2.2-rc.5 || 0.3.0-rc.4"
   },
   "dsh": {
     "client": {

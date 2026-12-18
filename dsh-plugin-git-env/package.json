@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-git-env",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Keep inherited Git configuration groups coherent in DeepSeek Harness subprocesses",
   "type": "module",
   "exports": {
@@ -10,7 +10,7 @@
   },
   "files": ["index.mjs", "cordis.patch.yml"],
   "engines": {
-    "dsh": "0.2.2-rc.5"
+    "dsh": "0.2.2-rc.5 || 0.3.0-rc.4"
   },
   "dsh": {
     "bundle": {

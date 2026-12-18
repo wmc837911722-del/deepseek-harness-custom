@@ -32,7 +32,7 @@ function fixture() {
     pending: null,
   }
   let alive = true
-  let addressed = false
+  let address
   let reply = { ok: true }
   const context = { bail: () => true, get: () => ({ input: { for: () => ({ notify: (...args) => notices.push(args) }) } }) }
   const binding = { ctx: context, session: { getSnapshot: () => ({ removed: !alive, openState: 'open' }) } }
@@ -56,7 +56,7 @@ function fixture() {
     sessions: {
       binding: id => id === session.sessionId ? binding : undefined,
       scope: id => id === session.sessionId && alive ? context : undefined,
-      subagentAddress: () => addressed ? {} : undefined,
+      subagentAddress: () => address,
       using: async (_id, _options, read) => read({ binding }),
     },
     inputTriggers: { registerSource(source) { sources.set(source.name, source); return () => sources.delete(source.name) } },
@@ -79,7 +79,7 @@ function fixture() {
   plugin.apply(ctx)
   return { commands, state, selections, opened, notices, sources, requests, catalog, panels, popups,
     setAlive: value => { alive = value },
-    setAddressed: value => { addressed = value },
+    setAddress: value => { address = value },
     setReply: value => { reply = value },
   }
 }
@@ -121,21 +121,51 @@ test('selecting a Chinese search result runs the native command once', async () 
 })
 
 test('registers only the three client-owned native slash actions for eligible Codex sessions', () => {
-  const { commands, state, setAddressed } = fixture()
+  const { commands, state, setAddress } = fixture()
   assert.deepEqual([...commands.keys()].sort(), ['fast', 'reasoning', 'usage'])
   assert.equal(commands.get('fast').ui.kind, 'action')
   assert.equal(commands.get('reasoning').ui.kind, 'popupSelect')
   assert.equal(commands.get('usage').ui.kind, 'action')
   for (const command of commands.values()) assert.equal(command.available(session), true)
-  setAddressed(true)
+  setAddress({})
   for (const command of commands.values()) assert.equal(command.available(session), false)
-  setAddressed(false)
+  setAddress(undefined)
   state.current = { provider: 'deepseek-account', model: 'same-id' }
   for (const command of commands.values()) assert.equal(command.available(session), false)
   state.groups.push({ id: 'deepseek-account', models: [model] })
   state.current = { provider: 'deepseek-account', model: model.id }
   assert.equal(commands.get('reasoning').available(session), true)
   assert.equal(commands.get('fast').available(session), false)
+})
+
+test('continuable children can change model settings without acquiring ordinary-session commands', async () => {
+  const { commands, sources, setAddress, selections, requests, panels, popups, opened } = fixture()
+  setAddress({ mode: 'continuable' })
+  const aliases = sources.get('codex-chinese-commands')
+  const reasoning = commands.get('reasoning')
+  assert.equal(commands.get('fast').available(session), true)
+  assert.equal(reasoning.available(session), true)
+  assert.equal(commands.get('usage').available(session), false)
+  await commands.get('usage').ui.run(session)
+  for (const name of ['归档', '状态', '机器人', '使用情况和计费']) {
+    await assert.rejects(aliases.matchEnter(session, '/' + name, signal, { attachments: 0 }), /无法使用/)
+    assert.equal((await aliases.candidates(session, { query: name, signal })).length, 0)
+  }
+  assert.deepEqual([requests, panels, opened], [[], [], []])
+  await commands.get('fast').ui.run(session)
+  assert.equal(await aliases.matchEnter(session, '/推理', signal, { attachments: 0 }), 'handled')
+  assert.equal(popups[0][0], 'reasoning')
+  const high = (await reasoning.ui.options(session, signal)).find(row => row.label === 'High')
+  await reasoning.ui.onSelect(high, session)
+  assert.deepEqual(selections, [
+    { provider: fast, model: model.id, reasoningEffort: 'low' },
+    { provider: fast, model: model.id, reasoningEffort: 'high' },
+  ])
+  setAddress({ mode: 'one-shot' })
+  for (const command of commands.values()) assert.equal(command.available(session), false)
+  await commands.get('fast').ui.run(session)
+  await assert.rejects(reasoning.ui.onSelect(high, session), /selection.*changed/i)
+  assert.equal(selections.length, 2)
 })
 
 test('fast uses the same exact model and effort and refuses stale or unsupported selections', async () => {

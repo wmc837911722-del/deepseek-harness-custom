@@ -1,7 +1,7 @@
 import { lstat, mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { cliEnvironment, cliPath, closeCliPipes, failure, loadRawCatalog, startCli } from './transport.mjs'
+import { cliEnvironment, cliPath, closeCliPipes, failure, isolatedModel, supportsIsolation, loadRawCatalog, startCli } from './transport.mjs'
 
 const MAX_FRAME = 16 * 1024 * 1024
 const MAX_QUEUE = 16 * 1024 * 1024
@@ -63,21 +63,16 @@ async function normalizeInput(input, imageRoot, signal) {
 }
 
 async function writeCatalog(directory, models) {
-  if (!Array.isArray(models) || !models.length || models.some(model =>
-    !object(model) || !validId(model.slug) ||
-    !['shell_type', 'tool_mode', 'experimental_supported_tools'].every(key => key in model))) {
-    throw failure('INVALID_CONFIG', 'The Codex model catalog cannot enforce the Harness tool boundary.')
+  if (!Array.isArray(models) || models.some(model => !object(model) || !validId(model.slug))) {
+    throw failure('INVALID_CATALOG', 'Invalid Codex model catalog.')
   }
+  // Current CLIs can return a mix of newer and legacy entries. A legacy
+  // entry cannot authorize a tool-enabled fallback for any selected model.
+  const entries = models.filter(supportsIsolation).map(isolatedModel)
+  if (!entries.length) throw failure('INVALID_CONFIG', 'The Codex model catalog cannot enforce the Harness tool boundary.')
   const path = join(directory, 'catalog.json')
-  const entries = models.map(model => ({
-    ...model, tool_mode: 'direct', shell_type: 'disabled', apply_patch_tool_type: null,
-    multi_agent_version: null, experimental_supported_tools: [], node_repl_disabled: true,
-    supports_search_tool: false, supports_experimental_context: false,
-    include_skills_usage_instructions: false, include_plugin_usage_instructions: false,
-    include_apps_usage_instructions: false,
-  }))
   await writeFile(path, JSON.stringify({ models: entries }), { mode: 0o600, flag: 'wx' })
-  return path
+  return { path, available: new Set(entries.map(entry => entry.slug)) }
 }
 
 /** A local, private app-server process. The Harness integration owns thread ID binding and authorization. */
@@ -89,13 +84,46 @@ export function createCodexAppServer({
   const pending = new Map()
   const operations = new Map()
   const unsettledTurns = new Map()
+  const uncertainThreads = new Set()
+  let retireReason, leases = 0
   const goalThreads = new Set()
   const goalTurns = new Map()
   const pendingGoals = new Map()
   const subscribers = new Set()
   const turnIdle = failure('TIMEOUT', 'Timed out waiting for the Codex turn to finish.')
-  let connecting, process, root, workspace, terminal
+  let connecting, process, root, workspace, terminal, availableModels
   let nextID = 0
+
+  // An ambiguous write must not be replayed. Quarantine its thread immediately,
+  // but wait for sibling operations (including multi-step drafts) before recycling.
+  function retireIfIdle() {
+    if (retireReason && !leases && !operations.size && !pending.size && !pendingGoals.size &&
+        ![...goalTurns.keys()].some(threadId => !uncertainThreads.has(threadId))) {
+      terminate(retireReason)
+    }
+  }
+
+  function retireAfterWork(threadId, error) {
+    if (terminal) return
+    retireReason ??= error
+    if (threadId) {
+      uncertainThreads.add(threadId)
+      goalThreads.delete(threadId)
+    }
+    retireIfIdle()
+  }
+
+  function retain() {
+    if (terminal) throw terminal
+    leases++
+    let held = true
+    return () => {
+      if (!held) return
+      held = false
+      leases--
+      retireIfIdle()
+    }
+  }
 
   function terminate(error) {
     if (terminal) return
@@ -122,6 +150,7 @@ export function createCodexAppServer({
   function rawRequest(method, params, { signal, mutating = false, timeoutMs = requestTimeoutMs } = {}) {
     signal?.throwIfAborted()
     if (terminal) throw terminal
+    if (mutating && uncertainThreads.has(params?.threadId)) throw failure('BUSY', 'Codex has not confirmed the previous request.')
     if (pending.size >= MAX_PENDING) throw failure('BUSY', 'The Codex app-server has too many active requests.')
     return new Promise((resolve, reject) => {
       const id = ++nextID
@@ -136,11 +165,12 @@ export function createCodexAppServer({
         signal?.removeEventListener('abort', abort)
         if (error) reject(error)
         else resolve(data)
+        retireIfIdle()
       }
       function lose(error) {
         settle(error)
         // A request that may have started work without an acknowledged identity cannot be safely retried.
-        if (mutating) terminate(error)
+        if (mutating) retireAfterWork(params?.threadId, error)
       }
       try { send(params === undefined ? { id, method } : { id, method, params }) } catch (error) { settle(error) }
     })
@@ -155,7 +185,7 @@ export function createCodexAppServer({
   async function interrupt(threadId, turnId) {
     if (terminal || !validId(turnId)) return
     try { await rawRequest('turn/interrupt', { threadId, turnId }) } catch {
-      terminate(failure('DISCONNECTED', 'Codex did not acknowledge cancellation.'))
+      retireAfterWork(threadId, failure('DISCONNECTED', 'Codex did not acknowledge cancellation.'))
     }
   }
 
@@ -178,7 +208,10 @@ export function createCodexAppServer({
     }
     if (goalTurns.get(threadId) !== turnId) return
     if (goalThreads.has(threadId) || method === 'turn/completed') publish({ ...event, background: true })
-    if (method === 'turn/completed') goalTurns.delete(threadId)
+    if (method === 'turn/completed') {
+      goalTurns.delete(threadId)
+      retireIfIdle()
+    }
   }
 
   function receive(frame, bytes) {
@@ -213,7 +246,10 @@ export function createCodexAppServer({
       if (!nativeTurnEvents.has(method) || !validId(turnIdOf(event))) return
       if (method === 'turn/completed' && !terminalStatus(params.turn?.status)) return
       if (unsettledTurns.get(params.threadId) === turnIdOf(event)) {
-        if (method === 'turn/completed') unsettledTurns.delete(params.threadId)
+        if (method === 'turn/completed') {
+          unsettledTurns.delete(params.threadId)
+          publish(event)
+        }
         return
       }
     }
@@ -276,7 +312,8 @@ export function createCodexAppServer({
           throw failure('INVALID_CONFIG', 'The Harness Codex home must be separate from the shared Codex home.')
         }
       }
-      const catalog = await writeCatalog(root, await loadCatalog(executable, signal))
+      const { path: catalog, available } = await writeCatalog(root, await loadCatalog(executable, signal))
+      availableModels = available
       const config = [...isolatedConfig, 'model_catalog_json=' + JSON.stringify(catalog)]
       const args = [
         '--no-daemon', 'app-server', '--stdio', '--enable', 'goals',
@@ -339,9 +376,16 @@ export function createCodexAppServer({
     return rawRequest(method, params, options)
   }
 
+  function requireAvailableModel(model) {
+    if (model !== undefined && !availableModels.has(model)) {
+      throw failure('UNKNOWN_MODEL', '当前 Codex 连接无法使用此型号。请核对型号和 CLI 目录后重试。')
+    }
+  }
+
   async function thread(method, { threadId, cwd, model, serviceTier, baseInstructions, developerInstructions, signal } = {}) {
     if (method === 'thread/resume') requireId(threadId)
     await connect(signal)
+    requireAvailableModel(model)
     if (cwd && await realpath(cwd).catch(() => undefined) !== workspace) {
       throw failure('INVALID_REQUEST', 'Codex thread cwd must be the application-owned work directory.')
     }
@@ -365,19 +409,27 @@ export function createCodexAppServer({
 
   function begin(threadId, signal) {
     requireSettledTurn(threadId)
+    if (terminal) throw terminal
     if (operations.has(threadId) || goalTurns.has(threadId) || pendingGoals.has(threadId) ||
-        operations.size + unsettledTurns.size >= MAX_PENDING) {
+        operations.size + unsettledTurns.size + uncertainThreads.size >= MAX_PENDING) {
       throw failure('BUSY', 'The Codex thread cannot start another operation right now.')
     }
-    let bytes = 0, wake = () => {}, ended
+    let bytes = 0, wake = () => {}, ended, cancelling
     const queue = []
+    const queuedEnd = turnId => queue.find(({ event }) =>
+      event.method === 'turn/completed' && turnIdOf(event) === turnId)
     const operation = {
       push(event, size) {
         if (ended) return
         bytes += size
         if (bytes > MAX_QUEUE || queue.length >= MAX_PENDING * 16) {
           ended = failure('INVALID_RESPONSE', 'The Codex turn exceeded the event buffer limit.')
-        } else queue.push({ event, size, receivedAt: performance.now() })
+        } else {
+          queue.push({ event, size, receivedAt: performance.now() })
+          if (cancelling && event.method === 'turn/completed' && turnIdOf(event) === cancelling.turnId) {
+            cancelling.controller.abort()
+          }
+        }
         wake()
       },
       wake() { wake() },
@@ -404,15 +456,29 @@ export function createCodexAppServer({
         bytes -= size
         return event
       },
+      async cancel(turnId) {
+        if (terminal || !validId(turnId) || queuedEnd(turnId)) return
+        // A matching completion is stronger evidence than an interrupt ACK.
+        const controller = new AbortController()
+        cancelling = { turnId, controller }
+        try { await rawRequest('turn/interrupt', { threadId, turnId }, { signal: controller.signal }) } catch {
+          if (!queuedEnd(turnId)) retireAfterWork(threadId, failure('DISCONNECTED', 'Codex did not acknowledge cancellation.'))
+        } finally { cancelling = undefined }
+      },
       release(ownedTurn, requireTerminal = false) {
-        if (requireTerminal && !terminal && !queue.some(({ event }) =>
-          event.method === 'turn/completed' && turnIdOf(event) === ownedTurn)) {
-          unsettledTurns.set(threadId, ownedTurn)
-        }
         operations.delete(threadId)
+        if (requireTerminal && !terminal && validId(ownedTurn)) {
+          const end = queuedEnd(ownedTurn)
+          // Interrupt may finish before its ACK or arrive after this consumer left.
+          // Publish the terminal transition only, never the cancelled draft.
+          if (end) publish(end.event)
+          else if (ended) retireAfterWork(threadId, ended)
+          else unsettledTurns.set(threadId, ownedTurn)
+        }
         for (const { event } of queue) {
           if (turnIdOf(event) !== ownedTurn) background(event)
         }
+        retireIfIdle()
       },
     }
     operations.set(threadId, operation)
@@ -420,12 +486,13 @@ export function createCodexAppServer({
   }
 
   function requireSettledTurn(threadId) {
-    if (unsettledTurns.has(threadId)) throw failure('BUSY', 'Codex has not confirmed that the previous turn ended.')
+    if (unsettledTurns.has(threadId) || uncertainThreads.has(threadId)) throw failure('BUSY', 'Codex has not confirmed that the previous turn ended.')
   }
 
   async function* streamTurn({ threadId, input, model, effort, serviceTier, outputSchema, imageRoot, beforeDispatch, signal } = {}) {
     requireId(threadId)
     await connect(signal)
+    requireAvailableModel(model)
     const stagedRoot = imageRoot ? await realpath(imageRoot) : workspace
     const entries = await normalizeInput(input, stagedRoot, signal)
     signal?.throwIfAborted()
@@ -444,7 +511,7 @@ export function createCodexAppServer({
       turnId = result?.turn?.id
       if (!validId(turnId)) {
         const error = failure('INVALID_RESPONSE', 'Codex did not return the started turn identity.')
-        terminate(error)
+        retireAfterWork(threadId, error)
         throw error
       }
       const started = { method: 'turn/started', params: { threadId, turn: result.turn } }
@@ -481,8 +548,8 @@ export function createCodexAppServer({
       }
     } finally {
       recovery?.abort()
-      if (!completed && !recovery) await interrupt(threadId, turnId)
-      operation.release(turnId, Boolean(recovery && !completed))
+      if (!completed && !recovery) await operation.cancel(turnId)
+      operation.release(turnId, !completed)
     }
   }
 
@@ -519,10 +586,10 @@ export function createCodexAppServer({
       }
     } finally {
       if (!completed) {
-        if (turnId) await interrupt(threadId, turnId)
-        else terminate(failure('DISCONNECTED', 'The active Codex compaction could not be identified safely.'))
+        if (turnId) await operation.cancel(turnId)
+        else retireAfterWork(threadId, failure('DISCONNECTED', 'The active Codex compaction could not be identified safely.'))
       }
-      operation.release(turnId)
+      operation.release(turnId, !completed)
     }
   }
 
@@ -562,6 +629,7 @@ export function createCodexAppServer({
         pendingGoals.delete(threadId)
         for (const event of goal.events) background(event)
       }
+      retireIfIdle()
     }
   }
 
@@ -603,6 +671,7 @@ export function createCodexAppServer({
 
   return {
     get closed() { return terminal !== undefined },
+    retain,
     startThread: options => thread('thread/start', options),
     resumeThread: options => thread('thread/resume', options),
     readThread: (options = {}) => keyRequest('thread/read', options, { includeTurns: options.includeTurns === true }),

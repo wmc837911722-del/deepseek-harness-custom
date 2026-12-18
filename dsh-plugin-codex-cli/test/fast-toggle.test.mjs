@@ -83,6 +83,24 @@ test('the native composer seat can authorize switching while a right-slot sessio
   assert.deepEqual(selections, [{ provider: fast, model: model.id, reasoningEffort: 'high' }])
 })
 
+test('only continuable children with an enabled native model seat can toggle Fast', async () => {
+  const { bolt, selections } = fixture()
+  const child = (subagent, removed = false) => bolt('conversation.input.right', {
+    useSession: read => read({ subagent, removed }),
+  })
+  const continuable = { address: { mode: 'continuable' } }
+  for (const button of [child({ address: { mode: 'one-shot' } }), child({}), child(continuable, true)]) {
+    assert.equal(button.props.disabled, true)
+    await button.props.onClick(clickEvent())
+  }
+  const button = child(continuable)
+  assert.equal(button.props.disabled, false)
+  await button.props.onClick(clickEvent({ disabled: true }))
+  assert.deepEqual(selections, [])
+  await button.props.onClick(clickEvent())
+  assert.deepEqual(selections, [{ provider: fast, model: model.id, reasoningEffort: 'high' }])
+})
+
 test('the popover bolt preserves provider-default effort and exposes selection failures', async () => {
   const { bolt, state, selections, failures, setReply } = fixture()
   delete state.current.reasoningEffort

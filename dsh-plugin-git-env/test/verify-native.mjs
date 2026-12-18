@@ -14,7 +14,7 @@ const safeName = 'dsh.gitEnvTest';
 const secretName = 'GIT_ENV_FIXTURE_API_KEY';
 const command = [
   'test -z "${'+secretName+'+x}" && printf "CREDENTIAL_NOT_INHERITED\\n" || exit 69',
-  'test -z "${GIT_CONFIG_KEY_0+x}${GIT_CONFIG_VALUE_0+x}" && printf "AMBIENT_GIT_TUPLE_REMOVED\\n" || :',
+  'test -z "${GIT_CONFIG_COUNT+x}${GIT_CONFIG_KEY_0+x}${GIT_CONFIG_VALUE_0+x}${GIT_CONFIG_VALUE_17+x}" && printf "AMBIENT_GIT_TUPLE_REMOVED\\n" || :',
   'git rev-parse --is-inside-work-tree && git ls-remote --exit-code origin '+remoteRef,
 ].join('; ');
 
@@ -75,6 +75,7 @@ function main(fixPath) {
     Object.assign(env, {
       DSH_HOME: home, DSH_TELEMETRY_MODE: 'OFF', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'dsh.ambientTest', GIT_CONFIG_VALUE_0: 'ambient-test-value',
+      GIT_CONFIG_VALUE_17: 'orphaned-value',
       [secretName]: 'sentinel-value-not-a-secret',
       DSH_GIT_TEST_EXPECT_PASS: fixPath ? '1' : '0', DSH_GIT_TEST_HEAD: expected,
     });
@@ -133,11 +134,16 @@ export async function apply(ctx) {
         yield* emit('bash',{description:'Validate Git with the real Harness Bash tool',command,workdir:cwd});
         return;
       }
-      const text = JSON.stringify(options.messages);
+      // The assistant's command also contains the success markers. Only
+      // output returned by the Bash tool can prove the checks actually ran.
+      const results = options.messages.filter(message => message.role === 'tool');
+      assert.ok(results.length, 'Native Bash returned a tool result');
+      const text = JSON.stringify(results.map(message => message.content));
       assert.match(text, /CREDENTIAL_NOT_INHERITED/);
       const raw = await checkTerminal(undefined,command);
       assert.match(raw.output,/CREDENTIAL_NOT_INHERITED/);
       if (fixed) {
+        assert.equal(raw.status.exitCode, 0);
         assert.match(text, /AMBIENT_GIT_TUPLE_REMOVED/);
         assert.match(raw.output, /AMBIENT_GIT_TUPLE_REMOVED/);
         assert.match(text,new RegExp(expected+'[\\\\t\\t]+'+remoteRef));
@@ -149,6 +155,7 @@ export async function apply(ctx) {
       const explicit = await checkTerminal({
         GIT_CONFIG_COUNT:'1', GIT_CONFIG_KEY_0:safeName, GIT_CONFIG_VALUE_0:'trusted explicit config',
       },'git config --get '+safeName);
+      assert.equal(explicit.status.exitCode, 0);
       assert.match(explicit.output,/trusted explicit config/);
       writeFileSync(join(root,'passed'), `${fixed?'GREEN fixed plugin':'RED stock provider'}: native Bash tool, native terminal, dummy API key filtering, explicit trusted Git override`);
       yield* emit('Verification finished.');

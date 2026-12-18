@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createSessionBridge } from '../session-bridge.mjs'
+import { createSessionBridge, createRoutedSessionBridge } from '../session-bridge.mjs'
 import { failure, streamCodex } from '../transport.mjs'
 
 const normal = { provider: 'codex-cli', model: 'model-a', reasoningEffort: 'high' }
@@ -9,7 +9,7 @@ const user = id => ({ id, role: 'user', source: { kind: 'user' }, content: [{ ty
 const assistant = id => ({ id, role: 'assistant', content: [{ type: 'text', text: id }] })
 const tool = id => ({ id, role: 'tool', toolCallId: 'call-1', content: [{ type: 'text', text: id }] })
 
-function fixture(rows = new Map(), nativeTurn) {
+function fixture(rows = new Map(), nativeTurn, overrides = {}) {
   const started = [], resumed = [], calls = []
   const injected = [], dispatched = []
   const connection = {
@@ -34,7 +34,7 @@ function fixture(rows = new Map(), nativeTurn) {
   }
   const get = id => rows.get(id)
   const save = async (id, row) => { rows.set(id, { ...row }); return row }
-  const bridge = createSessionBridge({ connect: async () => connection, get, save })
+  const bridge = createSessionBridge({ connect: async () => connection, get, save, ...overrides })
   return { bridge, rows, started, resumed, calls, injected, dispatched }
 }
 
@@ -259,4 +259,75 @@ test('a bound model step submits the accepted schema and preserves Harness tool 
   assert.ok(rows.some(row => row.type === 'tool-call-delta' && row.name === 'read_workspace'))
   assert.ok(rows.some(row => row.type === 'usage' && row.usage.cacheReadTokens === 35))
   assert.equal(rows.at(-1).reason.kind, 'tool-calls')
+})
+
+test('ticket and chat sessions use two lazy isolated connections, pinned across model and command changes', async () => {
+  const rows = new Map()
+  const connections = []
+  const bridge = createRoutedSessionBridge({
+    get: id => rows.get(id),
+    save: (id, row) => rows.set(id, row),
+    async connect() {
+      const lane = {
+        requests: [],
+        async startThread() { return { threadId: 'thread-' + rows.size } },
+        async injectItems() {},
+        async getGoal({ threadId }) { this.requests.push(threadId); return {} },
+        async allowGoalContinuation({ threadId }) { this.requests.push(threadId) },
+        subscribe(fn) { this.emit = fn; return () => { this.emit = undefined } },
+        async close() { this.closed = true },
+      }
+      connections.push(lane)
+      return lane
+    },
+  })
+  assert.equal(connections.length, 0)
+  const chat = await sample(bridge, normal, [user('one')], 'chat')
+  await sample(bridge, fast, [user('two')], 'chat')
+  assert.equal(connections.length, 1)
+  const task = await sample(bridge, normal, [user('three')], 'ticket-abc')
+  await sample(bridge, fast, [user('four')], 'ticket-another')
+  assert.equal(connections.length, 2)
+  rows.set('ticket-corrupt', rows.get('chat'))
+  await assert.rejects(sample(bridge, normal, [user('duplicate')], 'ticket-corrupt'), { code: 'INVALID_CONFIG' })
+  const emit = (method, id) => connections[1].emit({ method, params: { threadId: task.threadId, turn: { id } } })
+  emit('turn/started', 'current')
+  emit('turn/completed', 'older')
+  assert.equal(bridge.hasActivity('ticket-abc'), true)
+  assert.equal(bridge.hasActivity('chat'), false)
+  await bridge.stopActivity('ticket-abc')
+  emit('turn/completed', 'current')
+  assert.equal(bridge.hasActivity('ticket-abc'), false)
+  await bridge.goal({ sessionId: 'chat', selection: normal })
+  assert.deepEqual(connections.map(c => c.requests), [[chat.threadId], [task.threadId]])
+  await bridge.close()
+  assert.equal(connections.every(c => c.closed && !c.emit), true)
+})
+
+test('legacy default selections resolve per route on cold /goal and /compact without changing the alias', async () => {
+  for (const route of [normal.provider, fast.provider]) {
+    const selection = { provider: route, model: 'default' }
+    const options = { resolveDefault: async provider => provider + '-recommended', resolveSelection: () => selection }
+    const rows = new Map()
+    const first = fixture(rows, undefined, options)
+    await first.bridge.goal({ sessionId: 'old', selection, rawInput: 'fixture' })
+    assert.equal(first.started[0].model, route + '-recommended')
+    await first.bridge.close()
+    rows.get('old').hasContext = true
+    const second = fixture(rows, undefined, options)
+    await second.bridge.compact({ sessionId: 'old', selection })
+    assert.equal(second.resumed[0].model, route + '-recommended')
+    assert.equal(selection.model, 'default')
+    await second.bridge.close()
+  }
+})
+
+test('a model change during alias lookup prevents stale goal creation', async () => {
+  const selection = { provider: normal.provider, model: 'default' }
+  let current = selection
+  const m = fixture(new Map(), undefined, { resolveSelection: () => current,
+    resolveDefault: async () => { current = fast; return normal.model } })
+  await assert.rejects(m.bridge.goal({ sessionId: 'old', selection, rawInput: 'fixture' }), { code: 'INVALID_REQUEST' })
+  assert.equal(m.started.length, 0)
+  await m.bridge.close()
 })

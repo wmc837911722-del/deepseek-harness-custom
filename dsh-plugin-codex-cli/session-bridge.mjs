@@ -55,7 +55,22 @@ function modelParams(selection) {
   return { model: selection.model, serviceTier: 'default' }
 }
 
-export function createSessionBridge({ connect, get, save, resolveSelection, goalInstructions }) {
+export function createSessionBridge({ connect, get: load, save, resolveSelection, resolveDefault, goalInstructions, threadOwners = new Map() }) {
+  // All lanes share this index. A duplicate stored binding must never attach
+  // a native thread to a second Harness session, even on another process.
+  function claim(sessionId, threadId) {
+    if (threadOwners.has(threadId) && threadOwners.get(threadId) !== sessionId) {
+      throw failure('INVALID_CONFIG', '同一个 Codex 线程不能绑定到多个 Harness 会话。')
+    }
+    threadOwners.set(threadId, sessionId)
+  }
+
+  async function get(sessionId) {
+    const row = await load(sessionId)
+    if (row) claim(sessionId, row.threadId)
+    return row
+  }
+
   const locks = new Map()
   const attached = new Map()
   const owners = new Map()
@@ -74,6 +89,7 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
         live = undefined
         attached.clear()
         owners.clear()
+        activity.clear()
       }
       return connect()
     }).then(connection => {
@@ -95,8 +111,8 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
             }).catch(() => {})
           }
         }
-        if (method === 'turn/started') row.turn = params.turn?.status
-        if (method === 'turn/completed') row.turn = params.turn?.status
+        if (method === 'turn/started') row.activeTurn = params.turn?.id
+        if (method === 'turn/completed' && row.activeTurn === params.turn?.id) delete row.activeTurn
         if (method === 'item/completed' && background && params.item?.type === 'agentMessage' && typeof params.item.text === 'string') {
           row.latest = params.item.text.slice(-3000)
         }
@@ -108,10 +124,17 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
   }
 
   function serialized(id, signal, task) {
-    const run = (locks.get(id) ?? Promise.resolve()).then(() => {
+    const run = (locks.get(id) ?? Promise.resolve()).then(async () => {
       signal?.throwIfAborted()
       if (closed) throw failure('INVALID_CONFIG', 'Codex 会话服务已停止。')
-      return task()
+      // Keep the connection until every draft in this logical operation settles.
+      let release
+      const acquire = async () => {
+        const connection = await server()
+        release = connection.retain?.()
+        return connection
+      }
+      try { return await task(acquire) } finally { release?.() }
     })
     const next = run.catch(() => {})
     locks.set(id, next)
@@ -135,10 +158,16 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
   async function binding(connection, sessionId, selection, existing, instructions, signal, create) {
     assertIdentity(connection, existing)
     const params = { ...modelParams(selection), ...instructions, signal }
+    if (params.model === 'default') {
+      params.model = await resolveDefault?.(selection.provider, signal)
+      if (!params.model || params.model === 'default') throw failure('UNKNOWN_MODEL', 'Codex 推荐型号暂不可用。')
+      if (!stillCodex(sessionId, selection)) throw failure('INVALID_REQUEST', '当前会话已切换模型，请重新执行命令。')
+    }
     if (!existing) {
       if (!create) return undefined
       const { threadId } = await connection.startThread(params)
       if (typeof threadId !== 'string' || !threadId) throw failure('INVALID_RESPONSE', 'Codex 未返回会话 ID。')
+      claim(sessionId, threadId)
       // The native server does not persist an empty thread on start alone.
       await connection.injectItems({ threadId, signal, items: [{ type: 'message', role: 'developer',
         content: [{ type: 'input_text', text: 'This persistent Codex thread belongs to a DeepSeek Harness conversation.' }] }] })
@@ -163,9 +192,9 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
   }
 
   async function withTurn({ sessionId, selection, messages, eligible, signal }, run) {
-    return serialized(sessionId, signal, async () => {
+    return serialized(sessionId, signal, async acquire => {
       const starting = await get(sessionId)
-      const connection = await server()
+      const connection = await acquire()
       assertIdentity(connection, starting)
       const seen = starting?.pending
       let boundary = starting?.cursor
@@ -212,12 +241,12 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
     if (attachments?.length) return invalid('Codex 目标支持纯文本。请先移除目标命令中的附件。')
     const input = rawInput.trim()
     const [verb] = input.split(/\s+/, 1)
-    return serialized(sessionId, signal, async () => {
+    return serialized(sessionId, signal, async acquire => {
       if (!stillCodex(sessionId, selection)) return invalid('当前会话已切换模型，请重新执行命令。')
       const existing = await get(sessionId)
       const creates = input && !['pause', 'resume', 'clear', 'edit', 'budget', 'status'].includes(verb)
       if (!existing && !creates) return visibleGoal(null)
-      const connection = await server()
+      const connection = await acquire()
       assertIdentity(connection, existing)
       let row = existing
       if (creates || verb === 'resume') row = await binding(connection, sessionId, selection, existing, { baseInstructions: goalInstructions }, signal, true)
@@ -254,11 +283,11 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
 
   async function compact({ sessionId, selection, signal }) {
     if (!isCodexSelection(selection)) return
-    return serialized(sessionId, signal, async () => {
+    return serialized(sessionId, signal, async acquire => {
       if (!stillCodex(sessionId, selection)) return invalid('当前会话已切换模型，请重新执行命令。')
       const existing = await get(sessionId)
       if (!existing) return note('当前会话还没有可压缩的 Codex 上下文。')
-      const connection = await server()
+      const connection = await acquire()
       const row = await binding(connection, sessionId, selection, existing, {}, signal, false)
       if (!row.hasContext && !row.cursor && !(activity.get(row.threadId)?.usage?.last?.inputTokens > 0)) {
         const { goal } = await connection.getGoal({ threadId: row.threadId, signal })
@@ -274,10 +303,10 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
 
   async function status({ sessionId, selection, signal }) {
     if (!isCodexSelection(selection)) return
-    return serialized(sessionId, signal, async () => {
+    return serialized(sessionId, signal, async acquire => {
       if (!stillCodex(sessionId, selection)) return invalid('当前会话已切换模型，请重新执行命令。')
       const row = await get(sessionId)
-      const connection = await server()
+      const connection = await acquire()
       assertIdentity(connection, row)
       const stats = row ? activity.get(row.threadId) : undefined
       const fields = [
@@ -300,10 +329,10 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
   }
 
   async function archive({ sessionId, signal }) {
-    return serialized(sessionId, signal, async () => {
+    return serialized(sessionId, signal, async acquire => {
       const row = await get(sessionId)
       if (!row || row.archived) return
-      const connection = await server()
+      const connection = await acquire()
       assertIdentity(connection, row)
       await connection.allowGoalContinuation?.({ threadId: row.threadId, allowed: false })
       const active = (await connection.getGoal({ threadId: row.threadId, signal })).goal
@@ -312,11 +341,12 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
       await save(sessionId, { ...row, archived: true })
       attached.delete(sessionId)
       owners.delete(row.threadId)
+      activity.delete(row.threadId)
     })
   }
 
   function hasActivity(sessionId) {
-    return !!live && !live.closed && activity.get(attached.get(sessionId))?.turn === 'inProgress'
+    return !!live && !live.closed && !!activity.get(attached.get(sessionId))?.activeTurn
   }
 
   async function stopActivity(sessionId) {
@@ -345,4 +375,25 @@ export function createSessionBridge({ connect, get, save, resolveSelection, goal
   }
 
   return { withTurn, goal, compact, archive, status, selectionChanged, hasActivity, stopActivity, close }
+}
+
+// Session IDs are stable across Fast/standard switches, slash commands and restart.
+// Separate long-running Bot tickets from interactive chats. Each lane starts at
+// first use, reuses its single process, and is disposed with the plugin.
+export function createRoutedSessionBridge(options) {
+  const shared = { ...options, threadOwners: new Map() }
+  const interactive = createSessionBridge(shared)
+  const tickets = createSessionBridge(shared)
+  const route = sessionId => sessionId?.startsWith('ticket-') ? tickets : interactive
+  return {
+    withTurn: (request, run) => route(request.sessionId).withTurn(request, run),
+    goal: request => route(request.sessionId).goal(request),
+    compact: request => route(request.sessionId).compact(request),
+    archive: request => route(request.sessionId).archive(request),
+    status: request => route(request.sessionId).status(request),
+    selectionChanged: (id, selection) => route(id).selectionChanged(id, selection),
+    hasActivity: id => route(id).hasActivity(id),
+    stopActivity: id => route(id).stopActivity(id),
+    async close() { await Promise.all([interactive.close(), tickets.close()]) },
+  }
 }

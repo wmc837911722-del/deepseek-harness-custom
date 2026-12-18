@@ -163,6 +163,8 @@ test('canceling one model lookup does not cancel the other provider route', asyn
   const result = await remaining
   assert.equal(result.id, row.model)
   assert.equal(result.provider, provider)
+  // Metadata remains readable for older saved selections, but cannot authorize execution.
+  await assert.rejects(adapters.get(provider).prepareCall(provider, row.model), { code: 'INVALID_CONFIG' })
 })
 
 test('expired picker refresh errors are diagnostic, redacted and not cached', async t => {

@@ -79,6 +79,7 @@ for (const fail of [false, true]) {
     else assert.equal((await run).at(-1).type, 'finish')
     assert.equal(results.length, 1)
     const [row] = results
+    assert.equal(row.transport, 'exec')
     assert.equal(row.outcome, fail ? 'failed' : 'completed')
     assert.equal(row.totalInputTokens, fail ? undefined : 270)
     assert.equal(row.cachedInputTokens, fail ? undefined : 30)
@@ -91,3 +92,81 @@ for (const fail of [false, true]) {
     assert.ok(!JSON.stringify(row).includes(secret))
   })
 }
+
+
+for (const outcome of ['completed', 'failed', 'cancelled', 'correction']) {
+  test('native timing emits one sanitized row per sample on ' + outcome, async () => {
+    const secret = 'secret-fixture-value'
+    const seen = []
+    const controller = new AbortController()
+    let calls = 0
+    const native = {
+      threadId: 'thread-' + secret,
+      open() {}, accept() {}, markSent() {},
+      connection: {
+        injectItems() {},
+        async *streamTurn() {
+          calls++
+          yield { method: 'turn/started', params: { turn: { id: secret } } }
+          yield { method: 'error', params: { willRetry: true, message: secret } }
+          if (outcome === 'failed') throw new Error(secret)
+          if (outcome === 'cancelled') { controller.abort(); throw controller.signal.reason }
+          const toolCalls = outcome === 'correction' && calls === 1 ? [{ name: 'sample', arguments: '{' }] : []
+          yield { method: 'item/agentMessage/delta', params: { delta: secret } }
+          yield { method: 'item/completed', params: { item: { type: 'agentMessage', text: JSON.stringify({ text: secret, toolCalls }) } } }
+          yield { method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: { inputTokens: calls * 100, cachedInputTokens: 10, outputTokens: 5 } } } }
+          yield { method: 'turn/completed', params: { turn: { status: 'completed' } } }
+        },
+      },
+    }
+    const work = Array.fromAsync(streamCodex({
+      model: 'fixture', signal: controller.signal,
+      messages: [{ role: 'user', content: [{ type: 'text', text: secret }] }],
+      tools: [{ name: 'sample', parameters: { type: 'object' } }],
+    }, {
+      executable: process.execPath, modelEntry: { slug: 'fixture' }, native,
+      onTurnTiming(row) { seen.push(row); throw new Error('synthetic storage failure') },
+    }))
+    if (outcome === 'cancelled' || outcome === 'failed') await assert.rejects(work)
+    else assert.equal((await work).at(-1).reason.kind, 'stop')
+    assert.equal(seen.length, calls)
+    assert.equal(JSON.stringify(seen).includes(secret), false)
+    assert.deepEqual(seen.map(r => r.outcome), outcome === 'correction' ? ['invalid-tool-arguments', 'completed'] : [outcome])
+    for (const [index, row] of seen.entries()) {
+      assert.equal(row.transport, 'app-server')
+      assert.equal(row.reconnectNotices, 1)
+      assert.equal(row.events, row.outcome === 'failed' || row.outcome === 'cancelled' ? 2 : 6)
+      assert.equal(typeof row.firstEventMs, 'number')
+      if (row.events === 6) {
+        assert.equal(typeof row.firstModelItemMs, 'number')
+        assert.equal(row.totalInputTokens, (index + 1) * 100)
+        assert.equal(row.cachedInputTokens, 10)
+        assert.equal(row.outputTokens, 5)
+      }
+    }
+    if (outcome === 'correction') assert.equal(seen[1].argumentCorrection, true)
+  })
+}
+
+test('a transient process-group cleanup error preserves turn.failed and still reaps the CLI', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-cli-exit-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const executable = join(dir, 'fixture.cjs')
+  await writeFile(executable, '#!' + process.execPath + '\nprocess.stdin.resume();\n' +
+    'console.log(JSON.stringify({type:"turn.failed"})); setTimeout(() => {}, 100);', { mode: 0o700 })
+  const original = process.kill
+  const groups = []
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (pid < 0 && signal === 'SIGKILL' && groups.push(pid) === 1) {
+      throw Object.assign(new Error('fixture exit race'), { code: 'EPERM' })
+    }
+    return original.call(process, pid, signal)
+  })
+  await assert.rejects(Array.fromAsync(streamCodex({
+    model: 'fixture', messages: [{ role: 'user', content: [{ type: 'text', text: 'fixture' }] }],
+  }, { executable, modelEntry: { slug: 'fixture', tool_mode: 'direct', shell_type: 'disabled',
+    experimental_supported_tools: [] } })), { code: 'CODEX_CLI_TURN_FAILED' })
+  assert.equal(groups.length, 2)
+  assert.equal(groups[0], groups[1])
+  assert.throws(() => original.call(process, groups[0], 0), { code: 'ESRCH' })
+})

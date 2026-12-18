@@ -1,0 +1,8 @@
+Product marks identify the corresponding tools and belong to their respective owners.
+DeepSeek Harness uses FishLogo from @deepseek-ai/dsh-client-ui-primitives/client.
+codex.png         OpenAI Codex desktop (com.openai.codex 26.1215.22330), Resources/icon-codex-light.png
+claude-code.png   Anthropic Claude Code extension, https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code
+gemini-cli.png    Google Gemini CLI, https://geminicli.com/icon.png
+opencode-light.svg and opencode-dark.svg   https://opencode.ai/brand/files/opencode-logo-transparent-light.svg and https://opencode.ai/brand/files/opencode-logo-transparent-dark.svg
+codebuddy.svg     https://www.codebuddy.cn/cli/ | https://download.codebuddy.cn/web/website/1ef47e109a5c2259c35d9a5de476f872b254f603/assets/logo.svg
+workbuddy.svg     https://www.workbuddy.cn/ | https://assets.workbuddy.cn/web/workbuddy/1ef47e109a5c2259c35d9a5de476f872b254f603/assets/logo.svg

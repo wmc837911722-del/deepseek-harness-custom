@@ -89,7 +89,8 @@ window.__ModuleLoader__.load({
 
     function ComposerFast({ directory, useSession, labels, t }) {
       const snapshot = useModelSnapshot(directory)
-      const locked = useSession(session => Boolean(session.removed || session.subagent)) === true
+      const locked = useSession(session => Boolean(session.removed ||
+        (session.subagent && session.subagent.address?.mode !== 'continuable'))) === true
       const visible = isCodex(snapshot.current)
       const wrapper = React.useRef(null)
       const [seatLocked, setSeatLocked] = React.useState(false)
@@ -436,6 +437,8 @@ window.__ModuleLoader__.load({
       const isAvailable = (session, key) => {
         if (!contextOf(session)) return false
         if (actions.has(key)) return actions.get(key).allowed(session)
+        // The Host command catalog is only available for ordinary sessions.
+        if (scope.sessions.subagentAddress(session.sessionId) !== undefined) return false
         if (key === 'status') return isCodex(commandDirectory(scope, session)?.store.getSnapshot().current)
         if (key === 'bots') return typeof scope.get('layout')?.selectPanel === 'function'
         return true
@@ -527,7 +530,10 @@ window.__ModuleLoader__.load({
     function commandDirectory(scope, { sessionId }) {
       const sessions = scope.sessions
       const binding = sessions.binding(sessionId)
-      if (!binding || binding.session.getSnapshot().removed || sessions.subagentAddress(sessionId) !== undefined) return null
+      if (!binding || binding.session.getSnapshot().removed) return null
+      // DSH 0.3 lets the shared directory dispatch selection to continuable children.
+      const address = sessions.subagentAddress(sessionId)
+      if (address !== undefined && address?.mode !== 'continuable') return null
       return scope.modelDirectories.directoryFor(sessionId)
     }
 
@@ -613,12 +619,13 @@ window.__ModuleLoader__.load({
         },
       }, session => reasoningCommandOptions(commandDirectory(scope, session)?.store.getSnapshot(), copy('providerDefault')).length > 0)
 
+      const usageAvailable = session => available(session) && scope.sessions.subagentAddress(session.sessionId) === undefined
       register('usage', {
         kind: 'action',
         run(session) {
-          if (available(session)) window.open(usageUrl, '_blank', 'noopener,noreferrer')
+          if (usageAvailable(session)) window.open(usageUrl, '_blank', 'noopener,noreferrer')
         },
-      })
+      }, usageAvailable)
       scope.inject?.(['inputTriggers', 'remote', 'remote.commands'], aliasScope => registerChineseAliases(aliasScope, commands, actions))
     }
 

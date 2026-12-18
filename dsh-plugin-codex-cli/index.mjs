@@ -1,11 +1,11 @@
 import { turnTimingSink } from './timing.mjs'
 import { createCodexAppServer } from './app-server.mjs'
 import { readModelPicker } from './picker.mjs'
-import { createSessionBridge, isCodexSelection } from './session-bridge.mjs'
+import { createRoutedSessionBridge, isCodexSelection } from './session-bridge.mjs'
 import { bindingStore, connectProfileServer } from './session-storage.mjs'
 import { installSkillEvidence } from './skill-evidence.mjs'
 import { installSlashHost } from './slash-host.mjs'
-import { failure, fastServiceTier, loadRawCatalog, nativeGoalInstructions, streamCodex } from './transport.mjs'
+import { failure, fastServiceTier, loadRawCatalog, supportsIsolation, nativeGoalInstructions, streamCodex } from './transport.mjs'
 
 const provider = 'codex-cli'
 const fastProvider = 'codex-cli-fast'
@@ -145,9 +145,10 @@ export function apply(ctx, config = {}) {
   const recordTiming = turnTimingSink(ctx)
   const storage = bindingStore(ctx)
   const activeAgent = sessionId => ctx.get?.('agents')?.get(sessionId)
-  const bridge = createSessionBridge({
+  const bridge = createRoutedSessionBridge({
     ...storage,
     connect: () => connectProfileServer(ctx, createCodexAppServer, { executable, turnIdleMs, loadCatalog: (_path, signal) => rawCatalog(signal) }),
+    resolveDefault: async (route, signal) => (await lookup(route, 'default', signal)).model,
     resolveSelection: id => activeAgent(id)?.model.current(), goalInstructions: nativeGoalInstructions,
   })
   const archiveWork = new Map()
@@ -175,20 +176,22 @@ export function apply(ctx, config = {}) {
   })
   ctx.effect?.(() => async () => { await bridge.close(); await Promise.allSettled(archiveWork.values()); await storage.close() })
 
+  async function modelsForRoute(route, signal) {
+    const rows = await catalog(signal)
+    return route === fastProvider ? rows.filter(row => row.serviceTiers?.some(tier => tier.id === fastServiceTier)) : rows
+  }
+
+  async function lookup(route, id, signal) {
+    const rows = await modelsForRoute(route, signal)
+    // Chat, /goal and /compact must resolve a saved alias on the same route.
+    const row = id === 'default' ? (rows.find(m => m.isDefault) ?? rows[0]) : rows.find(m => m.model === id)
+    if (!row) throw failure('UNKNOWN_MODEL', route + ' does not offer model ' + id + '.')
+    return row
+  }
+
   function register(route, name, fast = false) {
-    async function models(signal) {
-      const rows = await catalog(signal)
-      return fast ? rows.filter(row => row.serviceTiers?.some(tier => tier.id === fastServiceTier)) : rows
-    }
-    async function lookup(id, signal) {
-      const rows = await models(signal)
-      // Old saved sessions may reference the v0.1 recommended-model alias.
-      const row = id === 'default' ? (rows.find(m => m.isDefault) ?? rows[0]) : rows.find(m => m.model === id)
-      if (!row) throw failure('UNKNOWN_MODEL', name + ' does not offer model ' + id + '.')
-      return row
-    }
     async function resolve(id, signal) {
-      const row = await lookup(id, signal)
+      const row = await lookup(route, id, signal)
       const modelEntry = (await rawCatalog(signal)).find(model => model.slug === row.model)
       const info = modelInfo(route, row, modelEntry, id)
       // Match Codex's resolved window. Its maximum is only the fallback when
@@ -200,6 +203,9 @@ export function apply(ctx, config = {}) {
     async function prepare(id, signal) {
       const { row, modelEntry, info } = await resolve(id, signal)
       if (!modelEntry) throw failure('UNKNOWN_MODEL', 'The current Codex CLI catalog does not list model ' + row.model + '.')
+      if (!supportsIsolation(modelEntry)) {
+        throw failure('INVALID_CONFIG', '此型号缺少 Codex CLI 工具配置，无法隔离原生工具。请更新 CLI 或选择其他型号。')
+      }
       return {
         model: info,
         async *stream(options) {
@@ -238,12 +244,15 @@ export function apply(ctx, config = {}) {
         return requestImageTarget(image)
       },
       async listModels() {
-        const rows = await models()
+        const rows = await modelsForRoute(route)
         // Preserve the CLI picker on versions without a working debug catalog.
         // It remains possible to list models even if exact execution is unavailable.
         const needsRaw = rows.some(row => !Array.isArray(row.inputModalities) || row.inputModalities.includes('image'))
         const entries = needsRaw ? await rawCatalog().catch(() => []) : []
-        return rows.map(row => modelInfo(route, row, entries.find(entry => entry.slug === row.model)))
+        return rows.flatMap(row => {
+          const entry = entries.find(item => item.slug === row.model)
+          return entry && !supportsIsolation(entry) ? [] : [modelInfo(route, row, entry)]
+        })
       },
       async resolveModel(_provider, id, signal) { return (await resolve(id, signal)).info },
       prepareCall(_provider, id, signal) { return prepare(id, signal) },

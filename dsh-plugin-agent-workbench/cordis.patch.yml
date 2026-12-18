@@ -1,0 +1,3 @@
+- insert:
+    - id: agent-workbench
+      name: dsh-plugin-agent-workbench

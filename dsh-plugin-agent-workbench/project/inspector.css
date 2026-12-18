@@ -1,0 +1,110 @@
+.wb-inspect-root {
+  --ins-gap: 7px;
+  --ins-green: light-dark(#0b7856, #81dab2);
+  --ins-red: light-dark(#bb3646, #ff96a6);
+  --ins-yellow: light-dark(#966006, #ffc676);
+  --ins-code: ui-monospace, 'SF Mono', Menlo, monospace;
+  display: flex;
+  flex-direction: column;
+  background: var(--wb-panel);
+  color: var(--wb-fg);
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  user-select: none;
+  overflow: hidden;
+  -webkit-app-region: no-drag;
+}
+.wb-inspect-root * { box-sizing: border-box }
+.wb-inspect-root svg { flex: none }
+.wb-inspect-root button {
+  color: inherit; font: inherit; border: 0; padding: 0; margin: 0; min-width: 0;
+  border-radius: 5px; background: transparent; cursor: pointer; text-align: start;
+}
+.wb-inspect-root button:hover:not(:disabled) { background: var(--wb-hover); color: var(--wb-fg) }
+.wb-inspect-root button:disabled { opacity: .4; cursor: default }
+.wb-inspect-root button:focus-visible { outline: 2px solid var(--wb-accent); outline-offset: -2px }
+.wb-inspect-root button.wb-inspect-tool {
+  display: grid; place-items: center; width: 25px; height: 25px; flex-shrink: 0; color: var(--wb-muted);
+}
+.wb-inspect-root .wb-inspect-tool[aria-pressed="true"] { color: var(--wb-accent); background: var(--wb-hover) }
+.wb-inspect-tabs, .wb-inspect-reader-bar {
+  display: flex; align-items: center; gap: 3px; flex: none; padding: 0 9px;
+  height: 40px; border-bottom: 1px solid var(--wb-border);
+}
+.wb-inspect-tabs button:not(.wb-inspect-tool) {
+  display: flex; align-items: center; justify-content: center; gap: 6px; padding: 5px 9px;
+  font-weight: 500; color: var(--wb-muted);
+}
+.wb-inspect-tabs button:not(.wb-inspect-tool)[aria-pressed="true"] { color: var(--wb-fg); background: var(--wb-hover) }
+.wb-inspect-tabs .wb-inspect-tool { margin-left: auto }
+.wb-inspect-browser, .wb-inspect-document {
+  flex: 1; min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; padding: 6px;
+  scrollbar-color: var(--wb-border) transparent; scrollbar-width: thin;
+}
+.wb-inspect-browser[hidden] { display: none }
+.wb-inspect-notice { padding: 13px 12px; color: var(--wb-muted); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere }
+.wb-inspect-notice[role="alert"] { color: var(--ins-red) }
+.wb-inspect-root button.wb-inspect-row, .wb-inspect-commit, .wb-inspect-branch {
+  width: 100%; display: flex; align-items: center; gap: var(--ins-gap); min-height: 27px;
+  padding: 0 7px 0 calc(6px + min(55%, var(--wb-indent, 0) * 14px));
+}
+.wb-inspect-root button.wb-inspect-file { padding-left: calc(26px + min(55%, var(--wb-indent) * 14px)) }
+.wb-inspect-row span, .wb-inspect-branch span, .wb-inspect-reader-bar span, .wb-inspect-commit span, .wb-inspect-change small {
+  display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; min-width: 0;
+}
+.wb-inspect-root button.wb-inspect-folder { font-weight: 500 }
+.wb-inspect-row svg, .wb-inspect-commit svg { color: var(--wb-muted) }
+.wb-inspect-folder svg + svg, .wb-inspect-branch svg { color: var(--wb-accent) }
+.wb-inspect-file .lucide-file-code-2 { color: color-mix(in srgb, var(--wb-accent) 68%, var(--wb-muted)) }
+.wb-inspect-file .lucide-file-json-2 { color: var(--ins-yellow) }
+.wb-inspect-root h4 {
+  display: flex; align-items: center; margin: 12px 0 5px; padding: 0 7px; gap: var(--ins-gap);
+  color: var(--wb-muted); font-weight: 550; font-size: 11px; letter-spacing: .04em;
+}
+.wb-inspect-root h4 span {
+  background: var(--wb-hover); padding: 1px 6px; font-variant-numeric: tabular-nums; border-radius: 6px;
+}
+.wb-inspect-branch { min-height: 32px; border-bottom: 1px solid var(--wb-border); padding-bottom: 4px; font-weight: 500 }
+.wb-inspect-change small { color: var(--wb-muted); font-size: 11px; flex: 1 5 auto; text-align: start }
+.wb-inspect-change b { margin-left: auto; font: 600 11px var(--ins-code); color: var(--ins-yellow) }
+.wb-inspect-change b:is([data-change="A"],[data-change="?"]), .wb-inspect-change .lucide-check { color: var(--ins-green) }
+.wb-inspect-change b:is([data-change="D"],[data-change="U"]) { color: var(--ins-red) }
+.wb-inspect-commit code { margin-left: auto; color: var(--wb-muted); font: 11px var(--ins-code); user-select: text }
+.wb-inspect-reader { flex: 1; display: flex; flex-direction: column; min-height: 0; background: var(--wb-bg) }
+.wb-inspect-reader-bar { min-width: 0; padding: 0 6px; height: 36px }
+.wb-inspect-reader-bar span {
+  flex: 1; padding-inline: 4px; direction: rtl; text-align: left; unicode-bidi: plaintext; user-select: text;
+}
+.wb-inspect-root .wb-inspect-preview {
+  margin: auto; border: 1px solid var(--wb-border); border-radius: 12px; padding: 0;
+  width: min(1060px, 92vw); height: min(860px, 90vh); background: var(--wb-bg);
+  color: var(--wb-fg); box-shadow: 0 15px 55px rgba(0,0,0,.22);
+}
+.wb-inspect-root .wb-inspect-preview[open] { display: flex; flex-direction: column }
+.wb-inspect-root .wb-inspect-preview::backdrop { background: rgba(9, 16, 27, .42) }
+.wb-inspect-preview .wb-inspect-reader-bar { padding-inline: 12px; height: 45px }
+.wb-inspect-document { padding: 0 0 8px; user-select: text; font-size: 11px }
+.wb-inspect-document h4 {
+  width: fit-content; padding: 0 10px; position: sticky; left: 0; user-select: none;
+}
+.wb-inspect-preview .wb-inspect-document { font-size: 13px }
+.wb-inspect-root pre.wb-inspect-code {
+  width: max-content; min-width: 100%; background: transparent; margin: 0; padding: 5px 0;
+  font: inherit; font-family: var(--ins-code); tab-size: 2; line-height: 1.7; white-space: pre;
+}
+.wb-inspect-document[data-wrap="true"] pre.wb-inspect-code { width: 100%; white-space: pre-wrap; overflow-wrap: anywhere }
+.wb-inspect-code > span { display: flex; padding: 0 10px }
+.wb-inspect-code code { color: inherit; background: transparent; font: inherit; white-space: inherit; min-width: 0 }
+.wb-inspect-code i {
+  display: inline-block; flex: none; min-width: 3ch; margin-inline-end: 11px; text-align: right;
+  color: var(--wb-muted); opacity: .75; font-style: normal; user-select: none;
+}
+.wb-inspect-code span[data-line="meta"] { color: var(--wb-muted) }
+.wb-inspect-code span[data-line="hunk"] { color: var(--wb-accent); background: var(--wb-hover) }
+.wb-inspect-code span[data-line="plus"] { background: color-mix(in srgb, var(--ins-green) 13%, transparent); color: var(--ins-green) }
+.wb-inspect-code span[data-line="minus"] { background: color-mix(in srgb, var(--ins-red) 13%, transparent); color: var(--ins-red) }
+.wb-inspect-root button.wb-inspect-more { display: block; color: var(--wb-accent); padding: 5px 8px; margin: 5px }

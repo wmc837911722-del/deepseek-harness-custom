@@ -96,10 +96,18 @@ export function startCli(executable, args, cwd, env, signal, { reapGroupOnClose 
   const child = spawn(executable, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
   // Cancellation, deadlines and finalization can all request cleanup of the same group.
   let groupFinished = false
-  const kill = () => {
+  const kill = (deferOnExit = false) => {
     if (groupFinished || !child.pid) return
     groupFinished = true
     try { process.kill(-child.pid, 'SIGKILL') } catch (error) {
+      // A group leader can be exiting between the last protocol event and
+      // close on macOS. Let the existing bounded reapTurn/close path retry
+      // once instead of replacing the terminal diagnostic with kill EPERM.
+      if (deferOnExit === true && reapGroupOnClose && error.code === 'EPERM' &&
+          child.exitCode === null && child.signalCode === null) {
+        groupFinished = false
+        return
+      }
       if (error.code !== 'ESRCH') throw error
     }
   }
@@ -198,19 +206,27 @@ function reasoningEffort(model, requested) {
   return effort
 }
 
-async function writeIsolatedCatalog(cwd, model) {
-  if (!['shell_type', 'tool_mode', 'experimental_supported_tools'].every(key => key in model)) {
-    throw new Error('This Codex CLI model catalog cannot configure a tool-free model. Update the CLI.')
+export function supportsIsolation(model) {
+  return !!model && ['shell_type', 'tool_mode', 'experimental_supported_tools'].every(key => Object.hasOwn(model, key))
+}
+
+export function isolatedModel(model) {
+  if (!supportsIsolation(model)) {
+    throw failure('INVALID_CONFIG', '此型号缺少 Codex CLI 工具配置，无法隔离原生工具。请更新 CLI 或选择其他型号。')
   }
   // Real CLI catalog metadata can force code-mode tools even when its feature flag is off.
   // Restrict the model-facing tool surface too. Keep context/limit/provider metadata as shipped.
-  const entry = {
+  return {
     ...model, tool_mode: 'direct', shell_type: 'disabled', apply_patch_tool_type: null,
     multi_agent_version: null, experimental_supported_tools: [], node_repl_disabled: true,
     supports_search_tool: false, supports_experimental_context: false,
     include_skills_usage_instructions: false, include_plugin_usage_instructions: false,
     include_apps_usage_instructions: false,
   }
+}
+
+async function writeIsolatedCatalog(cwd, model) {
+  const entry = isolatedModel(model)
   await writeFile(join(cwd, 'catalog.json'), JSON.stringify({ models: [entry] }), { mode: 0o600 })
 }
 
@@ -496,14 +512,13 @@ function classifyTurnFailure(details) {
   return { classification: 'unknown' }
 }
 
-async function runTurn({ child, closed, kill }, input, answerFile, signal, idleMs = TURN_IDLE_MS, trackUsage, onTiming) {
+async function runTurn({ child, closed, kill }, input, answerFile, signal, idleMs = TURN_IDLE_MS, trackUsage, timing) {
   const terminal = Promise.withResolvers()
   const startedAt = performance.now()
-  const timing = turnTimer(startedAt)
-  let outcome = 'failed', reportedUsage
-  let lastMessage, phase = 'cli-startup', events = 0, reconnects = 0, eofGrace
+  let lastMessage, phase = 'cli-startup', eofGrace
   let lastBackoff, allowedWaitMs = 0, waitUntil = 0, backoffLimitDeadline = 0
   const report = (classification, { status, wireStatus } = {}) => {
+    const { events, reconnects } = timing
     const elapsedMs = Math.round(performance.now() - startedAt)
     const [code, message] = classification === 'stall'
       ? ['CODEX_CLI_STALLED', `Codex CLI stopped after ${Math.ceil(idleMs / 1000)} seconds without model progress reported by the CLI.`]
@@ -560,7 +575,6 @@ async function runTurn({ child, closed, kill }, input, answerFile, signal, idleM
     try { event = JSON.parse(line) } catch { return }
     const type = event?.type
     if (typeof type !== 'string') return
-    events++
     timing.event(type, event.item?.type)
     if (event?.item && ['command_execution', 'file_change', 'mcp_tool_call', 'web_search', 'collab_tool_call'].includes(event.item.type)) {
       terminal.reject(report('unexpected-tool'))
@@ -571,7 +585,7 @@ async function runTurn({ child, closed, kill }, input, answerFile, signal, idleM
       terminal.resolve({ usage: event.usage, text: lastMessage })
     } else if (type === 'error' && typeof event.message === 'string' && /^Reconnecting\.\.\. \d+\/\d+(?:\s|$)/.test(event.message)) {
       phase = 'reconnecting'
-      reconnects++
+      timing.reconnect()
     } else if (type === 'thread.started' || type === 'turn.started' || type.startsWith('item.')) {
       if (type.startsWith('item.')) {
         waitUntil = 0
@@ -596,7 +610,6 @@ async function runTurn({ child, closed, kill }, input, answerFile, signal, idleM
     child.stdin.end(input)
     const exited = closed.then(() => { throw report('exit') })
     const { usage, text } = await Promise.race([terminal.promise, exited])
-    reportedUsage = usage
     trackUsage(usage)
     clearTimeout(idle)
     signal?.throwIfAborted()
@@ -611,11 +624,9 @@ async function runTurn({ child, closed, kill }, input, answerFile, signal, idleM
       phase = 'reply'
       throw report('invalid-reply')
     }
-    outcome = 'completed'
     return reply
   } catch (error) {
-    if (signal?.aborted) outcome = 'cancelled'
-    kill()
+    kill(true)
     signal?.throwIfAborted()
     throw error
   } finally {
@@ -625,7 +636,6 @@ async function runTurn({ child, closed, kill }, input, answerFile, signal, idleM
     stopWatchingBackoff()
     lines.removeListener('close', onStdoutClose)
     lines.close()
-    try { onTiming?.(timing.finish(outcome, events, reconnects, reportedUsage)) } catch { /* Diagnostics must not affect the turn. */ }
   }
 }
 
@@ -735,11 +745,13 @@ function* responseEvents(blocks, usages) {
   yield { type: 'finish', reason: { kind: blocks.some(block => block.type === 'tool-call') ? 'tool-calls' : 'stop' } }
 }
 
-async function sampleNative(native, params, usages) {
+async function sampleNative(native, params, usages, timing) {
   let answer, usage, contextSize, terminal
   for await (const event of native.connection.streamTurn({
     ...params, threadId: native.threadId, outputSchema: replySchema, beforeDispatch: native.markSent,
   })) {
+    timing.event(event.method, event.params.item?.type)
+    if (event.method === 'error' && event.params.willRetry === true) timing.reconnect()
     if (event.method === 'item/completed' && event.params.item?.type === 'agentMessage') {
       answer = event.params.item.text
     } else if (event.method === 'thread/tokenUsage/updated') {
@@ -814,49 +826,45 @@ export async function* streamCodex(options, config = {}) {
     const names = new Set((options.tools ?? []).map(tool => tool.name))
     async function sample(prompt, mode, correction, retryPrevious) {
       signal?.throwIfAborted()
-      if (config.native) {
-        const native = config.native
-        const input = [{ type: 'text', text: prompt }]
-        if (!retryPrevious) input.push(...imageFiles.map(path => ({ type: 'localImage', path })))
-        let reply
-        try {
-          reply = await sampleNative(native, { input, imageRoot: cwd, model: model.slug, effort,
-            serviceTier: config.fast ? fastServiceTier : 'default', signal }, usages)
-        } catch (error) {
-          signal?.throwIfAborted()
-          if (error.code !== 'CODEX_TURN_IDLE_INTERRUPTED' || error.threadId !== native.threadId || !error.turnId) throw error
-          // The native thread has the input and the exact turn is terminal.
-          await native.accept()
-          return { error }
-        }
-        return inspectReply(reply, names, options.stop, mode === 'directory' ? catalog.deferred : undefined)
-      }
-      const answerFile = join(cwd, 'answer-' + usages.length + '.json')
-      const cliArgs = [...args, '--json', '--output-schema', schemaFile, '--output-last-message', answerFile, '-']
-      const cli = startCli(executable, cliArgs, cwd, { ...env, RUST_LOG: retryLogFilter }, signal, { reapGroupOnClose: true })
-      let metrics, result
+      const timing = turnTimer(performance.now())
       const priorSamples = usages.length
+      let cli, result, outcome = 'failed'
       try {
-        const reply = await runTurn(cli, prompt, answerFile, signal, config.turnIdleMs,
-          usage => usages.push(usage), config.onTurnTiming && (row => { metrics = row }))
+        let reply
+        if (config.native) {
+          const input = [{ type: 'text', text: prompt }]
+          if (!retryPrevious) input.push(...imageFiles.map(path => ({ type: 'localImage', path })))
+          reply = await sampleNative(config.native, { input, imageRoot: cwd, model: model.slug, effort,
+            serviceTier: config.fast ? fastServiceTier : 'default', signal }, usages, timing)
+        } else {
+          const answerFile = join(cwd, 'answer-' + usages.length + '.json')
+          const cliArgs = [...args, '--json', '--output-schema', schemaFile, '--output-last-message', answerFile, '-']
+          cli = startCli(executable, cliArgs, cwd, { ...env, RUST_LOG: retryLogFilter }, signal, { reapGroupOnClose: true })
+          reply = await runTurn(cli, prompt, answerFile, signal, config.turnIdleMs, usage => usages.push(usage), timing)
+        }
         signal?.throwIfAborted()
         result = inspectReply(reply, names, options.stop, mode === 'directory' ? catalog.deferred : undefined)
+        outcome = result.issue ? 'invalid-tool-arguments' : result.error ? 'invalid-response' : 'completed'
         return result
       } catch (error) {
+        signal?.throwIfAborted()
+        if (config.native) {
+          if (error.code !== 'CODEX_TURN_IDLE_INTERRUPTED' || error.threadId !== config.native.threadId || !error.turnId) throw error
+          // The native thread has the input and the exact turn is terminal.
+          outcome = 'interrupted'
+          await config.native.accept()
+        } else if (usages.length === priorSamples) throw error
         // Even an unreadable reply can follow a billable completed CLI sample.
-        if (signal?.aborted || usages.length === priorSamples) throw error
         return { error }
       } finally {
-        cleanup = reapTurn(cli)
-        if (metrics) {
-          const record = { ...metrics, catalogMode: mode }
+        if (cli) cleanup = reapTurn(cli)
+        if (config.onTurnTiming) {
+          const record = timing.finish(signal?.aborted ? 'cancelled' : outcome, timing.events, timing.reconnects, usages[priorSamples])
+          record.transport = config.native ? 'app-server' : 'exec'
+          record.catalogMode = mode
           if (correction) record.argumentCorrection = true
-          if (result?.issue) {
-            record.outcome = 'invalid-tool-arguments'
-            record.callIndex = result.issue.callIndex
-          } else if ((result?.error || !result) && record.outcome === 'completed') {
-            record.outcome = signal?.aborted ? 'cancelled' : 'invalid-response'
-          }
+          if (retryPrevious) record.continuation = true
+          if (result?.issue) record.callIndex = result.issue.callIndex
           try { config.onTurnTiming(record) } catch { /* Diagnostics must not affect delivery. */ }
         }
       }

@@ -1,0 +1,66 @@
+{
+  "name": "dsh-plugin-agent-workbench",
+  "version": "1.9.2",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness multi-agent desktop workspace",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./dist/client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.mjs",
+    "host.mjs",
+    "engines/*.mjs",
+    "terminal/*.mjs",
+    "terminal/*.py",
+    "project/*.mjs",
+    "dist/client.js",
+    "dist/dsh-bridge-*.exe",
+    "windows/selfcheck.mjs",
+    "windows/setup/home.mjs",
+    "windows/bridge/*.go",
+    "windows/bridge/go.mod",
+    "windows/bridge/go.sum",
+    "dist/*.txt",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "dsh": "0.2.2-rc.5 || 0.3.0-rc.4"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.mjs",
+    "build:windows": "node windows/build.mjs",
+    "prepack": "node build.mjs && node windows/build.mjs"
+  },
+  "devDependencies": {
+    "@xterm/addon-fit": "0.10.0",
+    "@xterm/xterm": "5.5.0",
+    "esbuild": "0.25.12",
+    "jsdom": "26.1.0",
+    "lucide-react": "0.468.0",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  }
+}

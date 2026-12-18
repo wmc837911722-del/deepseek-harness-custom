@@ -5,7 +5,7 @@ const fingerprint = value => createHash('sha256').update(value).digest('hex').sl
 
 // These are CLI event timestamps. The CLI does not expose service-side queue/compute boundaries.
 export function turnTimer(start, now = () => performance.now()) {
-  let firstEventMs, firstModelItemMs
+  let firstEventMs, firstModelItemMs, events = 0, reconnects = 0
   let announcedMs = 0, coveredMs = 0, windowStart, windowEnd
   let retries429 = 0, retries503 = 0
   function closeWindow(at) {
@@ -14,14 +14,21 @@ export function turnTimer(start, now = () => performance.now()) {
     windowStart = undefined
   }
   return {
+    get events() { return events },
+    get reconnects() { return reconnects },
+    reconnect() { reconnects++ },
     event(type, itemType) {
+      events++
       const at = now()
       firstEventMs ??= Math.round(at - start)
-      if (type.startsWith('item.')) {
-        if (itemType === 'agent_message' || itemType === 'reasoning') firstModelItemMs ??= Math.round(at - start)
+      if (type.startsWith('item.') || type.startsWith('item/')) {
+        if (itemType === 'agent_message' || itemType === 'agentMessage' || itemType === 'reasoning' ||
+            type.startsWith('item/agentMessage/') || type.startsWith('item/reasoning/')) {
+          firstModelItemMs ??= Math.round(at - start)
+        }
         closeWindow(at)
       }
-      if (type === 'turn.completed' || type === 'turn.failed') closeWindow(at)
+      if (type === 'turn.completed' || type === 'turn.failed' || type === 'turn/completed') closeWindow(at)
     },
     retry({ status, waitMs }) {
       const at = now()

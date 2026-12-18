@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import { createCodexAppServer } from '../app-server.mjs'
+import { createSessionBridge } from '../session-bridge.mjs'
 import { startCli } from '../transport.mjs'
 
 const fixtureSource = String.raw`
@@ -92,13 +93,16 @@ createInterface({ input: process.stdin }).on('line', line => {
       note('turn/started', { threadId, turn: turn(turnId, 'inProgress') })
       note('item/agentMessage/delta', { threadId, turnId, delta: 'before ack' })
       send({ id: 'unsafe', method: 'item/commandExecution/requestApproval', params: { threadId, turnId } })
-      if (mode === 'silent') return
+      if (mode === 'silent' || (mode === 'concurrent' && threadId === 'unknown')) return
       ok({ turn: turn(turnId, 'inProgress') })
+      if (mode === 'concurrent' && threadId === 'sibling') {
+        return setTimeout(() => note('turn/completed', { threadId, turn: turn(turnId, 'completed') }), 700)
+      }
       if (mode === 'idle-unconfirmed' && threadId === 'target' && !initialIdleTargetStarted) {
         initialIdleTargetStarted = true
         return
       }
-      if (mode === 'abort' || (mode.startsWith('idle-') && mode !== 'idle-unconfirmed')) return
+      if (mode.startsWith('abort') || (mode.startsWith('idle-') && mode !== 'idle-unconfirmed')) return
       note('item/agentMessage/delta', { threadId, turnId, delta: 'after ack' })
       note('item/completed', { threadId, turnId, item: { type: 'agentMessage', text: p.input.map(block => block.type).join(',') } })
       note('turn/completed', { threadId, turn: turn(turnId, 'completed') })
@@ -119,6 +123,7 @@ createInterface({ input: process.stdin }).on('line', line => {
         }, mode === 'idle-cancel' ? 250 : 25)
       }
       note('turn/completed', { threadId: p.threadId, turn: turn(p.turnId, 'interrupted') })
+      if (mode === 'abort-no-ack') return
       return ok({})
     case 'thread/compact/start': {
       const threadId = p.threadId
@@ -142,7 +147,10 @@ async function setup(t, mode = 'stream', timeout = 2_000, turnIdleMs = 1_000) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-app-server-test-'))
   const server = createCodexAppServer({
     executable: process.execPath, home: join(dir, 'home'), cwd: dir, requestTimeoutMs: timeout, turnIdleMs,
-    loadCatalog: async () => [{ slug: 'fixture', shell_type: 'shell', tool_mode: 'code_mode', experimental_supported_tools: [] }],
+    loadCatalog: async () => [
+      { slug: 'fixture', shell_type: 'shell', tool_mode: 'code_mode', experimental_supported_tools: [] },
+      { slug: 'legacy', shell_type: 'shell', experimental_supported_tools: [] },
+    ],
     startCli: (_exe, args, cwd, env, signal, options) =>
       startCli(process.execPath, ['-e', fixtureSource, mode, JSON.stringify(args)], cwd, env, signal, options),
   })
@@ -368,4 +376,74 @@ test('cancels an individual caller promptly while a different caller completes s
     delay(250).then(() => assert.fail('cancelled request waited for app-server startup')),
   ])
   assert.equal((await other).account.type, 'chatgpt')
+})
+
+test('a missing turn ACK quarantines that thread while a slower sibling finishes its own turn', async t => {
+  const { server } = await setup(t, 'concurrent', 250, 2500)
+  const input = [{ type: 'text', text: 'fixture' }]
+  const sibling = server.streamTurn({ threadId: 'sibling', input })
+  assert.equal((await sibling.next()).value.method, 'turn/started')
+  const completion = collect(sibling)
+  await assert.rejects(collect(server.streamTurn({ threadId: 'unknown', input })), { code: 'TIMEOUT' })
+  assert.equal(server.closed, false)
+  let replays = 0
+  await assert.rejects(collect(server.streamTurn({ threadId: 'unknown', input, beforeDispatch: () => replays++ })), { code: 'BUSY' })
+  assert.equal(replays, 0)
+  assert.equal((await completion).at(-1).params.turn.status, 'completed')
+  assert.equal(server.closed, true, 'the shared process can now retire')
+})
+
+test('a bridge lease protects a sibling between native drafts while the failed connection drains', async t => {
+  const { server } = await setup(t, 'concurrent', 250)
+  const bridge = createSessionBridge({ connect: async () => server, get: async () => ({ threadId: 'active' }), save() {} })
+  t.after(() => bridge.close())
+  const input = [{ type: 'text', text: 'fixture' }]
+  await bridge.withTurn({ sessionId: 'current', selection: { model: 'fixture' }, messages: [{ id: 'mock', role: 'user' }] }, async native => {
+    await native.open({})
+    await assert.rejects(collect(server.streamTurn({ threadId: 'unknown', input })), { code: 'TIMEOUT' })
+    assert.equal(server.closed, false)
+    assert.equal((await collect(server.streamTurn({ threadId: native.threadId, input }))).at(-1).params.turn.status, 'completed')
+  })
+  assert.equal(server.closed, true)
+})
+
+for (const mode of ['abort', 'abort-no-ack', 'idle-unconfirmed']) {
+  test('publishes exactly one terminal transition to the bridge after ' + mode, async t => {
+    const { server } = await setup(t, mode, 250, 60)
+    const bridge = createSessionBridge({ connect: async () => server, get: async () => ({ threadId: 'target' }), save() {} })
+    t.after(() => bridge.close())
+    const seen = []
+    server.subscribe(event => { if (event.method.startsWith('turn/')) seen.push(event.params.turn.status) })
+    const input = [{ type: 'text', text: 'fixture' }]
+    const sessionId = 'current'
+    await bridge.withTurn({ sessionId, selection: { model: 'fixture' }, messages: [{ id: 'mock', role: 'user' }] }, async native => {
+      await native.open({})
+      const ctrl = new AbortController()
+      const it = server.streamTurn({ threadId: native.threadId, input, signal: ctrl.signal })
+      await it.next()
+      assert.equal(bridge.hasActivity(sessionId), true)
+      if (mode.startsWith('abort')) {
+        ctrl.abort()
+        await assert.rejects(it.next(), { name: 'AbortError' })
+      } else {
+        await assert.rejects(collect(it), { code: 'TIMEOUT' })
+        assert.equal(bridge.hasActivity(sessionId), true, 'still awaiting exact terminal')
+        await server.readThread({ threadId: native.threadId })
+      }
+      assert.deepEqual(seen, ['inProgress', 'interrupted'])
+      assert.equal(server.closed, false)
+      assert.equal(bridge.hasActivity(sessionId), false)
+    })
+  })
+}
+
+test('one incompatible model does not block valid models or permit a silent fallback', async t => {
+  const { server } = await setup(t)
+  await assert.rejects(server.startThread({ model: 'legacy' }), { code: 'UNKNOWN_MODEL' })
+  assert.equal((await server.startThread({ model: 'fixture' })).threadId, 'new-native')
+  let submitted = false
+  const turn = server.streamTurn({ threadId: 'new-native', model: 'legacy', input: [{ type: 'text', text: 'test' }],
+    beforeDispatch() { submitted = true } })
+  await assert.rejects(turn.next(), { code: 'UNKNOWN_MODEL' })
+  assert.equal(submitted, false)
 })
