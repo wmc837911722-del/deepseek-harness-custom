@@ -1,0 +1,231 @@
+--- a/lib/teams.mjs
++++ b/lib/teams.mjs
+@@ -1,3 +1,4 @@
+ import { createHash } from 'node:crypto';
++import { developmentTeam } from './development-team.mjs';
+ import { basename, dirname, isAbsolute } from 'node:path';
+
+@@ -49,5 +50,5 @@
+
+ /** @type {Team[]} */
+-export const TEAMS = [
++export const MIGRATION_TEAMS = [
+   {
+     id: 'opc',
+@@ -294,4 +295,7 @@
+   },
+ ];
++
++// Keep legacy migrations on their original snapshots. Only new hires use the five-role profile.
++export const TEAMS = MIGRATION_TEAMS.map(team => team.id === 'dev' ? developmentTeam : team);
+
+ /** A team as the page sees it, with which of its skills and apps this Harness has; `lead`: its lead's key; `desk`: what the dispatcher gets. */
+@@ -311,4 +315,5 @@
+       name: b.name,
+       color: b.color,
++      ...(b.picture ? { picture: b.picture } : {}),
+       bio: b.bio,
+       skills: [
+--- a/lib/team-migration.mjs
++++ b/lib/team-migration.mjs
+@@ -12,5 +12,5 @@
+  */
+
+-import { ADDED_LEADS, TEAMS } from './teams.mjs';
++import { ADDED_LEADS, MIGRATION_TEAMS as TEAMS } from './teams.mjs';
+ import { TEAMS_0_11 } from './teams-0.11.mjs';
+ import { TEAMS_0_14 } from './teams-0.14.mjs';
+--- a/client.js
++++ b/client.js
+@@ -10934,6 +10934,7 @@
+       return t('teamWeekly', { days: days.map((d) => t(`wd${d}`)).join(t('listSep')), time });
+     }
+-    /** A member's avatar: letters from its English name, so both languages look the same. */
+-    const memberAvatar = (m) => ({ kind: 'initials', text: initialsOf(pick(m.name, 'en')), color: str(m.color) || COLORS[0] });
++    const memberAvatar = (m) => m.picture
++      ? { kind: 'image', url: 'data:image/jpeg;base64,' + m.picture, color: m.color }
++      : { kind: 'initials', text: initialsOf(pick(m.name, 'en')), color: str(m.color) || COLORS[0] };
+     /** The short role of a member: its bio up to the first colon ("Chief of staff: …" → "Chief of staff"). */
+     function roleOf(m, lang) {
+@@ -10946,5 +10947,5 @@
+     }
+     /** The member's given name without the role suffix ("Atlas 幕僚长" → "Atlas"). */
+-    const memberName = (m, lang) => pick(m.name, 'en') || pick(m.name, lang);
++    const memberName = (m, lang) => m.picture ? pick(m.name, lang) : pick(m.name, 'en') || pick(m.name, lang);
+     const teamCounts = (team) => ({
+       skills: (team.bots ?? []).reduce((n, b) => n + (b.skills ?? []).length, 0),
+@@ -11484,5 +11485,5 @@
+             footer: [h(Btn, { key: 'c', onClick: close }, t('cancel')), h(Btn, { key: 'h', kind: 'primary', icon: Icon.team(14), onClick: go, 'data-dsh-bots-hire-go': true }, t('hireTeam'))],
+           },
+-          h('div', { style: { fontSize: FONT, color: C.muted, lineHeight: 1.6 } }, t('hireConfirmBody', { n: (team.bots ?? []).length })),
++          h('div', { style: { fontSize: FONT, color: C.muted, lineHeight: 1.6 } }, t(team.id === 'dev' ? 'hireEngineeringBody' : 'hireConfirmBody', { n: (team.bots ?? []).length })),
+         );
+       if (phase === 'busy' || phase === 'start')
+@@ -11494,6 +11495,6 @@
+             { 'data-dsh-bots-hiring': true, style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, padding: '18px 0 8px', textAlign: 'center' } },
+             h('div', { style: { display: 'flex' } }, (team.bots ?? []).map((m, i) => h('span', { key: m.key, style: { marginLeft: i ? -10 : 0, display: 'inline-flex', borderRadius: '50%', boxShadow: `0 0 0 3px ${C.layer1}`, animation: `dshb-blink 1.4s ${i * 0.18}s infinite` } }, h(Avatar, { avatar: memberAvatar(m), name: memberName(m, lang), size: 40 })))),
+-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 } }, h('span', { className: 'dshb-spinner' }), t('hiring')),
+-            h('div', { style: { fontSize: SMALL, color: C.faint } }, t('hiringHint')),
++            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 } }, h('span', { className: 'dshb-spinner' }), t(team.id === 'dev' ? 'hiringEngineering' : 'hiring')),
++            h('div', { style: { fontSize: SMALL, color: C.faint } }, team.id === 'dev' ? null : t('hiringHint')),
+           ),
+         );
+@@ -11551,5 +11552,5 @@
+           'div',
+           { 'data-dsh-bots-hired': r.team ?? true, style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+-          h('div', { style: { fontSize: SMALL, fontWeight: 700, color: C.muted } }, t('hiredBots', { n: made.length })),
++          h('div', { style: { fontSize: SMALL, fontWeight: 700, color: C.muted } }, t(team.id === 'dev' ? 'engineeringRoster' : 'hiredBots', { n: made.length })),
+           h(
+             'div',
+@@ -12733,4 +12734,7 @@
+         hireFailed: "Could not hire the team.",
+         hireTitle: "Hire {name}",
++        hiringEngineering: "Preparing the engineering team…",
++        engineeringRoster: "{n} bots ready",
++        hireEngineeringBody: "Fill the {n} engineering roles using the available skills on this device. Existing members keep their settings.",
+         hireConfirmBody: "This adds {n} bots next to the ones you have. Their skills, apps and scheduled tasks are set up for you.",
+         hiring: "Building your team… (importing skills from GitHub)",
+@@ -14008,4 +14012,7 @@
+         hireFailed: "没能雇用这个团队。",
+         hireTitle: "雇用{name}",
++        hiringEngineering: "正在组建研发部…",
++        engineeringRoster: "本次就位的 Bot（{n}）",
++        hireEngineeringBody: "将按模板补齐研发部的 {n} 个岗位，使用本机可用技能，保留已有成员的设置。",
+         hireConfirmBody: "将在现有 Bot 之外新增 {n} 个 Bot，并自动配好它们的技能、应用和定时任务。",
+         hiring: "正在组建团队…（会从 GitHub 导入技能）",
+--- a/index.js
++++ b/index.js
+@@ -49,4 +49,5 @@
+ import { ADDED_LEADS, OLD_LEADS, TEAMS, departmentHead, visibleColleagues, ownTeamView, teamIdFor, teamTiming, teamView } from './lib/teams.mjs';
+ import { deskTasksOfLead, planLeadMigration, planTeamMigration } from './lib/team-migration.mjs';
++import { canonicalRoleSkillName } from './lib/role-skill-defaults.mjs';
+ import { maskedApp, scanExternalMcp } from './lib/mcp-import.mjs';
+ import { createUnfurler } from './lib/unfurl.mjs';
+@@ -6918,5 +6919,9 @@
+     const here = teamsHere();
+     const names = (t) => [t.name.en, t.name.zh, templateOf(t.id)?.name.en, templateOf(t.id)?.name.zh].filter(Boolean).map((n) => String(n).toLowerCase());
+-    const team = here.find((t) => t.id === v) ?? here.find((t) => names(t).includes(v));
++    const exact = here.find((t) => t.id === v);
++    if (exact) return exact.id;
++    const matches = here.filter((t) => names(t).includes(v));
++    if (matches.length > 1) throw new Error('部门名重复，请使用部门 ID / Ambiguous team name, use a team ID: ' + matches.map(t => t.id).join(', '));
++    const team = matches[0];
+     if (!team) throw new Error(`no team "${value}" is hired or made here${here.length ? `; the teams are ${here.map((t) => `${t.id} (${t.name.en})`).join(', ')}` : ''}. A new team is made in the panel (Bots → Teams)`);
+     return team.id;
+@@ -7019,8 +7024,31 @@
+   /** Bots hired as a team's lead before 0.11.1 that are not the dispatcher: they only pass messages on. */
+   const oldLeads = () => store.list().filter((b) => b.role !== 'primary' && b.team && OLD_LEADS[b.team] === b.handle);
++  // Resolve the same local skill references for the preview and the hire. Never fetch template code.
++  function developmentSkills(spec, have) {
++    const local = roleSkillDefaults({ name: spec.name.zh, handle: spec.handle, team: 'dev' });
++    const result = new Map();
++    for (const name of [...spec.dshSkills, ...spec.disabledSkills]) {
++      const key = canonicalRoleSkillName(name);
++      const installed = have.has(name) ? name : key;
++      const skill = have.has(installed)
++        ? { name: installed, source: 'dsh', description: have.get(installed) }
++        : local.find(entry => canonicalRoleSkillName(entry.name) === key);
++      if (skill) result.set(name, { ...skill, enabled: !spec.disabledSkills.includes(name) });
++    }
++    return result;
++  }
++
+   async function teamsView() {
+-    const names = new Set((await dshSkills()).map((x) => x.name));
++    const have = new Map((await dshSkills()).map((x) => [x.name, x.description]));
++    const names = new Set(have.keys());
+     const appIds = new Set(templates().map((t) => t.id));
+-    return TEAMS.map((t) => teamView(t, { dshSkillNames: names, appIds }));
++    return TEAMS.map((t) => {
++      const view = teamView(t, { dshSkillNames: names, appIds });
++      if (t.id === 'dev') for (const [i, member] of view.bots.entries()) {
++        const resolved = developmentSkills(t.bots[i], have);
++        for (const skill of member.skills) skill.available = resolved.has(skill.name);
++      }
++      return view;
++    });
+   }
+
+@@ -7033,13 +7061,29 @@
+    * `only` (keys): just those members, and no desk tasks (a lead joining a team hired before, 0.16).
+    */
+-  async function hireTeam(teamId, lang, { only } = {}) {
++  async function hireTeam(teamId, lang, { only, requestedName } = {}) {
+     const team = TEAMS.find((t) => t.id === teamId);
+     if (!team) throw new Error(`no team "${teamId}"`);
+     const zh = lang === 'zh';
+     const pick = (v) => (zh ? v.zh : v.en);
++    const have = new Map((await dshSkills()).map((x) => [x.name, x.description]));
++    // The five prompts address colleagues by exact handles. Check every conflict before writing.
++    if (team.id === 'dev') {
++      const aliases = [team.name.zh, team.name.en, normalizeTeamMeta({ name: requestedName })?.name || teamMetas()[team.id]?.name]
++        .filter(Boolean).map(name => name.trim().toLowerCase());
++      const clash = teamsHere().find(t => t.id !== team.id &&
++        [t.name.en, t.name.zh, t.id].some(name => aliases.includes(name.toLowerCase())));
++      if (clash) throw new Error(zh ? '部门名称已被占用，请先核对同名部门 ' + clash.name.zh + ' (' + clash.id + ')' :
++        'Team name already in use: ' + clash.name.en + ' (' + clash.id + ')');
++      for (const bot of store.list()) {
++        const member = team.bots.find(b => b.handle === bot.handle);
++        if ((member && (bot.team !== team.id || bot.role === 'primary')) ||
++            (bot.team === team.id && Boolean(bot.lead) !== (bot.handle === team.lead))) {
++          throw new Error(zh ? '请先核对研发部负责人及岗位标识 @' + bot.handle : 'Check the engineering lead and handle @' + bot.handle);
++        }
++      }
++    }
+     // Before any member: on an empty roster the first bot saved would become the dispatcher.
+     const hadDesk = store.primary();
+     const desk = hadDesk ?? store.save(deskBot(zh), { createdBy: 'user' });
+-    const have = new Map((await dshSkills()).map((x) => [x.name, x.description]));
+     const tpl = templates();
+     const created = [];
+@@ -7048,5 +7092,16 @@
+     for (const b of team.bots.filter((x) => !only || only.includes(x.key))) {
+       const skills = [];
+-      for (const n of b.dshSkills ?? []) {
++      if (team.id === 'dev') {
++        const current = store.list().find(bot => bot.team === team.id && bot.handle === b.handle);
++        if (current) {
++          created.push({ bot: current, spec: b });
++          continue;
++        }
++        const resolved = developmentSkills(b, have);
++        skills.push(...resolved.values());
++        for (const name of b.dshSkills) {
++          if (!resolved.has(name)) skipped.push({ bot: b.handle, kind: 'skill', name });
++        }
++      } else for (const n of b.dshSkills ?? []) {
+         if (have.has(n)) skills.push({ name: n, source: 'dsh', description: have.get(n) ?? '', enabled: true });
+         else skipped.push({ bot: b.handle, kind: 'skill', name: n });
+@@ -7071,5 +7126,5 @@
+         apps.push({ template: t.id, name: pick(t.name), serverName: t.serverName, enabled: true, values: {} });
+       }
+-      const deny = [];
++      const deny = [...(b.deny ?? [])];
+       // Team bots never need to reconfigure Harness itself; plugin management starts off.
+       for (const off of [...new Set([...(b.off ?? []), 'plugins'])]) for (const t of ABILITIES.find((a) => a.id === off)?.tools ?? []) deny.push(t);
+@@ -7080,5 +7135,5 @@
+           ...(existing ? { id: existing.id, skills: [...existing.skills.filter((x) => !skills.some((y) => y.name === x.name)), ...skills], apps: [...existing.apps.filter((x) => !apps.some((y) => y.serverName === x.serverName)), ...apps] } : {}),
+           name: pick(b.name),
+-          handle: existing ? b.handle : store.find(b.handle) ? '' : b.handle,
++          handle: existing || team.id === 'dev' ? b.handle : store.find(b.handle) ? '' : b.handle,
+           bio: pick(b.bio),
+           persona: pick(b.persona),
+@@ -7086,4 +7141,5 @@
+           avatar: { kind: 'initials', text: initialsOf(b.name.en), color: b.color },
+           role: existing?.role === 'primary' ? 'primary' : 'bot',
++          ...(b.model ? { model: b.model } : {}),
+           ...(existing ? {} : { skills, apps }),
+           tools: { deny },
+@@ -7094,4 +7150,5 @@
+         { createdBy: 'user' },
+       );
++      if (b.picture) savePicture(bot, Buffer.from(b.picture, 'base64'), 'image/jpeg');
+       created.push({ bot, spec: b });
+     }
+@@ -7209,5 +7266,5 @@
+         const own = teamFields(body, { custom: false });
+         const named = Object.values(own).some(Boolean);
+-        const r = await hireTeam(String(body.id ?? ''), body.lang === 'zh' ? 'zh' : 'en');
++        const r = await hireTeam(String(body.id ?? ''), body.lang === 'zh' ? 'zh' : 'en', { requestedName: own.name });
+         if (named) saveTeamMeta(r.team, own);
+         return { ok: true, ...r, bots: r.bots.map(publicBot), ...(named ? { teamView: teamHere(r.team) } : {}) };

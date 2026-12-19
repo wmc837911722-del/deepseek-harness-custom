@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "name": "董事长办公室",
+  "tagline": "协调交办事项，核对授权范围，按对象分派任务并跟进结果。",
+  "color": "#0f766e",
+  "lead": "secretary-coordinator",
+  "bots": [
+    {
+      "name": "董事长办公室主任",
+      "handle": "secretary-coordinator",
+      "bio": "确认用户指定的对象，协调授权范围内的任务分派，跟进并转报结果。",
+      "personaFile": "personas/secretary-coordinator.md",
+      "avatarFile": "avatars/secretary-coordinator.jpg",
+      "avatarColor": "#9b51e0",
+      "model": {
+        "provider": "codex-cli-fast",
+        "model": "gpt-6.2-astra",
+        "reasoningEffort": "high"
+      },
+      "tools": {
+        "deny": []
+      },
+      "skills": [],
+      "apps": [
+        {
+          "name": "TraceMemo · 联系人绑定",
+          "template": "mcp-stdio",
+          "serverName": "secretary",
+          "enabled": true
+        }
+      ]
+    }
+  ]
+}

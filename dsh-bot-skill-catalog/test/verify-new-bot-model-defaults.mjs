@@ -60,10 +60,10 @@ try {
   const lead = await hire(boss, { name: 'Fixture lead', handle: 'lead', team: group.id, lead: true });
   assert.deepEqual(lead.model, fastSol, 'dispatcher-created department lead');
   assertDutyPolicy(lead);
-  assert.deepEqual((await hire(lead, { name: '高级软件架构师', handle: 'architect' })).model, astra);
-  assert.deepEqual((await hire(lead, { name: '前端开发工程师', handle: 'frontend' })).model, sol);
+  assert.deepEqual((await hire(lead, { name: '高级软件架构师', handle: 'fixture-architect' })).model, astra);
+  assert.deepEqual((await hire(lead, { name: '前端开发工程师', handle: 'fixture-frontend' })).model, sol);
   assert.deepEqual((await save({ name: '软件测试工程师', handle: 'test' })).model, sol);
-  assert.deepEqual((await save({ name: '代码审查工程师', handle: 'review' })).model, astra);
+  assert.deepEqual((await save({ name: '代码审查工程师', handle: 'fixture-review' })).model, astra);
   assert.deepEqual((await save({ name: '董事长助理 · 联系人', handle: 'wx-fixture', model: fastAstra })).model, fastAstra);
   assert.deepEqual((await save({ name: '软件架构师', handle: 'edited-model', model: custom })).model, custom);
   assert.equal((await save({ name: 'Default by choice', handle: 'choose-session-model', model: null })).model, null);
@@ -86,11 +86,12 @@ try {
     }
     const team = await api.routes['teams/hire'].post({ id: 'dev', lang });
     const template = handle => team.bots.find(bot => bot.handle === handle);
-    assert.deepEqual(template('builder').model, fastSol);
-    assert.deepEqual(template('tester').model, sol);
-    // "review" is already used by the independent review fixture; the template creates its own unique handle.
-    const review = team.bots.find(bot => bot.name === (lang === 'en' ? 'Review' : 'Review 审查'));
-    assert.deepEqual(review?.model, astra);
+    const specialist = { ...astra, model: 'gpt-6.3-astra' };
+    assert.deepEqual(template('builder').model, fastAstra);
+    assert.deepEqual(template('architect').model, specialist);
+    assert.deepEqual(template('frontend').model, astra);
+    assert.deepEqual(template('tester').model, astra);
+    assert.deepEqual(template('review').model, specialist);
     for (const member of team.bots) assertDutyPolicy(member);
   }
   const next = await save({ name: '软件架构师', handle: 'next-dispatcher' });

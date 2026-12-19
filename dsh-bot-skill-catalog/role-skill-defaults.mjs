@@ -108,7 +108,11 @@ export function addRoleSkillDefaults(bot, departmentName) {
     if (names.has(name) || (!developmentScope && name.startsWith('project-'))) continue;
     let dir;
     try { dir = skillDirectory(name); }
-    catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') continue; throw error; }
+    catch (error) {
+      // Optional local skill directories may be protected by the OS.
+      if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) continue;
+      throw error;
+    }
     const skill = dir && readLinkedSkill(dir);
     if (!skill || skill.name !== name) continue;
     const entry = { name, description: role.descriptions?.[name] ?? skill.description, enabled: true };

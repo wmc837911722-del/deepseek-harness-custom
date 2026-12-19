@@ -4,6 +4,8 @@
 
 This independent repository contains custom plugins, source patches, and offline tests for DeepSeek Harness Desktop on macOS. It adds a Codex CLI model provider and extends the Bots panel with task progress, one-click results, multi-Bot collaboration, completion-triggered routines, and a local work preview. The source was verified with Harness `0.2.2-rc.5`.
 
+Build Bots from this branch and open **Bots → Team templates → Engineering** to hire the five-person team. The [role profiles](profiles/bot-teams) include Chinese prompts, avatars, and a separate profile for the director of the chairman’s office.
+
 ## Two independent projects
 
 - **DeepSeek Harness customizations** are the eight modules listed below. Install the vendor's Desktop application separately.

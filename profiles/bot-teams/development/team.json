@@ -1,0 +1,347 @@
+{
+  "schemaVersion": 1,
+  "name": "研发部",
+  "tagline": "负责软件研发、架构设计、测试、代码审查及研发项目跟进。",
+  "color": "#0f766e",
+  "lead": "builder",
+  "bots": [
+    {
+      "name": "研发经理",
+      "handle": "builder",
+      "bio": "统筹研发部的架构、前后端开发与验收，兼任后端开发。",
+      "personaFile": "personas/builder.md",
+      "avatarFile": "avatars/builder.jpg",
+      "avatarColor": "#2563eb",
+      "model": {
+        "provider": "codex-cli-fast",
+        "model": "gpt-6.2-astra",
+        "reasoningEffort": "high"
+      },
+      "tools": {
+        "deny": [
+          "plugin_manager"
+        ]
+      },
+      "skills": [
+        {
+          "name": "python-pro",
+          "source": "import",
+          "enabled": true
+        },
+        {
+          "name": "karpathy-guidelines",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "tdd",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "diagnosing-bugs",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "data-integrity-testing",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "scm-code",
+          "source": "import",
+          "enabled": true
+        },
+        {
+          "name": "java-best-practices",
+          "source": "dsh",
+          "enabled": false
+        },
+        {
+          "name": "java-spring-engineering",
+          "source": "dsh",
+          "enabled": false
+        },
+        {
+          "name": "spring-boot-standards",
+          "source": "dsh",
+          "enabled": false
+        },
+        {
+          "name": "scm-release",
+          "source": "import",
+          "enabled": true
+        },
+        {
+          "name": "python-design-patterns",
+          "source": "import",
+          "enabled": true
+        }
+      ],
+      "apps": [
+        {
+          "name": "Context7 文档",
+          "template": "context7",
+          "serverName": "context7",
+          "enabled": true
+        },
+        {
+          "name": "GitHub",
+          "template": "github",
+          "serverName": "github",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "name": "软件架构师",
+      "handle": "architect",
+      "bio": "研发开工前查明根因，评估原有技术方案，交付可实施的修改方案。",
+      "personaFile": "personas/architect.md",
+      "avatarFile": "avatars/architect.jpg",
+      "avatarColor": "#126e70",
+      "model": {
+        "provider": "codex-cli",
+        "model": "gpt-6.3-astra",
+        "reasoningEffort": "high"
+      },
+      "tools": {
+        "deny": [
+          "bash",
+          "edit",
+          "write",
+          "plugin_manager",
+          "office_convert",
+          "office_recalculate",
+          "dsh_im_return_file",
+          "send_message",
+          "schedule_create",
+          "schedule_edit",
+          "bot_create",
+          "bot_delete",
+          "bot_update",
+          "bot_schedule"
+        ]
+      },
+      "skills": [
+        {
+          "name": "architecture-designer",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "agent-architect",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "diagnosing-bugs",
+          "source": "dsh",
+          "enabled": true
+        }
+      ],
+      "apps": []
+    },
+    {
+      "name": "前端开发工程师",
+      "handle": "frontend",
+      "bio": "负责前端页面、组件、交互和客户端状态，按确认的接口契约实现与验证。",
+      "personaFile": "personas/frontend.md",
+      "avatarFile": "avatars/frontend.jpg",
+      "avatarColor": "#197b78",
+      "model": {
+        "provider": "codex-cli",
+        "model": "gpt-6.2-astra",
+        "reasoningEffort": "high"
+      },
+      "tools": {
+        "deny": [
+          "plugin_manager"
+        ]
+      },
+      "skills": [
+        {
+          "name": "vue-best-practices",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "vercel-react-best-practices",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "ui-ux-pro-max",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "impeccable",
+          "source": "import",
+          "enabled": true
+        },
+        {
+          "name": "karpathy-guidelines",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "tdd",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "diagnosing-bugs",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "scm-code",
+          "source": "import",
+          "enabled": true
+        },
+        {
+          "name": "gsap-core",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "gsap-frameworks",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "gsap-react",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "gsap-performance",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "gsap-timeline",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "gsap-scrolltrigger",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "gsap-plugins",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "gsap-utils",
+          "source": "dsh",
+          "enabled": true
+        }
+      ],
+      "apps": []
+    },
+    {
+      "name": "软件测试工程师",
+      "handle": "tester",
+      "bio": "复现缺陷、执行回归和验证边界，负责浏览器及桌面验收。",
+      "personaFile": "personas/tester.md",
+      "avatarFile": "avatars/tester.jpg",
+      "avatarColor": "#ea580c",
+      "model": {
+        "provider": "codex-cli",
+        "model": "gpt-6.2-astra",
+        "reasoningEffort": "high"
+      },
+      "tools": {
+        "deny": [
+          "plugin_manager"
+        ]
+      },
+      "skills": [
+        {
+          "name": "data-integrity-testing",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "verification-before-completion",
+          "source": "import",
+          "enabled": true
+        },
+        {
+          "name": "scm-qa",
+          "source": "import",
+          "enabled": true
+        },
+        {
+          "name": "scm-e2e",
+          "source": "import",
+          "enabled": true
+        }
+      ],
+      "apps": [
+        {
+          "name": "Playwright 浏览器",
+          "template": "playwright",
+          "serverName": "playwright",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "name": "代码审查工程师",
+      "handle": "review",
+      "bio": "审查变更的正确性、安全性、兼容性与性能，并核对是否符合已确认的方案。",
+      "personaFile": "personas/review.md",
+      "avatarFile": "avatars/review.jpg",
+      "avatarColor": "#475569",
+      "model": {
+        "provider": "codex-cli",
+        "model": "gpt-6.3-astra",
+        "reasoningEffort": "high"
+      },
+      "tools": {
+        "deny": [
+          "bash",
+          "job_list",
+          "job_output",
+          "job_kill",
+          "load_workspace_dependencies",
+          "plugin_manager"
+        ]
+      },
+      "skills": [
+        {
+          "name": "code-review",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "data-integrity-testing",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "karpathy-guidelines",
+          "source": "dsh",
+          "enabled": true
+        },
+        {
+          "name": "verification-before-completion",
+          "source": "import",
+          "enabled": true
+        },
+        {
+          "name": "scm-code",
+          "source": "import",
+          "enabled": true
+        }
+      ],
+      "apps": []
+    }
+  ]
+}

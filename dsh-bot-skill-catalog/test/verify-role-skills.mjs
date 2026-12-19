@@ -221,12 +221,20 @@ try {
   assert.deepEqual(refilled.skills.find(skill => skill.id === customIntegrity.id), explicit, 'backfill must preserve a custom integrity skill');
   assert.equal(refilled.skills.filter(skill => skill.name.toLowerCase() === 'data-integrity-testing').length, 1);
 
+  // A different team lead must not lose the assignment to a template.
+  await assert.rejects(api.routes['teams/hire'].post({ id: 'dev', lang: 'zh' }), /fixture-manager/);
+  assert.equal(api.store.get(manager.id).lead, true);
+  api.store.remove(manager.id);
   const template = async lang => {
     const result = await api.routes['teams/hire'].post({ id: 'dev', lang });
     assert.ok(result.ok);
-    for (const [handle, expected] of [['builder', backend], ['review', reviewer], ['tester', tester]]) {
+    for (const [handle, expected] of [['builder', backend], ['architect', architect], ['frontend', frontend],
+      ['review', reviewer], ['tester', tester]]) {
       const bot = result.bots.find(member => member.handle === handle);
       const stored = api.store.get(bot?.id);
+      if (handle === 'builder') {
+        assert.equal(stored.skills.find(s => s.name === 'spring-boot-standards')?.enabled, false);
+      }
       if (handle === 'tester') {
         checkTestingDefaults(stored);
         checkTesterPersona(stored);

@@ -4,6 +4,8 @@
 
 一个面向 DeepSeek Harness Desktop 的第三方定制仓库。用 Codex CLI 作为模型供应方，并扩展 Bots 的聊天进度、结果直达、多 Bot 协作、任务完成触发和本机工作现场。仓库包括源码、补丁、离线测试和构建步骤，适用于 macOS 上的 DeepSeek Harness `0.2.2-rc.5`。
 
+从本分支构建 Bots 后，打开 **Bots → 团队模板 → 研发部** 即可雇用五人团队。[岗位清单](profiles/bot-teams)还提供单独的董事长办公室主任配置。
+
 ## 仓库里的两套 Harness
 
 - **DeepSeek Harness 定制**包括下表的 8 个模块，使用者自行安装官方 DeepSeek Harness 客户端。

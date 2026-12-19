@@ -10,6 +10,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+from development_team import compile_development_team
+
 
 UPSTREAM_SHA256 = "d09cf06775d63ecaf7ca2f561974928b0a1d646da5073c9bf7538a25be10ab06"
 REPOSITORY = "https://github.com/wmc837911722-del/deepseek-harness-custom"
@@ -44,12 +46,13 @@ def build(upstream, output):
             "rail-destinations.patch", "destination-controls.patch", "apps-destination.patch",
             "shared-mac-work.patch", "needs-filter-layout.patch", "release-source.patch",
             "auto-approval-default.patch", "desktop-screenshot.patch", "bot-permissions.patch", "ai-duty-handoff.patch",
-            "schedule-layout.patch",
+            "schedule-layout.patch", "development-team.patch",
         ):
             subprocess.run(
                 ["patch", "--batch", "--no-backup-if-mismatch", "-p1", "-i", str(source / patch)],
                 cwd=package, check=True,
             )
+        compile_development_team(source, package)
         shutil.copyfile(source / WRAPPER, package / WRAPPER)
         shutil.copyfile(source / "role-skill-defaults.mjs", package / "lib/role-skill-defaults.mjs")
         for filename in ("desktop-operator.mjs", "desktop-client.mjs", "bot-permissions.mjs"):
@@ -87,11 +90,11 @@ def build(upstream, output):
             files = {m.name for m in original if m.isfile()}
             additions = {"package/" + WRAPPER, "package/lib/role-skill-defaults.mjs", "package/lib/skill-preload.mjs",
                          "package/lib/desktop-operator.mjs", "package/lib/desktop-client.mjs", "package/lib/event-schedules.mjs",
-                         "package/lib/bot-permissions.mjs"}
+                         "package/lib/bot-permissions.mjs", "package/lib/development-team.mjs"}
             if {m.name for m in final if m.isfile()} != files | additions:
                 raise ValueError("Packaged file list differs from the expected file list")
             changed = {"package/index.js", "package/client.js", "package/package.json", "package/cordis.patch.yml",
-                       "package/lib/teams.mjs", "package/lib/files.mjs", "package/lib/tickets.mjs",
+                       "package/lib/teams.mjs", "package/lib/team-migration.mjs", "package/lib/files.mjs", "package/lib/tickets.mjs",
                        "package/lib/prompt.mjs", "package/lib/store.mjs", "package/lib/activity.mjs"}
             for name in files - changed:
                 if original.extractfile(name).read() != final.extractfile(name).read():
