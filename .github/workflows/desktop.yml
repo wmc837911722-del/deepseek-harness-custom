@@ -60,8 +60,21 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
+  windows-permissions:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Windows ACLs on private and shared files
+        shell: pwsh
+        run: |
+          & ./scripts/windows-fixture.ps1
+          node scripts/windows-private.mjs
+
   windows:
-    needs: packages
+    needs: [packages, windows-permissions]
     runs-on: windows-2025
     timeout-minutes: 35
     steps:

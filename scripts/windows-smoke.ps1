@@ -15,14 +15,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot extract desktop' }
 Expand-Archive -LiteralPath 'dist/DeepSeek-Harness-Windows.zip' -DestinationPath $work
 $payload = Join-Path $work 'DeepSeek-Harness-Windows'
 $runtime = Join-Path $env:DSH_DESKTOP_DIR 'resources/runtime/primary-runtime/dependencies/node/bin/node.exe'
-# Keep fixture data private even on workers with an inherited shared temp ACL.
-$private = Join-Path $work 'fixture'
-New-Item -ItemType Directory -Path $private | Out-Null
-$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-& icacls $private '/inheritance:r' '/grant:r' "*$($sid):(OI)(CI)F" | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare isolated fixture' }
-$env:TEMP = $private
-$env:TMP = $private
+& ./scripts/windows-fixture.ps1
+$im = Join-Path $work 'im'
+New-Item -ItemType Directory -Path $im | Out-Null
+$archive = Get-ChildItem (Join-Path $payload 'installer') -Filter 'xmanrui-dsh-im-*.tgz'
+& tar -xzf $archive.FullName -C $im --strip-components 1
+if ($LASTEXITCODE -ne 0) { throw 'Cannot unpack IM module' }
+& $runtime scripts/windows-private.mjs $im
+if ($LASTEXITCODE -ne 0) { throw 'Windows privacy checks failed' }
 & $runtime 'installer/test/desktop.mjs' $payload
 if ($LASTEXITCODE -ne 0) { throw 'Desktop round-trip failed' }
 foreach ($plugin in @('dsh-plugin-agent-workbench', 'dsh-plugin-codex-cli')) {

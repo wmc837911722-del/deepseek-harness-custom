@@ -24,22 +24,26 @@ $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $trusted = @($me,'S-1-5-18','S-1-5-32-544')
 function Check-Private($item) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 2 }
-    $acl = Get-Acl -LiteralPath $item.FullName
+    $acl = $item.GetAccessControl()
     if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { exit 3 }
     foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
         $id = $rule.IdentityReference.Value
         if ($rule.AccessControlType -eq 'Allow' -and $trusted -notcontains $id -and $id -ne 'S-1-3-0') { exit 4 }
     }
 }
-Check-Private (Get-Item -LiteralPath $env:DSH_LEDGER_DIR -Force)
-Get-ChildItem -LiteralPath $env:DSH_LEDGER_DIR -Force -Filter 'deliveries.sqlite3*' | ForEach-Object { Check-Private $_ }
-Write-Output 'OK'`;
+$dir = [IO.DirectoryInfo]::new($env:DSH_LEDGER_DIR)
+Check-Private $dir
+foreach ($item in $dir.GetFileSystemInfos('deliveries.sqlite3*')) { Check-Private $item }
+[Console]::WriteLine('OK')`;
   try {
     const system = join(root, 'System32');
     const result = execFileSync(join(system, 'WindowsPowerShell/v1.0/powershell.exe'),
       ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', check], {
         cwd: root, windowsHide: true, encoding: 'utf8', timeout: 15000,
-        env: { SystemRoot: root, WINDIR: root, USERPROFILE: process.env.USERPROFILE, PATH: system, DSH_LEDGER_DIR: path },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { TEMP: process.env.TEMP, TMP: process.env.TMP, ProgramFiles: process.env.ProgramFiles,
+          LOCALAPPDATA: process.env.LOCALAPPDATA, APPDATA: process.env.APPDATA,
+          PSModulePath: join(system, 'WindowsPowerShell/v1.0/Modules'), SystemRoot: root, WINDIR: root, USERPROFILE: process.env.USERPROFILE, PATH: system, DSH_LEDGER_DIR: path },
       });
     if (result.trim() !== 'OK') throw new Error();
   } catch {
