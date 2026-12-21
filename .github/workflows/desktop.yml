@@ -37,9 +37,10 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           npm ci --prefix dsh-plugin-agent-workbench --ignore-scripts --include=dev
+          npm pack @jingyi0605/codingns4dsh@0.3.0-rc.3 --ignore-scripts --pack-destination "$RUNNER_TEMP"
           npm pack @kadaliao/dsh-bots@0.21.0 --ignore-scripts --pack-destination "$RUNNER_TEMP"
           curl --fail --location --retry 3 --proto '=https' -o "$RUNNER_TEMP/im.tgz" 'https://github.com/wmc837911722-del/deepseek-harness-custom/releases/download/v1.0.0/xmanrui-dsh-im-5.11.0%2Blocal.weixintickets.7.tgz'
-          python3 -B scripts/release.py dist --bots "$RUNNER_TEMP/kadaliao-dsh-bots-0.21.0.tgz" --im "$RUNNER_TEMP/im.tgz"
+          python3 -B scripts/release.py dist --bots "$RUNNER_TEMP/kadaliao-dsh-bots-0.21.0.tgz" --im "$RUNNER_TEMP/im.tgz" --codingns "$RUNNER_TEMP/jingyi0605-codingns4dsh-0.3.0-rc.3.tgz"
           node --test installer/test/manager.test.mjs
           node --test dsh-plugin-codex-cli/test/*.test.mjs
           python3 -B dsh-meegle-scm/test_meegle.py

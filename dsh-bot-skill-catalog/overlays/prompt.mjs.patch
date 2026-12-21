@@ -1,16 +1,17 @@
 --- a/lib/prompt.mjs
 +++ b/lib/prompt.mjs
-@@ -7,7 +7,9 @@
+@@ -7,7 +7,10 @@
   * @module @kadaliao/dsh-bots/lib/prompt
   */
  
 +import { isContactOfficeLead, visibleColleagues } from './teams.mjs';
++import { rustCall } from './rust-core.mjs';
  import { ABILITIES } from './abilities.mjs';
 +import { planningInstructions } from './team-planning.mjs';
  
  /** One roster line: `@handle — Name (dispatcher): bio`; a team's lead (Bots 0.15) is tagged `lead`. */
  export function rosterLine(bot, selfId) {
-@@ -41,25 +43,37 @@
+@@ -41,25 +44,37 @@
   * What a team's lead reads (Bots 0.15): it gets the team's work, plans it, hands parts to its teammates
   * and answers once; and what a member of a led team reads: the work comes to it from the lead.
   */
@@ -53,7 +54,7 @@
  const SCHEDULE_NOTICE_LINE = '- Ignore "[SCHEDULE CHANGE]" notices: they need no reply.';
  
  /**
-@@ -78,8 +92,8 @@
+@@ -78,8 +93,8 @@
  const SCHEDULE_LINE = 'Use `bot_schedule` to give any bot (yourself included) recurring or timed tasks: the instruction is delivered to that bot\'s conversation at each occurrence.';
  
  /** A team's dispatcher has no Harness sub-agents (Bots 0.10): parallel help is a teammate's task, which the person can follow. The other bots keep theirs. */
@@ -64,7 +65,7 @@
  
  /** "Working with other bots" as a dispatcher working alone reads it (the 0.7 text, from before tasks). */
  const HANDS_ON_TEAM = [
-@@ -107,7 +121,7 @@
+@@ -107,7 +122,7 @@
  /** "Working with other bots" as a bot's own home reads it when delegating opens tasks (router mode), the dispatcher aside. */
  const HOME_TICKETS_TEAM = [
    '- Message another bot with `bot_send_message` (to: its @handle). That opens a task (ticket) for it, which it works on in a conversation of its own; the call returns at once. Never wait or poll for its answer. To add to a task you opened, pass `ticket` (its id) instead of `to`.',
@@ -73,7 +74,18 @@
    '- A message that starts with "Report from @…" or "Bot message from @…" was sent by that bot, not by the user. Pass a report\'s result on to whoever asked; a `question` or `blocked` report needs an answer with `bot_send_message` (ticket: its id).',
    '- Keep messages self-contained: the other bot cannot see your conversation.',
    SCHEDULE_NOTICE_LINE,
-@@ -191,32 +205,107 @@
+@@ -146,7 +161,9 @@
+  */
+ export function reportsGoDirect(ticket) {
+   const t = ticket ?? {};
+-  return !t.relay && Boolean(t.origin?.threadKey) && !t.parentId && !t.requester?.ticketId;
++  return rustCall('bots.scheduling.direct', {
++    relay: !!t.relay, thread: !!t.origin?.threadKey, parent: !!t.parentId, nested: !!t.requester?.ticketId,
++  });
+ }
+ 
+ /** Where a ticket's direct reports are shown, as its worker reads it. */
+@@ -191,32 +208,107 @@
    ];
  }
  
@@ -184,7 +196,7 @@
    if (ticket) {
      const direct = reportsGoDirect(ticket);
      lines.push(
-@@ -231,7 +320,8 @@
+@@ -231,7 +323,8 @@
              '- Your plain text reaches no one: only reports do. Put everything the person needs in the report (nobody sees this conversation); after a `done` report, end your turn with only ' + NO_REPLY + '.',
            ]
          : ['- Your plain text reaches no one: only reports do. Put everything the requester needs in the report (it cannot see this conversation); after a `done` report, end your turn with only ' + NO_REPLY + '.']),
@@ -194,7 +206,7 @@
        '- Messages from the person about this task may arrive here directly. Take them into account and answer them in a report.',
        `- \`bot_recall\` reads this task (\`ticket/${ticket.id}\`), its parent and sub-tasks, and the threads it belongs to.`,
      );
-@@ -240,19 +330,19 @@
+@@ -240,19 +333,19 @@
      lines.push(
        '',
        '## You are the dispatcher',
@@ -219,7 +231,7 @@
        '- Reports, notes ("[Shown]", "[follow_up]") and new messages arrive by themselves. Never wait, sleep or poll for them: end your turn, and you are woken when something needs you. A `question` or `blocked` report that comes to you needs an answer: give it with `bot_send_message` (ticket: its id), or ask the person. A follow-up note needs no reply: the message already went to the task; stop the task only if the person asks.',
        '- When a turn involves more than one chat (the panel and a chat app, or two chat threads), answer each with `bot_reply` (thread: the key its header shows, or ticket: a task id) so every answer stays where it belongs; plain text then reaches none of them.',
        '- Use `bot_recall` to look up tasks and threads (`tickets`, `ticket/<id>`, `thread/<key>`, `bot/<handle>`) instead of guessing.',
-@@ -264,7 +354,7 @@
+@@ -264,7 +357,7 @@
      lines.push(
        '',
        '## You are the dispatcher',
@@ -228,7 +240,7 @@
        'While teammates are still answering, stay quiet: when a reply arrives and others are still outstanding, write only ' + NO_REPLY + ' instead of writing to the user. Report once, when everything you asked for is in (or when something is blocked).',
        SCHEDULE_LINE,
      );
-@@ -278,17 +368,21 @@
+@@ -278,17 +371,21 @@
          : `@${p.handle} is the dispatcher. When work you receive needs a skill another bot has, you may message that bot directly.`,
      );
    }
@@ -258,3 +270,85 @@
    }
    if (extra.apps?.length) lines.push('', '## Your apps', `Tools from these connected apps are yours: ${extra.apps.join(', ')} (named \`mcp__<app>__<tool>\`).`);
    if (extra.channels?.length) {
+@@ -320,13 +417,8 @@
+   return `${String(text).trim()}${reply}`;
+ }
+ 
+-const pad = (n) => String(n).padStart(2, '0');
+-
+-/** `9:5` / `09:05` / `09:05:00` → `09:05:00`; throws on anything else. */
+ export function clockTime(value) {
+-  const m = /^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(String(value ?? '').trim());
+-  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59 || Number(m[3] ?? 0) > 59) throw new Error(`time "${value}" must be HH:MM`);
+-  return `${pad(m[1])}:${pad(m[2])}:${pad(m[3] ?? 0)}`;
++  return rustCall('bots.scheduling.clock', { time: String(value) });
+ }
+ 
+ /**
+@@ -335,31 +427,12 @@
+  * @param {string} zone - default IANA zone.
+  */
+ export function timingFrom(a, zone) {
+-  const tz = String(a.time_zone ?? '').trim() || zone;
+-  switch (a.kind) {
+-    case 'at': {
+-      const at = new Date(String(a.at ?? ''));
+-      if (Number.isNaN(at.getTime())) throw new Error('at must be an ISO date-time, e.g. 2026-11-16T09:00:00+08:00');
+-      return { kind: 'at', at: at.toISOString() };
+-    }
+-    case 'every': {
+-      const minutes = Number(a.every_minutes);
+-      if (!Number.isFinite(minutes) || minutes < 1) throw new Error('every_minutes must be at least 1');
+-      return { kind: 'every', every_seconds: Math.round(minutes * 60) };
+-    }
+-    case 'daily':
+-      return { kind: 'daily', daily: { time: clockTime(a.time), time_zone: tz } };
+-    case 'weekly': {
+-      const days = [...new Set((Array.isArray(a.weekdays) ? a.weekdays : []).map(Number).filter((d) => d >= 1 && d <= 7))].sort();
+-      if (days.length === 0) throw new Error('weekdays must list ISO weekdays, 1 = Monday … 7 = Sunday');
+-      return { kind: 'weekly', weekly: { time: clockTime(a.time), time_zone: tz, weekdays: days } };
+-    }
+-    case 'cron':
+-      if (!String(a.cron ?? '').trim()) throw new Error('cron needs a five-field expression');
+-      return { kind: 'cron', cron: { expression: String(a.cron).trim(), time_zone: tz } };
+-    default:
+-      throw new Error('kind must be one of at, every, daily, weekly, cron');
+-  }
++  const at = a.kind === 'at' ? new Date(String(a.at ?? '')) : null;
++  return rustCall('bots.scheduling.timing', {
++    kind: a.kind, zone: String(a.time_zone ?? '').trim() || zone, time: String(a.time),
++    at: at && Number.isFinite(at.getTime()) ? at.toISOString() : null, minutes: Number(a.every_minutes),
++    weekdays: Array.isArray(a.weekdays) ? a.weekdays.map(Number) : [], cron: String(a.cron ?? '').trim(),
++  });
+ }
+ 
+ /** A short English description of a timing, for tool results. */
+@@ -488,18 +561,15 @@
+ export function noWaitReason(call) {
+   const name = call?.name;
+   const args = call?.arguments && typeof call.arguments === 'object' ? call.arguments : {};
+-  if (name === 'bash' || name === 'pwsh') {
+-    if (runsSleep(args.command)) return `Refused: no sleep. ${NO_WAIT}`;
+-    if (args.run_in_background === true) return undefined;
+-    const given = args.timeoutMs ?? args.timeout_ms;
+-    const timeout = given === undefined || given === null || given === '' ? DEFAULT_COMMAND_MS : Number(given);
+-    if (!(timeout > 0 && timeout <= ROUTER_MAX_COMMAND_MS)) {
+-      return `Refused: a command here must finish within ${ROUTER_MAX_COMMAND_MS / 1000} s. Pass timeoutMs (at most ${ROUTER_MAX_COMMAND_MS}; left out it is ${DEFAULT_COMMAND_MS / 1000} s), hand long work to a bot with bot_send_message, or run it with run_in_background. ${NO_WAIT}`;
+-    }
+-  }
+-  if (name === 'job_output' && args.wait === true) {
+-    const timeout = args.timeout_ms === undefined ? Infinity : Number(args.timeout_ms);
+-    if (!(timeout <= ROUTER_MAX_JOB_WAIT_MS)) return `Refused: job waits above ${ROUTER_MAX_JOB_WAIT_MS / 1000} s are not allowed here (pass timeout_ms up to ${ROUTER_MAX_JOB_WAIT_MS}, or read without wait). ${NO_WAIT}`;
+-  }
++  const given = args.timeoutMs ?? args.timeout_ms;
++  const verdict = rustCall('bots.scheduling.wait', {
++    name, sleep: (name === 'bash' || name === 'pwsh') && runsSleep(args.command),
++    background: args.run_in_background === true, wait: args.wait === true,
++    timeout: name === 'job_output' ? Number(args.timeout_ms) :
++      given == null || given === '' ? DEFAULT_COMMAND_MS : Number(given),
++  });
++  if (verdict === 'sleep') return `Refused: no sleep. ${NO_WAIT}`;
++  if (verdict === 'command') return `Refused: a command here must finish within ${ROUTER_MAX_COMMAND_MS / 1000} s. Pass timeoutMs (at most ${ROUTER_MAX_COMMAND_MS}; left out it is ${DEFAULT_COMMAND_MS / 1000} s), hand long work to a bot with bot_send_message, or run it with run_in_background. ${NO_WAIT}`;
++  if (verdict === 'job') return `Refused: job waits above ${ROUTER_MAX_JOB_WAIT_MS / 1000} s are not allowed here (pass timeout_ms up to ${ROUTER_MAX_JOB_WAIT_MS}, or read without wait). ${NO_WAIT}`;
+   return undefined;
+ }

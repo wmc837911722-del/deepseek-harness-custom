@@ -1,33 +1,3 @@
-/* Let the first hero option sit beside the preset, leaving the trailing
-   space to Harness's other option controls. */
-[data-slot="conversation.hero.agentPreset"] + div:has(> [data-slot="conversation.hero.options"] .wb-choice){
-  margin-left:0;flex:1 1 auto;min-width:54px;
-}
-/* The legacy Codex plugin follows the workspace default, even while
-   this blank composer has a separate model directory. */
-[data-content-phase="hero"] [data-composer-seat]:has(.wb-choice) .dsc-fast-wrap{display:none!important}
-.wb-cli-fast{
-  flex:none;display:inline-grid;place-items:center;width:28px;height:28px;padding:0;
-  border:1px solid transparent;border-radius:7px;background:transparent;
-  color:var(--dsw-alias-label-secondary,CanvasText);cursor:pointer;-webkit-app-region:no-drag;
-}
-.wb-cli-fast:hover:enabled{background:var(--dsw-alias-interactive-bg-hover,#81819716)}
-.wb-cli-fast[aria-pressed=true]{
-  color:light-dark(#6632b2,#d3b8ff);background:light-dark(#f4edff,#3e3152);border-color:currentColor
-}
-.wb-cli-fast:focus-visible{outline:2px solid currentColor;outline-offset:2px}
-.wb-cli-fast:disabled{opacity:.48;cursor:default}
-.wb-choice-anchor{min-width:54px;max-width:min(100%,180px);margin-right:auto}
-.wb-choice{
-  display:inline-flex;align-items:center;gap:4px;padding:0 8px;min-width:0;max-width:100%;min-height:28px;
-  border:none;border-radius:var(--dsw-radius-sm,6px);background:transparent;
-  color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;font-weight:500;
-  cursor:pointer;white-space:nowrap;-webkit-app-region:no-drag;
-}
-.wb-choice:hover,.wb-choice[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover,#8882)}
-.wb-choice .wb-logo,.wb-choice svg{display:inline-flex;flex:none}
-.wb-choice > span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-
 .wb {
   color-scheme: light dark;
   --wb-bg:light-dark(#fff,#191b20); --wb-fg:light-dark(#202630,#e6e8ed);
@@ -57,14 +27,6 @@
 .wb-inline,.wb-head,.wb-search,.wb-destination,.wb-row,.wb-row-main,.wb-tabs,.wb-strip,.wb-tab,.wb-bar,.wb-side-label,.wb-option,.wb-alert,.wb-answer header,.wb-compose footer,.wb-ask footer,.wb-dialog>header,.wb-dialog>footer,.wb-dialog form{display:flex;align-items:center;gap:8px}
 .wb-icon{flex:none;width:27px;height:27px;color:var(--wb-muted)}
 .wb-icon:hover,.wb-icon.chosen{color:var(--wb-fg);background:var(--wb-hover)}
-.wb-logo{display:inline-grid;place-items:center;color:inherit;flex:none}
-.wb-logo img{display:block;object-fit:contain;pointer-events:none}
-.wb-logo.wb-opencode img+img{display:none}
-@media (prefers-color-scheme:dark){
-  .wb-logo.wb-opencode img:first-child{display:none}
-  .wb-logo.wb-opencode img+img{display:block}
-}
-.wb-logo.wb-claude img{border-radius:22%}
 .wb-send,.wb-solid,.wb-quiet{padding:7px 11px;white-space:nowrap;flex:none;border-radius:8px;font-weight:500;min-height:29px;font-size:12.5px}
 .wb .wb-solid,.wb .wb-send{background:#345ee6;color:white;border:0}
 .wb .wb-solid:enabled:hover,.wb .wb-send:enabled:hover{background:#284bcb}
@@ -89,7 +51,6 @@
 .wb-search .wb-icon{height:21px;width:21px}
 .wb-row-main{padding:7px 9px;min-width:0;justify-content:flex-start}
 .wb-row-main svg{color:var(--wb-muted)}
-.wb-logo svg{color:inherit}
 .wb-side-label{padding:4px 11px 4px 17px;color:var(--wb-muted);font-size:12px;font-weight:560}
 .wb-tree .wb-side-label{margin:16px 0 3px;padding:10px 3px 2px 9px;border-top:1px solid var(--wb-border)}
 .wb-tree{flex:1;min-height:0;overflow:auto;padding:0 9px 16px;scrollbar-width:thin;scrollbar-color:var(--wb-border) transparent}
@@ -211,7 +172,3 @@
   .wb-tabs:empty{display:none}
 }
 @media(prefers-reduced-motion:reduce){.wb button{transition:none}}
-
-/* Codingns owns external models and their service tiers. */
-.wb-codingns-seat{display:contents}
-[data-composer-card]:has(.codingns4dsh-model-root) .dsc-fast-wrap{display:none!important}

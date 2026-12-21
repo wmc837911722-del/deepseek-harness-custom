@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-agent-workbench",
-  "version": "1.10.0",
+  "version": "1.10.5",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness multi-agent desktop workspace",

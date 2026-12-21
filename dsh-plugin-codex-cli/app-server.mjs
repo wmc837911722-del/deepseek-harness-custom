@@ -159,13 +159,17 @@ export function createCodexAppServer({
     }
   }
 
-  function background(event) {
+  function backgroundState(threadId) {
+    return { allowed: goalThreads.has(threadId), previous: goalTurns.get(threadId),
+      unsettled: unsettledTurns.has(threadId) }
+  }
+
+  function background(event, route) {
     const { method, params } = event
     const threadId = params.threadId
     const turnId = turnIdOf(event)
-    const action = codex('rpc', {
-      op: 'background', method, turnId, allowed: goalThreads.has(threadId),
-      previous: goalTurns.get(threadId), unsettled: unsettledTurns.has(threadId),
+    const action = route ?? codex('rpc', {
+      op: 'background', method, turnId, ...backgroundState(threadId),
     })
     if (action.thread) publish(event)
     if (action.interrupt) void interrupt(threadId, turnId)
@@ -195,23 +199,24 @@ export function createCodexAppServer({
     }
     const { event, threadEvent } = message
     const { method, params } = event
-    if (!threadEvent && unsettledTurns.get(params.threadId) === turnIdOf(event)) {
-      if (method === 'turn/completed') {
-        unsettledTurns.delete(params.threadId)
-        publish(event)
-      }
-      return
-    }
-    const operation = threadEvent ? undefined : operations.get(params.threadId)
-    const goal = pendingGoals.get(params.threadId)
-    if (operation) {
-      operation.push(event, bytes)
-    } else if (goal) {
-      const budget = schedule('enqueue', {bytes:goal.bytes,added:bytes,count:goal.events.length,goal:true})
-      if (budget.failure) return terminate(fromFailure(budget.failure))
-      goal.bytes = budget.bytes
+    const { threadId } = params
+    const operation = operations.get(threadId)
+    const goal = pendingGoals.get(threadId)
+    const route = schedule('route', {
+      method, threadEvent, turnId: turnIdOf(event), ...backgroundState(threadId),
+      unsettledId: unsettledTurns.get(threadId), added: bytes, operation: operation?.budget(),
+      goal: goal && { bytes: goal.bytes, count: goal.events.length },
+    })
+    if (route.resolved) {
+      unsettledTurns.delete(threadId)
+      publish(event)
+    } else if (route.operation) {
+      operation.push(event, bytes, route.operation)
+    } else if (route.goal) {
+      if (route.goal.failure) return terminate(fromFailure(route.goal.failure))
+      goal.bytes = route.goal.bytes
       goal.events.push(event)
-    } else background(event)
+    } else if (route.background) background(event, route.background)
   }
 
   function wireOutput(child) {
@@ -283,13 +288,14 @@ export function createCodexAppServer({
         },
       )
       wireOutput(process.child)
-      await rawRequest('initialize', {
-        clientInfo: { name: 'dsh_codex_cli', version: '1.0.0' },
-        capabilities: { experimentalApi: true, explicitGatewayOauth: true },
-      }, { signal })
-      send({ method: 'initialized' })
-      const loaded = await rawRequest('config/read', { cwd: workspace, includeLayers: false }, { signal })
-      codex('rpc', { op: 'config', config: loaded?.config, catalog })
+      await rawRequest('initialize', policy.server.initialize, { signal })
+      send(policy.server.initialized)
+      const loaded = await rawRequest('config/read', { cwd: workspace, ...policy.server.config }, { signal })
+      const { model_provider, model_catalog_json, mcp_servers: servers } = loaded?.config ?? {}
+      const mcp_servers = servers && typeof servers === 'object' && !Array.isArray(servers)
+        ? Object.fromEntries(Object.entries(servers).map(([key, value]) => [key, { enabled: value?.enabled }]))
+        : undefined
+      codex('rpc', { op: 'config', config: { model_provider, model_catalog_json, mcp_servers }, catalog })
     } catch (error) {
       terminate(error)
       throw error
@@ -354,9 +360,8 @@ export function createCodexAppServer({
     const queuedEnd = turnId => queue.find(({ event }) =>
       event.method === 'turn/completed' && turnIdOf(event) === turnId)
     const operation = {
-      push(event, size) {
-        if (ended) return
-        const budget = schedule('enqueue', {bytes,added:size,count:queue.length})
+      budget() { return { bytes, count: queue.length, ended: !!ended } },
+      push(event, size, budget) {
         if (budget.failure) ended = fromFailure(budget.failure)
         else {
           bytes = budget.bytes
@@ -522,9 +527,7 @@ export function createCodexAppServer({
 
   async function allowGoalContinuation({ threadId, allowed } = {}) {
     requireId(threadId)
-    if (typeof allowed !== 'boolean') throw failure('INVALID_REQUEST', 'Goal continuation policy must be explicit.')
-    if (allowed) {
-      requireSettledTurn(threadId)
+    if (schedule('allowGoal', { allowed, unsettled: unsettledTurns.has(threadId), uncertain: uncertainThreads.has(threadId) })) {
       goalThreads.add(threadId)
     }
     else {
@@ -543,13 +546,17 @@ export function createCodexAppServer({
     const plan = codex('rpc', { op: 'goal', status, allowContinuation })
     if (plan.stop) await allowGoalContinuation({ threadId, allowed: false })
     await connect(signal)
-    if (!plan.stop) requireSettledTurn(threadId)
-    if (pendingGoals.has(threadId)) throw failure('BUSY', 'A Codex goal update is pending for this thread.')
-    const goal = plan.watch && !goalThreads.has(threadId) ? { events: [], bytes: 0 } : undefined
+    const watch = schedule('beginGoal', {
+      ...plan, unsettled: unsettledTurns.has(threadId), uncertain: uncertainThreads.has(threadId),
+      pending: pendingGoals.has(threadId), alreadyAllowed: goalThreads.has(threadId),
+    })
+    const goal = watch ? { events: [], bytes: 0 } : undefined
     if (goal) pendingGoals.set(threadId, goal)
     try {
       const result = await rawRequest('thread/goal/set', { threadId, objective, status, tokenBudget, origin: 'user' }, { signal, mutating: true })
-      if (goal && pendingGoals.get(threadId) === goal && result?.goal?.status === 'active') goalThreads.add(threadId)
+      if (goal && schedule('commitGoal', { current: pendingGoals.get(threadId) === goal, status: result?.goal?.status })) {
+        goalThreads.add(threadId)
+      }
       return result
     } finally {
       if (goal && pendingGoals.get(threadId) === goal) {
@@ -602,7 +609,7 @@ export function createCodexAppServer({
       return keyRequest('thread/archive', options, undefined, true)
     },
     unarchiveThread: options => keyRequest('thread/unarchive', options, undefined, true),
-    account: ({ signal } = {}) => request('account/read', { refreshToken: false }, { signal }),
+    account: ({ signal } = {}) => request('account/read', policy.server.account, { signal }),
     rateLimits: ({ signal } = {}) => request('account/rateLimits/read', undefined, { signal }),
     async close() {
       terminate(failure('DISCONNECTED', 'The Harness closed its Codex app-server connection.'))

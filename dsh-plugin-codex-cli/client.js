@@ -377,9 +377,10 @@ window.__ModuleLoader__.load({
       style.textContent = `${selector}[data-dsc-zh-command] [class*="itemAlias"]{display:none}`
       doc.head.append(style)
       const originals = new WeakMap()
+      const watched = new WeakSet()
       const chinese = () => ctx.locale.resolveText({ en: 'en', zh: 'zh' }) === 'zh'
 
-      function translate(row, enabled = chinese()) {
+      function translate(row, enabled) {
         const label = row.querySelector('[class*="itemName"]')
         if (!label) return
         const alias = row.querySelector('[class*="itemAlias"]')?.textContent
@@ -402,7 +403,16 @@ window.__ModuleLoader__.load({
         row.setAttribute('data-dsc-zh-command', '')
       }
 
-      const refresh = () => doc.querySelectorAll(selector).forEach(row => translate(row))
+      function watch(row) {
+        // Streaming chat text changes continuously. Only menu labels need
+        // characterData notifications, including when React reuses a row.
+        if (!watched.has(row)) {
+          watched.add(row)
+          observer.observe(row, { characterData: true, subtree: true })
+        }
+        translate(row, chinese())
+      }
+      const refresh = () => doc.querySelectorAll(selector).forEach(watch)
       const observer = new doc.defaultView.MutationObserver(changes => {
         const rows = new Set()
         for (const change of changes) {
@@ -414,9 +424,9 @@ window.__ModuleLoader__.load({
             else added.querySelectorAll?.(selector).forEach(item => rows.add(item))
           }
         }
-        rows.forEach(row => translate(row))
+        rows.forEach(watch)
       })
-      observer.observe(doc.body, { childList: true, characterData: true, subtree: true })
+      observer.observe(doc.body, { childList: true, subtree: true })
       const off = ctx.on?.('locale/change', refresh)
       refresh()
       return () => {

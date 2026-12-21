@@ -17,7 +17,176 @@
      /** How close to a new topic Harness closing the panel counts as caused by it (it archived the conversation behind). */
      const ROTATE_WINDOW_MS = 3000;
      const R = '/__dsh_bots/';
-@@ -534,24 +535,25 @@
+@@ -143,6 +144,10 @@
+       state: null,
+       failed: false,
+       subs: new Set(),
++      detailCount: 0,
++      badgePoll: false,
++      badges: new Map(),
++      sessionMap: null,
+       timer: null,
+       inflight: null,
+       catalog: null,
+@@ -170,32 +175,48 @@
+         }
+       }
+     };
++    // Older hosts ignore the view query. Keep only the badge fields in either case and
++    // preserve snapshot identity so an unchanged sidebar row never needs to render.
++    function updateBadges({ bots, sessionMap }) {
++      const next = new Map();
++      for (const bot of bots) {
++        if (!bot?.id) continue;
++        const { id, name, handle, avatar, role, status } = bot;
++        const old = store.badges.get(id);
++        const face = { id, name, handle, avatar, role };
++        const running = status === 'running';
++        if (old && JSON.stringify(old.face) === JSON.stringify(face)) {
++          next.set(id, old.running === running ? old : { face: old.face, running });
++        } else next.set(id, { face, running });
++      }
++      store.badges = next;
++      store.sessionMap = sessionMap;
++    }
+     function refreshState() {
+-      if (store.inflight) return store.inflight;
+-      let p;
+-      try {
+-        p = Promise.resolve(getJson('state'));
+-      } catch {
+-        p = Promise.resolve(null);
+-      }
+-      store.inflight = p
++      const badgesOnly = store.detailCount === 0;
++      // A newly opened panel needs a full response even if a badge poll is still in flight.
++      if (store.inflight && (badgesOnly || !store.badgePoll)) return store.inflight;
++      store.badgePoll = badgesOnly;
++      const request = Promise.resolve()
++        .then(() => getJson(badgesOnly ? 'state?view=badges' : 'state'))
++        .catch(() => null)
+         .then((s) => {
++          if (store.inflight !== request) return s;
++          store.inflight = null;
+           if (s && Array.isArray(s.bots)) {
+-            store.state = s;
+-            store.stateAt = Date.now();
++            if (store.subs.size) updateBadges(s);
++            if (!badgesOnly && store.detailCount) {
++              store.state = s;
++              store.stateAt = Date.now();
++              store.failed = false;
++            }
+             if (Number.isFinite(s.at)) store.skew = s.at - Date.now();
+-            store.failed = false;
+-          } else if (!store.state) store.failed = true;
+-        })
+-        .catch(() => {
+-          if (!store.state) store.failed = true;
+-        })
+-        .then(() => {
+-          store.inflight = null;
++          } else if (!badgesOnly && !store.state && store.detailCount) store.failed = true;
+           notify();
+-          return store.state;
++          return s ?? store.state;
+         });
+-      return store.inflight;
++      store.inflight = request;
++      return request;
+     }
+     const visible = () => {
+       try {
+@@ -220,8 +241,9 @@
+       } catch {
+         p = Promise.resolve(null);
+       }
+-      store.liveInflight = p
++      const request = p
+         .then((r) => {
++          if (store.liveInflight !== request) return;
+           if (!r || typeof r.bots !== 'object' || !r.bots) return;
+           const before = { bots: Object.fromEntries(botsOf().map((b) => [b.id, liveBot(b)])), tasks: Object.keys(liveTasks()) };
+           store.live = r;
+@@ -233,14 +255,26 @@
+         })
+         .catch(() => {})
+         .then(() => {
+-          store.liveInflight = null;
++          if (store.liveInflight === request) store.liveInflight = null;
+         });
+-      return store.liveInflight;
+-    }
+-    function subscribe(fn) {
++      store.liveInflight = request;
++      return request;
++    }
++    function subscribe(fn, badge = false) {
+       store.subs.add(fn);
++      if (!badge && ++store.detailCount === 1) {
++        void refreshState();
++        try {
++          store.liveTimer = setInterval(() => {
++            if (visible() && busyNow()) void refreshLive();
++          }, LIVE_POLL_MS);
++          store.liveTimer?.unref?.();
++        } catch {
++          store.liveTimer = null;
++        }
++      }
+       if (store.subs.size === 1) {
+-        if (!store.state && !store.inflight) void refreshState();
++        if (badge) void refreshState();
+         try {
+           store.timer = setInterval(() => {
+             if (visible()) void refreshState();
+@@ -248,14 +282,6 @@
+           store.timer?.unref?.();
+         } catch {
+           store.timer = null;
+-        }
+-        try {
+-          store.liveTimer = setInterval(() => {
+-            if (visible() && busyNow()) void refreshLive();
+-          }, LIVE_POLL_MS);
+-          store.liveTimer?.unref?.();
+-        } catch {
+-          store.liveTimer = null;
+         }
+         try {
+           if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+@@ -267,16 +293,27 @@
+         }
+       }
+       return () => {
+-        store.subs.delete(fn);
++        if (!store.subs.delete(fn)) return;
++        if (!badge && --store.detailCount === 0) {
++          if (store.liveTimer) clearInterval(store.liveTimer);
++          store.liveTimer = null;
++          store.liveInflight = null;
++          // Invalidate the old full response even if badges still have subscribers.
++          store.inflight = null;
++          store.live = null;
++          store.state = null;
++          store.failed = false;
++        }
+         if (store.subs.size === 0) {
++          store.inflight = null;
++          store.badges.clear();
++          store.sessionMap = null;
+           try {
+             if (store.timer) clearInterval(store.timer);
+-            if (store.liveTimer) clearInterval(store.liveTimer);
+           } catch {
+             // Gone already.
+           }
+           store.timer = null;
+-          store.liveTimer = null;
+           try {
+             if (store.focusBound) window.removeEventListener('focus', onFocus);
+           } catch {
+@@ -534,24 +571,25 @@
      // --- schedule timing ---------------------------------------------------------------
  
      const hhmm = (time) => str(time).slice(0, 5);
@@ -47,7 +216,7 @@
          if (k === 'rrule' && timing.rrule) return t('timingRrule', { rule: str(timing.rrule).split('\n').pop() });
        } catch {
          // Fall through to the Host's words.
-@@ -559,21 +561,25 @@
+@@ -559,21 +597,25 @@
        return fallback || t('timingUnknown');
      }
      const pad = (n) => String(n).padStart(2, '0');
@@ -80,7 +249,7 @@
        if (k === 'at' && timing.at) {
          const ms = toMs(timing.at);
          return { ...base, mode: 'at', at: Number.isFinite(ms) ? localInput(ms) : base.at };
-@@ -583,7 +589,8 @@
+@@ -583,7 +625,8 @@
      /** The API timing for a builder form, or `{error}` naming what is missing. */
      function buildTiming(form) {
        const tz = str(form.tz).trim() || localZone();
@@ -90,7 +259,7 @@
        switch (form.mode) {
          case 'at': {
            const ms = Date.parse(str(form.at));
-@@ -593,8 +600,8 @@
+@@ -593,8 +636,8 @@
          case 'every': {
            const n = Number(form.everyN);
            if (!Number.isFinite(n) || n <= 0) return { error: 'errEvery' };
@@ -101,7 +270,7 @@
            return { kind: 'every', every_seconds: seconds };
          }
          case 'daily':
-@@ -611,6 +618,8 @@
+@@ -611,6 +654,8 @@
            if (expression.split(' ').length !== 5) return { error: 'errCron' };
            return { kind: 'cron', cron: { expression, time_zone: tz } };
          }
@@ -110,7 +279,7 @@
          default:
            return { error: 'errTime' };
        }
-@@ -722,6 +731,223 @@
+@@ -722,6 +767,223 @@
  .dshb-tab:hover{color:${C.primary}}
  .dshb-tab[data-active=true]{color:${C.primary}}
  .dshb-tab[data-active=true]::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;border-radius:2px;background:${C.label}}
@@ -334,7 +503,7 @@
  .dshb-card{border:1px solid ${C.border1};border-radius:12px;background:${C.layer1};padding:12px 14px}
  .dshb-board-card{background:${C.base};transition:border-color .12s,box-shadow .12s}
  .dshb-board-card:hover{border-color:${tint(C.label, 45)}}
-@@ -731,6 +957,23 @@
+@@ -731,6 +993,23 @@
  .dshb-chip:hover{color:${C.primary};background:${C.hover}}
  .dshb-chip[data-active=true]{color:${C.label};border-color:${C.label};background:${tint(C.label, 10)}}
  .dshb-scroll{overflow:auto;scrollbar-width:thin;min-height:0}
@@ -358,7 +527,7 @@
  .dshb-spinner{display:inline-block;flex:none;width:14px;height:14px;border-radius:50%;corner-shape:round;border:2px solid ${tint(C.label, 25)};border-top-color:${C.label};animation:dshb-spin .8s linear infinite}
  .dshb-appcard{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid ${C.border1};border-radius:12px;background:${C.layer1};transition:border-color .12s,box-shadow .12s;min-width:0}
  .dshb-appcard:hover{border-color:${C.border};box-shadow:0 2px 10px rgba(0,0,0,.06)}
-@@ -806,6 +1049,26 @@
+@@ -806,6 +1085,26 @@
  .dshb-traffic{display:flex;flex-direction:column;gap:1px;margin:4px 0 6px 40px;padding:1px 0 1px 6px;border-left:2px solid ${C.border1};min-width:0}
  .dshb-traffic[data-level=short]{gap:4px}
  .dshb-traffic[data-level=full]{gap:10px;padding:2px 0 2px 8px}
@@ -385,7 +554,7 @@
  .dshb-titem{display:flex;flex-direction:column;min-width:0;border-radius:8px}
  .dshb-tline{display:flex;align-items:center;gap:6px;width:100%;min-width:0;min-height:28px;padding:3px 8px;border:none;border-radius:7px;background:transparent;color:${C.muted};font:inherit;font-size:${SMALL};line-height:1.35;text-align:left;cursor:pointer;transition:background .1s}
  button.dshb-tline:hover{background:${C.hover}}
-@@ -820,12 +1083,54 @@
+@@ -820,12 +1119,54 @@
  .dshb-reply [data-dsh-bots-md] p{margin:0 0 9px}
  .dshb-reply [data-dsh-bots-md] :is(ul,ol){margin:0 0 9px}
  .dshb-reply [data-dsh-bots-md] li{margin:3px 0}
@@ -440,7 +609,7 @@
  .dshb-composer{display:flex;flex-direction:column;gap:6px;padding:6px;border-radius:14px;border:1px solid ${C.border};background:${C.layer1};min-width:0}
  .dshb-quote{display:flex;align-items:center;gap:6px;min-width:0;padding:5px 8px;border-radius:9px;background:${tint(C.label, 9)};border-left:3px solid ${C.label};font-size:${TINY}}
  .dshb-msg{position:relative;min-width:0}
-@@ -877,8 +1182,132 @@
+@@ -877,8 +1218,132 @@
  .dshb-lightbox-bar{position:absolute;left:0;right:0;bottom:18px;display:flex;justify-content:center;align-items:center;gap:12px;color:#fff;font-size:12.5px}
  .dshb-lightbox-btn{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border:none;border-radius:50%;background:rgba(255,255,255,.14);color:#fff;cursor:pointer}
  .dshb-lightbox-btn:hover{background:rgba(255,255,255,.26)}
@@ -573,7 +742,7 @@
  `;
      const Style = () => h('style', { 'data-dsh-bots-style': true }, CSS);
      const portal = (node) => (ReactDOM && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined' && document.body ? ReactDOM.createPortal(node, document.body) : node);
-@@ -1342,7 +1771,7 @@
+@@ -1342,7 +1807,7 @@
            // reopen / New Session controls sit over the panel's top-left corner, and the frame publishes
            // --dsh-frame-leading-clearance (160px on macOS) while they do. The rail is too narrow to make room
            // beside them, so its head moves down below their 11–39px band; 0 when nothing is there.
@@ -582,7 +751,7 @@
            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 15 } }, h(BotsGlyph, { size: 18, active: true }), t('title')),
            h(
              'div',
-@@ -1501,13 +1930,15 @@
+@@ -1501,13 +1966,15 @@
       * (a chat as it was said), a message with a thread gets a link to it under it (`fold`: `{index, onOpen}`).
       * `quoteOf(m, prev)`: the message `m` quotes, shown on top of it (null for none); `onQuote(m)` opens it.
       */
@@ -599,7 +768,7 @@
        const shown = (fold ? fold.index.main : items).filter((m) => !selfTalk(m));
        shown.forEach((m, i) => {
          const at = toMs(m.at);
-@@ -1548,16 +1979,30 @@
+@@ -1548,16 +2015,30 @@
          const prevBar = fold && prev && threadBarShows(fold, prev.id);
          // A reply in a thread quotes the message it answers, unless that is the thread's message just above.
          const quote = quoteOf ? quoteOf(m, prev) : null;
@@ -633,7 +802,7 @@
        );
      }
      /** Whether a message shows its thread's link: it is answering there, or its replies are not all right under it. */
-@@ -1646,9 +2091,12 @@
+@@ -1646,9 +2127,12 @@
        return [...s].length > 160 ? `${[...s].slice(0, 159).join('').trimEnd()}…` : s;
      }
      /** Consecutive messages between bots, as one quiet group at the chosen level of detail. */
@@ -648,7 +817,7 @@
          'div',
          { className: 'dshb-traffic', 'data-dsh-bots-traffic': items.length, 'data-level': level },
          items.map((m, i) => {
-@@ -1659,6 +2107,45 @@
+@@ -1659,6 +2143,45 @@
            lastTime = time;
            return h(TrafficItem, { key: m.id ?? i, t, m, level, time: showTime ? time : '' });
          }),
@@ -694,7 +863,7 @@
        );
      }
  
-@@ -1687,7 +2174,7 @@
+@@ -1687,7 +2210,7 @@
        const chip = notice
          ? h(StageChip, { t, stage: notice })
          : report
@@ -703,7 +872,7 @@
            : m.kind === 'system'
              ? h(Badge, { color: C.warn }, t('scheduled'))
              : added
-@@ -1697,7 +2184,7 @@
+@@ -1697,7 +2220,7 @@
                    ? h(TaskChip, { t, row: view })
                    : live && (!stage || stage === 'working')
                      ? h(LiveChip, { t, a: live })
@@ -712,7 +881,7 @@
                  : null;
        const taskAttr = added ? 'data-dsh-bots-added-task' : 'data-dsh-bots-report-task';
        const who = [
-@@ -1796,11 +2283,11 @@
+@@ -1796,11 +2319,11 @@
            onRetry ? h('button', { type: 'button', className: 'dshb-link', 'data-dsh-bots-resend': m.id, onClick: () => onRetry(m), style: { fontSize: TINY, color: C.error, fontWeight: 600 } }, t('resend')) : null,
          );
        }
@@ -726,7 +895,7 @@
        if (m.kind === 'topic') {
          const at = toMs(m.at);
          return h(
-@@ -1887,6 +2374,7 @@
+@@ -1887,6 +2410,7 @@
        const choices = m.notSent === true && Array.isArray(m.choices) ? m.choices.filter(isChatThread) : [];
        // A teammate answering you itself, in this chat (the bot that did a task): its own face and name, the task.
        const worker = m.kind === 'reply' && m.from !== botId && from.kind === 'bot' && Boolean(ticketId);
@@ -734,7 +903,7 @@
        // A bot speaking to you reads like the main conversation: no box, full-strength text.
        return h(
          'div',
-@@ -1908,9 +2396,9 @@
+@@ -1908,9 +2432,9 @@
                  h('span', { style: { color: C.faint } }, time),
                  m.via ? h(Badge, { color: CHANNEL_COLORS[m.via] ?? C.muted, title: t('sentToChannel', { app: place }), 'data-dsh-bots-via': m.via }, `→ ${place}`) : null,
                  // A finished answer is just the answer; a question or a block says so.
@@ -746,7 +915,7 @@
                ),
            quote ? h(QuoteLine, { t, q: quote, onOpen: onQuote ? () => onQuote(m) : null }) : null,
            // A turn the model could not finish: the Host's notice, in the error colour.
-@@ -1931,8 +2419,9 @@
+@@ -1931,8 +2455,9 @@
                  t('notSentChats', { chats: choices.map((k) => threadName(t, k, names)).join(t('listSep')) }),
                )
              : null,
@@ -758,7 +927,7 @@
          ),
        );
      }
-@@ -1969,9 +2458,9 @@
+@@ -1969,9 +2494,9 @@
       * single link, compact ones for two or three. Links that resolve to the same preview
       * (two pages of one site sharing a title and picture) show it once.
       */
@@ -770,7 +939,7 @@
        const cards = [useUnfurl(links[0] ?? ''), useUnfurl(links[1] ?? ''), useUnfurl(links[2] ?? '')];
        if (!links.length) return null;
        const seen = new Set();
-@@ -1983,7 +2472,7 @@
+@@ -1983,7 +2508,7 @@
          seen.add(key);
          return true;
        });
@@ -779,7 +948,7 @@
      }
  
      // --- Markdown -------------------------------------------------------------------------
-@@ -2037,6 +2526,39 @@
+@@ -2037,6 +2562,39 @@
        }
        return out;
      }
@@ -819,7 +988,7 @@
      const safeHref = (u) => {
        try {
          const p = new URL(u, 'http://x/').protocol;
-@@ -2654,6 +3176,8 @@
+@@ -2654,6 +3212,8 @@
        const content = useRef(null);
        const pinned = useRef(true);
        const lastTop = useRef(0);
@@ -828,7 +997,7 @@
        const toBottom = () => {
          const el = box.current;
          if (el) {
-@@ -2672,19 +3196,28 @@
+@@ -2672,19 +3232,28 @@
          ro.observe(content.current);
          return () => ro.disconnect();
        }, [content.current]);
@@ -863,7 +1032,7 @@
      }
  
      // --- a bot's question (Harness's ask_user_question), answered here --------------------------
-@@ -2827,6 +3360,148 @@
+@@ -2827,6 +3396,148 @@
        return list.length ? h('div', { 'data-dsh-bots-asks': list.length, className: 'dshb-scroll', style: { maxHeight: '45vh' } }, list.map((a) => h(AskCard, { key: a.id, t, ask: a, env, onAnswered }))) : null;
      };
  
@@ -1012,7 +1181,7 @@
      /** A chat's messages with the ones being sent from here (`local`) that the Host has not listed yet. */
      function mergeLocal(items, local) {
        if (!Array.isArray(items)) return items;
-@@ -2848,8 +3523,201 @@
+@@ -2848,8 +3559,201 @@
        );
      }
  
@@ -1215,7 +1384,7 @@
        const [text, setText] = useState('');
        // Messages sent from here: shown at once (queued), then the Host's own copy; a failed one stays to be sent again.
        const [local, setLocal] = useState([]);
-@@ -2959,17 +3827,23 @@
+@@ -2959,17 +3863,23 @@
          setQuote(null);
          att.clear();
          thread.stick();
@@ -1241,7 +1410,7 @@
            h(
              'div',
              {
-@@ -2991,6 +3865,7 @@
+@@ -2991,6 +3901,7 @@
                      fold,
                      onReply: replyTo,
                      onRetry: retry,
@@ -1249,7 +1418,7 @@
                      quoteOf: (m, prev) => chatQuote(m, prev, index),
                      onQuote: (m) => openThread(threadOfMsg(m) || m.id),
                      empty: h(ChatEmpty, { t, bot, onPick: setText }),
-@@ -3004,12 +3879,13 @@
+@@ -3004,12 +3915,13 @@
              h(
                'div',
                { style: { maxWidth: 880, margin: '0 auto' } },
@@ -1265,7 +1434,7 @@
                  quote ? h(QuoteBar, { t, m: quote, onCancel: () => setQuote(null) }) : null,
                  h(AttachStrip, { t, att }),
                  h(FilePicker, { t, att, env, scope: `bot=${encodeURIComponent(bot.id)}`, attr: 'chat' }),
-@@ -3098,6 +3974,8 @@
+@@ -3098,6 +4010,8 @@
          .sort((a, b) => (toMs(a.at) || 0) - (toMs(b.at) || 0));
        const summary = Array.isArray(items) ? summaryOf(threads, rootId) : known?.summary ?? null;
        const facts = threadFacts({ summary, replies: [] });
@@ -1274,7 +1443,7 @@
        const stick = useStickToBottom(`${replies.length}:${replies[replies.length - 1]?.id ?? ''}`);
        useEffect(() => {
          if (Array.isArray(items)) onListed?.(items);
-@@ -3124,7 +4002,6 @@
+@@ -3124,7 +4038,6 @@
          att.clear();
          stick.stick();
          void onSend(body, replyTo, '', rootId, imgs, files).then(() => {
@@ -1282,7 +1451,7 @@
            void reload();
          });
        };
-@@ -3151,7 +4028,8 @@
+@@ -3151,7 +4064,8 @@
            ),
            h('button', { type: 'button', className: 'dshb-btn dshb-btn-ghost dshb-btn-sm dshb-btn-icon', 'data-dsh-bots-thread-close': rootId, title: t('closeThread'), 'aria-label': t('closeThread'), onClick: onClose }, Icon.close(14)),
          ),
@@ -1292,7 +1461,7 @@
          h(
            'div',
            { className: 'dshb-scroll', 'data-dsh-bots-thread-body': rootId, ref: stick.box, onScroll: stick.onScroll, style: { flex: 1, padding: '4px 16px 12px' } },
-@@ -3227,70 +4105,124 @@
+@@ -3227,70 +4141,124 @@
        );
      }
  
@@ -1465,7 +1634,7 @@
            ),
          ),
        );
-@@ -3321,15 +4253,23 @@
+@@ -3321,15 +4289,23 @@
        const v = m?.report && typeof m.report === 'object' ? m.report.status : (m?.report ?? m?.status);
        return REPORT_STATUSES.includes(v) ? v : '';
      }
@@ -1493,7 +1662,7 @@
      /** Who asked for a task: you (also a card you handed to a bot on the board), or a bot (the dispatcher, or the bot of a parent task). */
      const requesterBot = (row) => {
        const r = row?.requester ?? {};
-@@ -3378,6 +4318,7 @@
+@@ -3378,6 +4354,7 @@
      ];
      /** Kinds of tool whose words name what they work on, when the Host sent it. */
      const ACT_DETAIL = new Set(['run', 'read', 'edit', 'write', 'find', 'search', 'fetch', 'helper', 'skill', 'memory', 'recall']);
@@ -1501,7 +1670,7 @@
      /** An activity as words: its dictionary key, the detail set off in it, and whether that detail is code. */
      function activityWords(a) {
        if (!a || typeof a !== 'object') return null;
-@@ -3386,6 +4327,12 @@
+@@ -3386,6 +4363,12 @@
        const tool = str(a.tool);
        const short = tool.toLowerCase().split('__').pop();
        const detail = str(a.detail).trim();
@@ -1514,7 +1683,7 @@
        const act = (ACT_TOOLS.find(([re]) => re.test(short)) ?? [null, 'tool'])[1];
        if (act === 'send') return detail.startsWith('@') ? { key: 'act_delegate', detail } : detail.startsWith('#') ? { key: 'act_followup', detail: detail.slice(1) } : { key: 'act_report', detail: '' };
        if (act === 'tool') return { key: 'act_tool', detail: tool.split('__').pop() || tool || '?', code: true };
-@@ -3395,7 +4342,7 @@
+@@ -3395,7 +4378,7 @@
      /** The activity in plain words (a title, a row of text). */
      function activityLine(t, a) {
        const w = activityWords(a);
@@ -1523,7 +1692,7 @@
      }
      /** The activity in words, its detail set off (a command in code type). */
      function ActivityWords({ t, a }) {
-@@ -3403,7 +4350,7 @@
+@@ -3403,7 +4386,7 @@
        if (!w) return null;
        if (!w.detail) return h('span', { 'data-dsh-bots-act': w.key }, t(w.key));
        const [before, after = ''] = t(w.key, { detail: '\u0000' }).split('\u0000');
@@ -1532,7 +1701,7 @@
      }
      /** The Host's clock now, as far as this page can tell (its answers carry their time). */
      const hostNow = () => Date.now() + (Number.isFinite(store.skew) ? store.skew : 0);
-@@ -3535,7 +4482,7 @@
+@@ -3535,7 +4518,7 @@
                ? h(
                    'span',
                    { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: TINY, color: C.muted, minWidth: 0 } },
@@ -1541,7 +1710,7 @@
                    h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 } }, str(last.preview)),
                  )
                : null,
-@@ -3547,9 +4494,34 @@
+@@ -3547,9 +4530,34 @@
  
      /** A task in a timeline or a tool card: title, the bot doing it and its stage; it opens the detail. */
      // Its seat (the panel, or a tool view) is subscribed to the store and re-renders it when the task loads.
@@ -1577,7 +1746,7 @@
        const bot = botById(v?.botId ?? botId) ?? (face && typeof face === 'object' && (face.name || face.handle) ? face : null);
        return h(
          'button',
-@@ -3557,18 +4529,16 @@
+@@ -3557,18 +4565,16 @@
            type: 'button',
            className: 'dshb-row',
            'data-dsh-bots-task-card': id,
@@ -1599,7 +1768,7 @@
            h(
              'span',
              { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: TINY, color: C.muted, minWidth: 0 } },
-@@ -3576,7 +4546,7 @@
+@@ -3576,7 +4582,7 @@
              h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('taskOf', { name: bot ? bot.name || `@${bot.handle}` : t('removedBot') })),
            ),
          ),
@@ -1608,7 +1777,7 @@
          h('span', { style: { color: C.faint, display: 'inline-flex' } }, Icon.arrow(11)),
        );
      }
-@@ -3602,42 +4572,50 @@
+@@ -3602,42 +4608,50 @@
        const doneCount = groups[2].rows.length;
        groups[2].rows = groups[2].rows.slice(0, doneShown);
        let body;
@@ -1680,7 +1849,7 @@
        );
      }
  
-@@ -3721,10 +4699,8 @@
+@@ -3721,10 +4735,8 @@
        const when = row.status === 'done' && row.endedAt ? t('needDelivered', { when: fmtAgo(t, row.endedAt) }) : fmtAgo(t, row.updatedAt);
        const chip = row.status === 'waiting' || row.status === 'failed' || (row.status === 'working' && Number(row.total) > 1);
        return h(
@@ -1692,7 +1861,7 @@
            className: 'dshb-card dshb-board-card',
            'data-dsh-bots-need': row.id,
            'data-status': row.status,
-@@ -3740,12 +4716,6 @@
+@@ -3740,12 +4752,6 @@
            },
            onDragEnd: () => onDrag?.(null),
            onClick: () => onOpen(row.id),
@@ -1705,7 +1874,7 @@
            style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', cursor: 'pointer', minWidth: 0 },
          },
          row.ref || chip || issueLinks(row).length
-@@ -3758,13 +4728,17 @@
+@@ -3758,13 +4764,17 @@
                issueLinks(row).map((l) => h('span', { key: l.ref, onClick: (e) => e.stopPropagation?.(), style: { marginLeft: 'auto' } }, h(IssueLink, { link: l }))),
              )
            : null,
@@ -1725,7 +1894,7 @@
                h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 } }, str(latest.preview)),
              )
            : null,
-@@ -3796,8 +4770,9 @@
+@@ -3796,8 +4806,9 @@
        const action = dropAction(dragging, col.id);
        const lit = Boolean(action) && over === col.id;
        return h(
@@ -1736,7 +1905,7 @@
            'data-dsh-bots-need-group': col.id,
            'data-count': rows.length,
            'data-drop': action || undefined,
-@@ -3815,29 +4790,17 @@
+@@ -3815,29 +4826,17 @@
              onOver(null);
              if (action) onDropCard(dragging, action);
            },
@@ -1773,7 +1942,7 @@
          children ?? null,
        );
      }
-@@ -4157,65 +5120,92 @@
+@@ -4157,65 +5156,92 @@
        const chip = (id, label, n) =>
          h(
            'button',
@@ -1907,7 +2076,7 @@
                    t('needsWeek', { n: week.length, done: weekOf((r) => r.status === 'done'), working: weekOf((r) => r.status === 'working'), waiting: weekOf((r) => needGroupOf(r) === 'needs') }),
                  )
                : null,
-@@ -4223,13 +5213,13 @@
+@@ -4223,13 +5249,13 @@
              ? // Put away by the person: one list, newest change first; Restore puts a card back on the board.
                h(
                  'div',
@@ -1924,7 +2093,7 @@
                    columns.map((g) =>
                      h(
                        BoardColumn,
-@@ -4242,8 +5232,8 @@
+@@ -4242,8 +5268,8 @@
                    ? h(
                        'div',
                        { key: 'stopped', 'data-dsh-bots-need-group': 'stopped', 'data-count': stopped.length },
@@ -1935,7 +2104,7 @@
                      )
                    : null,
                ],
-@@ -4252,23 +5242,18 @@
+@@ -4252,23 +5278,18 @@
        }
        return h(
          'div',
@@ -1971,7 +2140,7 @@
          creating ? h(CardForm, { t, bots, primaryId, projects, project: filter, env, cards: all.filter((r) => r.status !== 'done'), toast, onClose: () => setCreating(false), onCreated: () => (void reload(), void refreshState()) }) : null,
          managing ? h(ProjectsModal, { t, projects, env, toast, onClose: () => setManaging(false), onChanged: () => (void reloadProjects(), void reload()) }) : null,
          confirm
-@@ -4778,7 +5763,7 @@
+@@ -4778,7 +5799,7 @@
                          h(
                            'div',
                            { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 5, paddingBottom: i < reports.length - 1 ? 14 : 0 } },
@@ -1980,7 +2149,7 @@
                            h('div', { style: { padding: '8px 12px', borderRadius: '4px 14px 14px 14px', background: C.layer2, border: `1px solid ${C.border1}`, fontSize: FONT, minWidth: 0 } }, h(Clamp, { t, text: r.text, lines: 14 })),
                          ),
                        ),
-@@ -4832,7 +5817,8 @@
+@@ -4832,7 +5853,8 @@
                      value: text,
                      rows: Math.min(6, Math.max(1, text.split('\n').length)),
                      'aria-label': t('taskMessageLabel'),
@@ -1990,7 +2159,7 @@
                      onChange: (e) => setText(e.target.value),
                      onPaste: dropper.onPaste,
                      onKeyDown: (e) => {
-@@ -5017,8 +6003,17 @@
+@@ -5017,8 +6039,17 @@
      const imageFiles = (files) => Array.from(files ?? []).filter((f) => f && /^image\/(png|jpeg|webp|gif)$/.test(String(f.type)));
      /** Whether a drag carries files (an image dropped on the composer). */
      const dragsFiles = (e) => Array.from(e?.dataTransfer?.types ?? []).includes('Files');
@@ -2010,7 +2179,7 @@
      const objectUrl = (file) => {
        try {
          return URL.createObjectURL(file);
-@@ -5098,14 +6093,13 @@
+@@ -5098,14 +6129,13 @@
          setPicking(on);
          if (!on) setSeek(null);
        };
@@ -2031,7 +2200,7 @@
          setSeek((s) => ({ q: name, n: (s?.n ?? 0) + 1 }));
          setPicking(true);
          toast?.(t('dropPickFile', { name }));
-@@ -5140,7 +6134,10 @@
+@@ -5140,7 +6170,10 @@
              e.preventDefault?.();
              setDrop(false);
              // Images are attached; other files are referenced (see `dropFiles`).
@@ -2043,7 +2212,7 @@
              const images = imageFiles(dropped);
              if (images.length) att.add(images);
              att.dropFiles(dropped.filter((f) => !images.includes(f)));
-@@ -5192,27 +6189,38 @@
+@@ -5192,27 +6225,38 @@
      }
      function FilePickerList({ t, att, scope, attr, env, full: fullPaths = false }) {
        const [q, setQ] = useState(() => str(att.seek?.q));
@@ -2089,7 +2258,7 @@
        const canPick = typeof env?.pickDirectory === 'function' && env.canPickDirectory?.() !== false;
        const pickDir = () => {
          setPickError('');
-@@ -5221,8 +6229,7 @@
+@@ -5221,8 +6265,7 @@
            .then(
              (picked) => {
                if (typeof picked !== 'string' || picked === '') return;
@@ -2099,7 +2268,7 @@
              },
              () => setPickError(t('pickFailed')),
            );
-@@ -5236,29 +6243,40 @@
+@@ -5236,29 +6279,40 @@
            Icon.search(13),
            h('input', {
              'data-dsh-bots-file-search': attr,
@@ -2152,7 +2321,7 @@
          pickError ? h('div', { style: { fontSize: TINY, color: C.error, padding: '0 6px' } }, pickError) : null,
          found === null
            ? h('div', { style: { fontSize: TINY, color: C.faint, padding: '2px 6px' } }, t('loading'))
-@@ -5293,6 +6311,195 @@
+@@ -5293,6 +6347,195 @@
          'div',
          { style: { display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: align, minWidth: 0 } },
          files.map((f) => h('span', { key: f.path || f.name, className: 'dshb-fileref', 'data-dsh-bots-msg-file': f.name, title: str(f.path) || f.name }, h('span', { style: { display: 'inline-flex', flex: 'none', color: C.muted } }, Icon.file(12)), h('span', { className: 'dshb-fileref-name' }, baseName(f.name)))),
@@ -2348,7 +2517,7 @@
        );
      }
  
-@@ -5623,7 +6830,28 @@
+@@ -5623,7 +6866,28 @@
        deliver: () => Icon.download(15),
        plugins: () => Icon.puzzle(15),
      };
@@ -2377,7 +2546,7 @@
        // The dispatcher's mode is a team setting; the panel re-renders this tab once it loads.
        useEffect(() => {
          void loadOnce('settings', 'settings');
-@@ -5647,7 +6875,9 @@
+@@ -5647,7 +6911,9 @@
        const save = () => {
          if (!valid || busy) return;
          setBusy(true);
@@ -2388,7 +2557,7 @@
          if (draft.avatar) payload.avatar = avatarOf(draft.avatar);
          postJson('save', { bot: payload })
            .then((r) => {
-@@ -5699,8 +6929,23 @@
+@@ -5699,8 +6965,23 @@
        const lang = langOf(t);
        const abilities = (Array.isArray(catalog?.abilities) ? catalog.abilities : []).filter((ab) => Array.isArray(ab.available) && ab.available.length > 0);
        const chosen = draft.model ? models.find((m) => modelKey(m) === modelKey(draft.model)) : null;
@@ -2413,7 +2582,7 @@
        const [sources, setSources] = useState(false);
        // A router dispatcher goes without some tools unless they are allowed back one ability at a time
        // (only while it routes: the only bot of a team keeps them all).
-@@ -5790,18 +7035,21 @@
+@@ -5790,18 +7071,21 @@
                    {
                      className: 'dshb-input',
                      'data-dsh-bots-model': true,
@@ -2438,7 +2607,7 @@
                  ),
                  efforts.length
                    ? h(
-@@ -5812,6 +7060,17 @@
+@@ -5812,6 +7096,17 @@
                      )
                    : null,
                ),
@@ -2456,7 +2625,7 @@
                chosen ? h('div', { 'data-dsh-bots-model-info': true, style: { fontSize: TINY, color: C.faint } }, [chosen.group || chosen.provider, chosen.source ? t(`msrc_${chosen.source}`) : '', chosen.context ? t('modelContext', { k: fmtNum(chosen.context) }) : ''].filter(Boolean).join(' · ')) : null,
                routing ? h('div', { 'data-dsh-bots-router-model-hint': true, style: { display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: TINY, color: C.muted, lineHeight: 1.5 } }, h('span', { style: { color: C.label, display: 'inline-flex', paddingTop: 1 } }, Icon.sparkle(12)), t('routerModelHint')) : null,
              ),
-@@ -5900,6 +7159,27 @@
+@@ -5900,6 +7195,27 @@
              h(
                Section,
                { title: t('autoApprove'), hint: t('autoApproveHint', { name: botLabel }) },
@@ -2484,7 +2653,7 @@
                h(
                  'div',
                  { 'data-dsh-bots-auto-approve': draft.autoApprove, style: { display: 'flex', gap: 10, alignItems: 'flex-start', padding: '10px 14px', border: `1px solid ${draft.autoApprove ? tint(C.warn, 40) : C.border1}`, borderRadius: 12, background: draft.autoApprove ? tint(C.warn, 8) : C.layer1 } },
-@@ -6565,7 +7845,7 @@
+@@ -6565,7 +7881,7 @@
                            ? h('span', { style: { fontSize: TINY, color: C.faint, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('harnessManaged'))
                            : src === 'import'
                              ? isLocalSkill(s)
@@ -2493,7 +2662,7 @@
                                : h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden' } }, s.origin ? h(ExtLink, { href: s.origin, title: s.origin }, str(s.origin).replace(/^https:\/\/github\.com\//, '').split('/').slice(0, 2).join('/')) : null)
                              : h('span', { style: { fontSize: TINY, color: C.faint, flex: 1 } }, t('chars', { n: str(s.content).length })),
                          src === 'dsh' || isLocalSkill(s) ? null : h(Btn, { size: 'sm', kind: 'ghost', icon: Icon.edit(12), title: t('edit'), onClick: () => setEditing({ ...s, description: str(s.description), content: str(s.content) }) }),
-@@ -6624,6 +7904,62 @@
+@@ -6624,6 +7940,62 @@
      // --- schedules tab ---------------------------------------------------------------
  
      const MODES = ['at', 'every', 'daily', 'weekly', 'cron'];
@@ -2556,7 +2725,7 @@
      function SchedulesTab({ t, bot, toast, catalog }) {
        const [items, setItems] = useState(null);
        const [failed, setFailed] = useState(false);
-@@ -6668,11 +8004,21 @@
+@@ -6668,11 +8040,21 @@
        const startNew = () => setEditing({ title: '', prompt: '', form: formFromTiming(null, zone) });
        const save = () => {
          const e = editing;
@@ -2581,7 +2750,7 @@
            .then((r) => {
              if (r?.ok) {
                toast(e.id ? t('scheduleUpdated') : t('scheduleCreated'));
-@@ -6687,10 +8033,10 @@
+@@ -6687,10 +8069,10 @@
        const list = items ?? [];
        return h(
          'div',
@@ -2594,7 +2763,7 @@
            h(
              Section,
              {
-@@ -6714,39 +8060,44 @@
+@@ -6714,39 +8096,44 @@
                        const last = task.lastDelivery?.deliveredAt;
                        return h(
                          'div',
@@ -2656,7 +2825,7 @@
          ),
          confirm
            ? h(Confirm, {
-@@ -6761,20 +8112,114 @@
+@@ -6761,20 +8148,114 @@
        );
      }
  
@@ -2777,7 +2946,7 @@
          );
        else if (f.mode === 'daily') body = h('div', { style: { display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' } }, timeField, tzField);
        else if (f.mode === 'weekly')
-@@ -6805,7 +8250,7 @@
+@@ -6805,7 +8286,7 @@
          body = h(
            'div',
            { style: { display: 'flex', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' } },
@@ -2786,7 +2955,7 @@
            tzField,
          );
        return h(
-@@ -6820,18 +8265,18 @@
+@@ -6820,18 +8301,18 @@
            h(
              'div',
              { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
@@ -2809,7 +2978,7 @@
        );
      }
  
-@@ -7006,7 +8451,7 @@
+@@ -7006,7 +8487,7 @@
        const step = kind === 'telegram' ? t('pairStepTelegram', { handle }) : kind === 'discord' ? t('pairStepDiscord', { handle }) : kind === 'slack' ? t('pairStepSlack', { handle }) : kind === 'feishu' ? t('pairStepFeishu', { handle }) : t('pairStep', { handle, app: appName });
        return h(
          'div',
@@ -2818,7 +2987,7 @@
          h(
            'div',
            { 'data-dsh-bots-channel-status': state, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }, title: str(v.detail) || undefined },
-@@ -7041,7 +8486,7 @@
+@@ -7041,7 +8522,7 @@
                  : paired.map((p, i) =>
                      h(
                        'div',
@@ -2827,7 +2996,7 @@
                        h('span', { style: { color: C.muted, display: 'inline-flex' } }, Icon.user(13)),
                        h('span', { style: { fontWeight: 600 } }, str(p.name) || str(p.id)),
                        i === 0 ? h(Badge, { color: C.muted }, t('pairedFirst')) : null,
-@@ -7093,6 +8538,19 @@
+@@ -7093,6 +8574,19 @@
      const missingFields = (entry, values) => (entry?.fields ?? []).filter((f) => f.required && str(values?.[f.key]).trim() === '').map((f) => f.key);
      const needsForm = (entry) => (entry?.fields ?? []).some((f) => f.required);
  
@@ -2847,7 +3016,7 @@
      function AppsTab({ t, bot, toast, catalog }) {
        const lang = langOf(t);
        const apps = Array.isArray(bot.apps) ? bot.apps : [];
-@@ -7108,6 +8566,7 @@
+@@ -7108,6 +8602,7 @@
        const [cat, setCat] = useState('all');
        const [importing, setImporting] = useState(false);
        const [imagesInstalling, setImagesInstalling] = useState(false);
@@ -2855,7 +3024,7 @@
        const external = useLoaded('external', 'apps/external');
        const extItems = Array.isArray(external?.items) ? external.items : [];
        const commit = (next, okText) => {
-@@ -7202,124 +8661,140 @@
+@@ -7202,124 +8697,140 @@
          void commit(next, isNew ? t('appAdded', { name: app.name }) : t('appSaved')).then((ok) => ok && setEditing(null));
        };
  
@@ -3086,7 +3255,7 @@
            ),
          ),
          importing ? h(ExternalModal, { t, bot, items: extItems, toast, onClose: () => setImporting(false) }) : null,
-@@ -7353,15 +8828,15 @@
+@@ -7353,15 +8864,15 @@
        const froms = [...new Set(items.map((x) => str(x.from).split(' · ')[0]))];
        return h(
          'div',
@@ -3108,7 +3277,7 @@
        );
      }
  
-@@ -7434,29 +8909,28 @@
+@@ -7434,29 +8945,28 @@
      function AppCard({ t, lang, entry, added, busy, onAdd, region }) {
        return h(
          'div',
@@ -3148,7 +3317,7 @@
            h(
              Btn,
              { size: 'sm', kind: added ? 'ghost' : 'default', icon: added ? Icon.check(12) : Icon.plus(12), disabled: added || busy, onClick: onAdd, 'data-dsh-bots-add-app': entry.id, style: added ? { color: C.ok, opacity: 1 } : undefined },
-@@ -7470,39 +8944,42 @@
+@@ -7470,39 +8980,42 @@
      function OcuCard({ t, lang, entry, ocu, added, busy, installing, onAdd, onInstall, onRecheck }) {
        return h(
          'div',
@@ -3207,7 +3376,7 @@
                  h(Btn, { size: 'sm', kind: 'ghost', disabled: installing, onClick: onRecheck, 'data-dsh-bots-ocu-recheck': true }, t('ocuRecheck')),
                  h(Btn, { size: 'sm', kind: 'primary', icon: installing ? h('span', { className: 'dshb-spinner', style: { borderColor: 'rgba(255,255,255,.35)', borderTopColor: '#fff' } }) : Icon.download(12), disabled: installing, onClick: onInstall, 'data-dsh-bots-ocu-install': true }, installing ? t('ocuInstalling') : t('ocuInstallNow')),
                ),
-@@ -7510,7 +8987,7 @@
+@@ -7510,7 +9023,7 @@
                h('div', null, t('ocuStep3')),
              )
            : ocu && ocu.installed && added
@@ -3216,7 +3385,7 @@
              : null,
        );
      }
-@@ -7528,39 +9005,42 @@
+@@ -7528,39 +9041,42 @@
        const box = (title, actions, ...lines) =>
          h(
            'div',
@@ -3278,7 +3447,7 @@
          ),
          state === 'missing'
            ? images.canInstall
-@@ -7582,7 +9062,7 @@
+@@ -7582,7 +9098,7 @@
                )
              : state === 'restart'
                ? box(t('imagesRestartTitle'), recheck, t('imagesSetUp'))
@@ -3287,7 +3456,7 @@
        );
      }
  
-@@ -7698,11 +9178,559 @@
+@@ -7698,11 +9214,559 @@
  
      // --- detail: header + tabs ------------------------------------------------------------
  
@@ -3847,7 +4016,7 @@
        const isPrimary = bot.id === primaryId || bot.role === 'primary';
        // Working on a task counts as working, as in the list.
        const live = liveBot(bot);
-@@ -7740,7 +9768,7 @@
+@@ -7740,7 +9804,7 @@
          { 'data-dsh-bots-detail': bot.id, style: { display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, minHeight: 0 } },
          h(
            'header',
@@ -3856,7 +4025,7 @@
            h(
              'div',
              { style: { display: 'flex', alignItems: 'center', gap: 14 } },
-@@ -7769,6 +9797,13 @@
+@@ -7769,6 +9833,13 @@
              h(
                'div',
                { style: { display: 'flex', alignItems: 'center', gap: 6, flex: 'none', position: 'relative' } },
@@ -3870,7 +4039,7 @@
                env.canOpen() ? h(Btn, { icon: Icon.chat(14), disabled: opening, onClick: open, 'data-dsh-bots-open': bot.id }, t('openConversation')) : null,
                isPrimary ? null : h(Btn, { icon: Icon.crown(12), onClick: () => void makePrimary(), 'data-dsh-bots-primary': bot.id }, t('setDispatcher')),
                h(Btn, { kind: 'ghost', icon: Icon.dots(16), title: t('more'), onClick: () => setMenu((v) => !v) }),
-@@ -7797,7 +9832,12 @@
+@@ -7797,7 +9868,12 @@
              ),
            ),
          ),
@@ -3884,7 +4053,7 @@
          confirm
            ? h(Confirm, {
                t,
-@@ -7880,26 +9920,15 @@
+@@ -7880,26 +9956,15 @@
        const b = botById(id);
        return b ? b.name || `@${b.handle}` : id === 'team' ? t('teamMemoryTitle') : t('removedBot');
      };
@@ -3917,7 +4086,7 @@
      function Tile({ label, value, sub, delta, attr }) {
        return h(
          'div',
-@@ -7933,14 +9962,26 @@
+@@ -7933,14 +9998,26 @@
      /** Tokens per bucket, stacked by bot (the top seven by tokens, the rest as "other"). */
      function UsageChart({ t, data }) {
        const [hover, setHover] = useState(-1);
@@ -3946,7 +4115,7 @@
        const L = 44;
        const B = 22;
        const T = 8;
-@@ -7948,32 +9989,48 @@
+@@ -7948,32 +10025,48 @@
        const innerH = H - B - T;
        const n = Math.max(1, series.length);
        const slot = innerW / n;
@@ -4002,7 +4171,7 @@
              ),
            ),
            series.map((p, i) => {
-@@ -7994,9 +10051,9 @@
+@@ -7994,9 +10087,9 @@
                'g',
                { key: p.t },
                segs,
@@ -4014,7 +4183,7 @@
              );
            }),
          ),
-@@ -8005,13 +10062,14 @@
+@@ -8005,13 +10098,14 @@
                'div',
                {
                  'data-dsh-bots-usage-tip': true,
@@ -4032,7 +4201,7 @@
                fmtCost(hp.cost) !== '—' ? h('div', { style: { marginTop: 4, color: C.faint } }, fmtCost(hp.cost)) : null,
              )
            : null,
-@@ -8053,163 +10111,207 @@
+@@ -8053,163 +10147,207 @@
        const v = r?.ticket ?? r?.t;
        return typeof v === 'string' && v ? v : '';
      };
@@ -4377,7 +4546,7 @@
          prices ? h(PricesModal, { t, focus: typeof prices === 'string' ? prices : '', onClose: () => (setPrices(false), void reload()) }) : null,
        );
      }
-@@ -8289,12 +10391,20 @@
+@@ -8289,12 +10427,20 @@
      /** A note's last day (Bots 0.16), as its row says it: until then, or past. */
      const untilText = (t, n, today) => (!n?.until ? '' : today && n.until < today && !n.pinned ? t('noteExpired', { date: n.until }) : t('noteUntil', { date: n.until }));
      /** A list of memory notes the user can add to, edit, pin and delete; a note may have a last day (`until`, Bots 0.16). */
@@ -4399,7 +4568,7 @@
        const put = (note, ok) =>
          postJson('memory/put', { scope, note }).then((r) => {
            if (r?.ok) {
-@@ -8321,6 +10431,10 @@
+@@ -8321,6 +10467,10 @@
              void refreshState();
            } else toast(r?.reason || t('actionFailed'), 'error');
          });
@@ -4410,7 +4579,7 @@
        const needle = q.trim().toLowerCase();
        const list = (notes ?? [])
          .filter((n) => !needle || n.text.toLowerCase().includes(needle))
-@@ -8328,12 +10442,12 @@
+@@ -8328,12 +10478,12 @@
          .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updated - a.updated);
        return h(
          'div',
@@ -4425,7 +4594,7 @@
            h(Input, { type: 'date', value: until, title: t('untilLabel'), 'aria-label': t('untilLabel'), 'data-dsh-bots-note-until': true, onChange: (e) => setUntil(e.target.value), style: { width: 150, flex: 'none' } }),
            h(Btn, { kind: 'primary', icon: Icon.plus(13), disabled: !text.trim(), onClick: add, 'data-dsh-bots-note-add': true }, t('add')),
          ),
-@@ -8351,20 +10465,37 @@
+@@ -8351,20 +10501,37 @@
                    editing?.id === n.id
                      ? h(
                          'div',
@@ -4469,7 +4638,7 @@
                  ),
                ),
              ),
-@@ -8445,7 +10576,7 @@
+@@ -8445,7 +10612,7 @@
      function ProjectNotes({ t, project, toast, onChanged }) {
        const { data, reload } = useJson(`memory?bot=${encodeURIComponent(project.id)}`, 20_000);
        const again = () => Promise.resolve(reload()).then(() => onChanged?.());
@@ -4478,7 +4647,7 @@
      }
      /** The projects' memory (Bots 0.16): pick a project, see and edit its notes. */
      function ProjectMemory({ t, projects, toast, onChanged }) {
-@@ -8457,7 +10588,7 @@
+@@ -8457,7 +10624,7 @@
          { 'data-dsh-bots-project-memory': projects.length, style: { display: 'flex', flexDirection: 'column', gap: 10 } },
          h(
            'select',
@@ -4487,7 +4656,7 @@
            projects.map((p) => h('option', { key: p.id, value: p.id }, `${p.key} · ${p.name}${p.count ? ` (${p.count})` : ''}`)),
          ),
          h(ProjectNotes, { key: current.id, t, project: current, toast, onChanged }),
-@@ -8482,37 +10613,73 @@
+@@ -8482,37 +10649,73 @@
        };
        const st = data?.settings;
        const last = data?.dream?.lastAt;
@@ -4585,7 +4754,7 @@
            ),
          ),
        );
-@@ -8894,8 +11061,9 @@
+@@ -8894,8 +11097,9 @@
        if (days.join() === '1,2,3,4,5') return t('teamWeekdays', { time });
        return t('teamWeekly', { days: days.map((d) => t(`wd${d}`)).join(t('listSep')), time });
      }
@@ -4597,7 +4766,7 @@
      /** The short role of a member: its bio up to the first colon ("Chief of staff: …" → "Chief of staff"). */
      function roleOf(m, lang) {
        const en = pick(m.name, 'en');
-@@ -8906,7 +11074,7 @@
+@@ -8906,7 +11110,7 @@
        return head && head.length <= 24 && head !== bio ? head : bio;
      }
      /** The member's given name without the role suffix ("Atlas 幕僚长" → "Atlas"). */
@@ -4606,7 +4775,7 @@
      const teamCounts = (team) => ({
        skills: (team.bots ?? []).reduce((n, b) => n + (b.skills ?? []).length, 0),
        tasks: (team.bots ?? []).reduce((n, b) => n + (b.tasks ?? []).length, (team.desk ?? []).length),
-@@ -9115,80 +11283,149 @@
+@@ -9115,80 +11319,149 @@
        );
      }
  
@@ -4794,7 +4963,7 @@
              ? h(
                  'div',
                  { style: { textAlign: 'center', fontSize: SMALL, color: C.faint } },
-@@ -9375,7 +11612,7 @@
+@@ -9375,7 +11648,7 @@
              onClose: close,
              footer: [h(Btn, { key: 'c', onClick: close }, t('cancel')), h(Btn, { key: 'h', kind: 'primary', icon: Icon.team(14), onClick: go, 'data-dsh-bots-hire-go': true }, t('hireTeam'))],
            },
@@ -4803,7 +4972,7 @@
          );
        if (phase === 'busy' || phase === 'start')
          return h(
-@@ -9385,8 +11622,8 @@
+@@ -9385,8 +11658,8 @@
              'div',
              { 'data-dsh-bots-hiring': true, style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14, padding: '18px 0 8px', textAlign: 'center' } },
              h('div', { style: { display: 'flex' } }, (team.bots ?? []).map((m, i) => h('span', { key: m.key, style: { marginLeft: i ? -10 : 0, display: 'inline-flex', borderRadius: '50%', boxShadow: `0 0 0 3px ${C.layer1}`, animation: `dshb-blink 1.4s ${i * 0.18}s infinite` } }, h(Avatar, { avatar: memberAvatar(m), name: memberName(m, lang), size: 40 })))),
@@ -4814,7 +4983,7 @@
            ),
          );
        if (phase === 'error')
-@@ -9442,7 +11679,7 @@
+@@ -9442,7 +11715,7 @@
          h(
            'div',
            { 'data-dsh-bots-hired': r.team ?? true, style: { display: 'flex', flexDirection: 'column', gap: 8 } },
@@ -4823,7 +4992,7 @@
            h(
              'div',
              { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
-@@ -9795,7 +12032,10 @@
+@@ -9795,7 +12068,10 @@
        // A delegation opens (or adds to) a task; a worker's message to whoever asked is a report with a status.
        const ref = meta.ticket && typeof meta.ticket === 'object' ? meta.ticket : null;
        const ticketId = typeof meta.ticket === 'string' ? meta.ticket : typeof ref?.id === 'string' ? ref.id : typeof args.ticket === 'string' ? args.ticket : '';
@@ -4835,7 +5004,7 @@
        const showTicket = (id) => (typeof props.env?.showTicket === 'function' ? props.env.showTicket(id) : openTicket(id));
        return h(
          ToolShell,
-@@ -9809,7 +12049,7 @@
+@@ -9809,7 +12085,7 @@
              from ? h(FaceLine, { face: from, size: 18 }) : null,
              h('span', { style: { color: C.faint, display: 'inline-flex' } }, Icon.arrow(12)),
              to ? h(FaceLine, { face: to, size: 18 }) : h('span', { style: { color: C.faint } }, report ? t('requesterShort') : '…'),
@@ -4844,7 +5013,56 @@
              delivered ? h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4, color: C.ok, fontSize: TINY } }, Icon.check(11), t('delivered')) : null,
            ),
            ticketId && !report ? h(TaskCard, { t, id: ticketId, botId: to?.id, face: to, title: str(ref?.title) || firstLine(args.text), stage: typeof meta.stage === 'string' ? meta.stage : ref?.stage, onOpen: showTicket }) : null,
-@@ -10027,10 +12267,16 @@
+@@ -9931,18 +12207,19 @@
+ 
+     // --- badges in the conversation header and the session list --------------------------
+ 
++    const subscribeBadge = (fn) => subscribe(fn, true);
+     function SessionBadge(props) {
+       const t = typeof props.t === 'function' ? props.t : fallbackT;
+-      const s = useStore();
+       const id = props.sessionId;
+       // A task's own conversation (`ticket-<id>`): the badge names its bot and opens the task.
+       const ticketId = /^ticket-(t[a-z0-9]{8})$/.exec(str(id))?.[1] ?? '';
+       useEffect(() => {
+         if (ticketId) void loadTicket(ticketId);
+       }, [ticketId]);
+-      const view = ticketId ? (s.tickets.get(ticketId)?.view ?? null) : null;
+-      const botId = (id ? s.state?.sessionMap?.[id] : undefined) ?? view?.botId;
+-      const bot = botId ? botById(botId) : null;
++      const ticket = () => ticketId ? store.tickets.get(ticketId)?.view : null;
++      const title = React.useSyncExternalStore(subscribeBadge, () => ticket()?.title);
++      const badge = React.useSyncExternalStore(subscribeBadge, () => store.badges.get(store.sessionMap?.[id] ?? ticket()?.botId));
++      const bot = badge?.face;
+       if (!bot) return null;
+       return h(
+         'button',
+@@ -9951,21 +12228,18 @@
+           className: 'dshb',
+           'data-dsh-bots-badge': bot.id,
+           'data-dsh-bots-badge-task': ticketId || undefined,
+-          title: ticketId ? t('taskBadgeTitle', { name: bot.name, title: str(view?.title) || ticketId }) : t('badgeTitle', { name: bot.name }),
++          title: ticketId ? t('taskBadgeTitle', { name: bot.name, title: str(title) || ticketId }) : t('badgeTitle', { name: bot.name }),
+           onClick: () => (ticketId && props.env?.showTicket ? props.env.showTicket(ticketId) : props.env?.showBot?.(bot.id)),
+           style: { display: 'inline-flex', alignItems: 'center', gap: 6, height: 26, padding: '0 9px 0 3px', borderRadius: 999, border: `1px solid ${C.border}`, background: C.layer1, color: C.primary, font: 'inherit', fontSize: SMALL, cursor: 'pointer', maxWidth: 220 },
+         },
+         h(Style),
+-        h(Avatar, { avatar: bot.avatar, name: bot.name || bot.handle, size: 20, status: bot.status === 'running' ? 'running' : undefined }),
++        h(Avatar, { avatar: bot.avatar, name: bot.name || bot.handle, size: 20, status: badge.running ? 'running' : undefined }),
+         h('span', { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, bot.name || bot.handle),
+         bot.role === 'primary' ? h('span', { style: { color: '#f5b301', display: 'inline-flex' } }, Icon.crown(10)) : null,
+       );
+     }
+     function SessionRowAvatar(props) {
+-      const s = useStore();
+-      const id = props.sessionId;
+-      const botId = id ? s.state?.sessionMap?.[id] : undefined;
+-      const bot = botId ? botById(botId) : null;
++      const bot = React.useSyncExternalStore(subscribeBadge, () => store.badges.get(store.sessionMap?.[props.sessionId])?.face);
+       if (!bot) return null;
+       return h('span', { 'data-dsh-bots-row-avatar': bot.id, title: `@${bot.handle}`, style: { display: 'inline-flex', alignItems: 'center', marginRight: 4, verticalAlign: 'middle' } }, h(Avatar, { avatar: bot.avatar, name: bot.name || bot.handle, size: 16 }));
+     }
+@@ -10027,10 +12301,16 @@
          leadsTeamOff: 'Make this bot the lead of {team}: the dispatcher then hands the team\'s work to it, and it brings in its teammates. Without a lead, the dispatcher gives each member its own part.',
          leadsTeamOther: '{name} leads {team} now. Turn this on to make this bot the lead instead.',
          autoApprove: 'Approvals',
@@ -4862,7 +5080,7 @@
          dispatcherHint: 'The dispatcher receives your requests and hands work to the other bots.',
          activity: 'Activity',
          activityHint: '{n} messages',
-@@ -10049,6 +12295,18 @@
+@@ -10049,6 +12329,18 @@
          today: 'Today',
          showMore: 'Show more',
          showLess: 'Show less',
@@ -4881,7 +5099,7 @@
          md_copy: 'Copy',
          md_copied: 'Copied',
          md_code: 'Code',
-@@ -10069,6 +12327,15 @@
+@@ -10069,6 +12361,15 @@
          chatEmptyBody: 'Messages you send land in this bot’s own conversation, where it works on them with its persona, skills and apps.',
          working: '{name} is working…',
          workingPlain: 'Working…',
@@ -4897,7 +5115,7 @@
          liveTotal: 'step {n} · {time} so far',
          elapsedS: '{s}s',
          elapsedM: '{m}m {s}s',
-@@ -10110,9 +12377,19 @@
+@@ -10110,9 +12411,19 @@
          act_plan: 'Updating its plan',
          act_job: 'Checking a background job',
          act_office: 'Working on a document',
@@ -4918,7 +5136,7 @@
          attachImage: 'Attach images (or paste / drop them here)',
          removeImage: 'Remove this image',
          imageFailed: 'The image could not be stored',
-@@ -10121,7 +12398,11 @@
+@@ -10121,7 +12432,11 @@
          attachFile: 'Reference a file',
          removeFile: 'Remove this file',
          filesMax: 'A message references at most {n} files',
@@ -4930,7 +5148,7 @@
          filePickerFolder: 'Another folder…',
          filePickerHome: 'Back to this conversation’s folder',
          filePickerIn: 'Files in {dir}',
-@@ -10149,6 +12430,8 @@
+@@ -10149,6 +12464,8 @@
          movedIn: 'Moved into this thread',
          versionStale: 'Harness still runs Bots {server}; this page is {client}. Quit and reopen Harness to finish the update.',
          msgPending: 'Queued',
@@ -4939,7 +5157,7 @@
          msgPendingHint: 'Delivered; the bot takes it as soon as it finishes its current step.',
          msgFailed: 'Not sent',
          resend: 'Send again',
-@@ -10162,6 +12445,33 @@
+@@ -10162,6 +12479,33 @@
          tab_schedules: 'Schedules',
          tab_apps: 'Apps',
          openConversation: 'Open conversation',
@@ -4973,7 +5191,7 @@
          setDispatcher: 'Set as dispatcher',
          nowDispatcher: '{name} is now the dispatcher.',
          more: 'More',
-@@ -10192,6 +12502,10 @@
+@@ -10192,6 +12536,10 @@
          personaPlaceholder: 'You are …',
          model: 'Model',
          modelHint: 'The model this bot’s conversation uses.',
@@ -4984,7 +5202,7 @@
          modelDefault: 'Default (DSH setting)',
          toolAccess: 'Tool access',
          toolAccessHint: '{allowed} of {total} DSH tools allowed. Unchecked tools are hidden from this bot.',
-@@ -10290,6 +12604,30 @@
+@@ -10290,6 +12638,30 @@
          schedulesTitle: 'Scheduled tasks ({n})',
          schedulesHint: 'At each time the instruction is delivered to {name}’s conversation.',
          newSchedule: 'New schedule',
@@ -5015,7 +5233,7 @@
          editSchedule: 'Edit schedule',
          createSchedule: 'Create schedule',
          noSchedulesTitle: 'Nothing scheduled',
-@@ -10305,8 +12643,11 @@
+@@ -10305,8 +12677,11 @@
          mode_daily: 'Daily',
          mode_weekly: 'Weekly',
          mode_cron: 'Custom (cron)',
@@ -5027,7 +5245,7 @@
          minutes: 'minutes',
          hours: 'hours',
          atTime: 'At',
-@@ -10346,6 +12687,9 @@
+@@ -10346,6 +12721,9 @@
          timingCron: 'Cron “{expr}” ({zone})',
          timingAt: 'Once at {when}',
          timingRrule: 'Repeats: {rule}',
@@ -5037,7 +5255,7 @@
          timingUnknown: 'Custom timing',
          everyDay: 'Every day',
          weekdays: 'Weekdays',
-@@ -10366,12 +12710,36 @@
+@@ -10366,12 +12744,36 @@
          inHour: 'in {n} h',
          inDay: 'in {n} d',
          // apps
@@ -5079,7 +5297,7 @@
          noTemplates: 'No templates.',
          featured: 'Featured',
          allApps: 'All',
-@@ -10478,6 +12846,7 @@
+@@ -10478,6 +12880,7 @@
          blankBot: "Blank bot",
          fromTeam: "From a team template",
          teamTemplates: "Team templates",
@@ -5087,7 +5305,7 @@
          navMemory: 'Memory',
          navTemplates: 'Hire a team',
          teamTemplatesHint: "Hire a ready-made team",
-@@ -10517,6 +12886,9 @@
+@@ -10517,6 +12920,9 @@
          leadOfferAdded: "{name} joined {team}.",
          hireFailed: "Could not hire the team.",
          hireTitle: "Hire {name}",
@@ -5097,7 +5315,7 @@
          hireConfirmBody: "This adds {n} bots next to the ones you have. Their skills, apps and scheduled tasks are set up for you.",
          hiring: "Building your team… (importing skills from GitHub)",
          hiringHint: "This usually takes 10–30 seconds.",
-@@ -10576,7 +12948,8 @@
+@@ -10576,7 +12982,8 @@
          localNote: "Linked, never copied: edit the folder and the bot uses the new version.",
          linked: "Linked",
          linkedHint: "Read from this folder each time; edit it there.",
@@ -5107,7 +5325,7 @@
          localFailed: "Could not read that folder.",
          localNone: "No SKILL.md in this folder or the folders below it.",
          localTruncated: "The folder is large; only part of it was searched. Pick a folder closer to the skills.",
-@@ -10883,6 +13256,7 @@
+@@ -10883,6 +13290,7 @@
          followUpHint: 'A follow-up in the chat a task came from goes straight to that task.',
          taskOf: 'Task · {name}',
          stage_question: 'Needs your answer',
@@ -5115,7 +5333,7 @@
          stage_failed: 'Failed',
          stage_stalled: 'Stuck',
          stage_queued: 'Queued',
-@@ -10974,9 +13348,14 @@
+@@ -10974,9 +13382,14 @@
          usageHint: '{tokens} tokens today',
          usageSub: 'Tokens and estimated cost of every bot, task and day: conversations, memory work and context compaction.',
          usageChart: 'Tokens by bot',
@@ -5130,7 +5348,7 @@
          range_7d: '7 days',
          range_30d: '30 days',
          range_90d: '90 days',
-@@ -11201,10 +13580,16 @@
+@@ -11201,10 +13614,16 @@
          leadsTeamOff: '设为{team}的负责人：调度者会把团队的活交给它，由它分给队友。没有负责人时，调度者直接给每个成员派活。',
          leadsTeamOther: '现在由 {name} 负责{team}。打开后改由这个 bot 负责。',
          autoApprove: '审批',
@@ -5148,7 +5366,7 @@
          dispatcherHint: '调度者接收你的请求，并把工作分派给其他 Bot。',
          activity: '动态',
          activityHint: '{n} 条消息',
-@@ -11223,6 +13608,18 @@
+@@ -11223,6 +13642,18 @@
          today: '今天',
          showMore: '展开',
          showLess: '收起',
@@ -5167,7 +5385,7 @@
          md_copy: '复制',
          md_copied: '已复制',
          md_code: '代码',
-@@ -11243,6 +13640,15 @@
+@@ -11243,6 +13674,15 @@
          chatEmptyBody: '你发的消息会进入这个 Bot 自己的会话，它会用自己的人设、技能和应用来处理。',
          working: '{name} 正在工作…',
          workingPlain: '工作中…',
@@ -5183,7 +5401,7 @@
          liveTotal: '第 {n} 步 · 已用 {time}',
          elapsedS: '{s} 秒',
          elapsedM: '{m} 分 {s} 秒',
-@@ -11284,9 +13690,19 @@
+@@ -11284,9 +13724,19 @@
          act_plan: '更新计划',
          act_job: '查看后台任务',
          act_office: '处理文档',
@@ -5204,7 +5422,7 @@
          attachImage: '添加图片（也可以直接粘贴、拖进来）',
          removeImage: '移除这张图片',
          imageFailed: '图片没能保存',
-@@ -11295,7 +13711,11 @@
+@@ -11295,7 +13745,11 @@
          attachFile: '引用文件',
          removeFile: '移除这个文件',
          filesMax: '一条消息最多引用 {n} 个文件',
@@ -5216,7 +5434,7 @@
          filePickerFolder: '换个文件夹…',
          filePickerHome: '回到这个会话的文件夹',
          filePickerIn: '{dir} 里的文件',
-@@ -11323,6 +13743,8 @@
+@@ -11323,6 +13777,8 @@
          movedIn: '归入此讨论串',
          versionStale: 'Harness 里运行的还是 Bots {server}，界面是 {client}。退出并重新打开 Harness 后生效。',
          msgPending: '排队中',
@@ -5225,7 +5443,7 @@
          msgPendingHint: '已送达，bot 做完手头这一步就会看到。',
          msgFailed: '发送失败',
          resend: '重发',
-@@ -11336,6 +13758,33 @@
+@@ -11336,6 +13792,33 @@
          tab_schedules: '定时任务',
          tab_apps: '应用',
          openConversation: '打开会话',
@@ -5259,7 +5477,7 @@
          setDispatcher: '设为调度者',
          nowDispatcher: '{name} 现在是调度者。',
          more: '更多',
-@@ -11365,6 +13814,10 @@
+@@ -11365,6 +13848,10 @@
          personaPlaceholder: '你是……',
          model: '模型',
          modelHint: '这个 Bot 的会话使用的模型。',
@@ -5270,7 +5488,7 @@
          modelDefault: '默认（DSH 设置）',
          toolAccess: '工具权限',
          toolAccessHint: '允许 {total} 个 DSH 工具中的 {allowed} 个。未勾选的工具对这个 Bot 不可见。',
-@@ -11455,6 +13908,30 @@
+@@ -11455,6 +13942,30 @@
          schedulesTitle: '定时任务（{n}）',
          schedulesHint: '每到设定时间，指令会发送到 {name} 的会话。',
          newSchedule: '新建定时任务',
@@ -5301,7 +5519,7 @@
          editSchedule: '编辑定时任务',
          createSchedule: '创建定时任务',
          noSchedulesTitle: '没有定时任务',
-@@ -11470,8 +13947,11 @@
+@@ -11470,8 +13981,11 @@
          mode_daily: '每天',
          mode_weekly: '每周',
          mode_cron: '自定义（cron）',
@@ -5313,7 +5531,7 @@
          minutes: '分钟',
          hours: '小时',
          atTime: '时间',
-@@ -11511,6 +13991,9 @@
+@@ -11511,6 +14025,9 @@
          timingCron: 'Cron“{expr}”（{zone}）',
          timingAt: '一次：{when}',
          timingRrule: '重复：{rule}',
@@ -5323,7 +5541,7 @@
          timingUnknown: '自定义时间',
          everyDay: '每天',
          weekdays: '工作日',
-@@ -11530,12 +14013,36 @@
+@@ -11530,12 +14047,36 @@
          inMin: '{n} 分钟后',
          inHour: '{n} 小时后',
          inDay: '{n} 天后',
@@ -5365,7 +5583,7 @@
          noTemplates: '没有模板。',
          featured: '推荐',
          allApps: '全部',
-@@ -11641,6 +14148,7 @@
+@@ -11641,6 +14182,7 @@
          blankBot: "空白 Bot",
          fromTeam: "从团队模板",
          teamTemplates: "团队模板",
@@ -5373,7 +5591,7 @@
          navMemory: '团队记忆',
          navTemplates: '团队模板',
          teamTemplatesHint: "雇用一支现成的团队",
-@@ -11680,6 +14188,9 @@
+@@ -11680,6 +14222,9 @@
          leadOfferAdded: "{name} 已加入{team}。",
          hireFailed: "没能雇用这个团队。",
          hireTitle: "雇用{name}",
@@ -5383,7 +5601,7 @@
          hireConfirmBody: "将在现有 Bot 之外新增 {n} 个 Bot，并自动配好它们的技能、应用和定时任务。",
          hiring: "正在组建团队…（会从 GitHub 导入技能）",
          hiringHint: "通常需要 10–30 秒。",
-@@ -11739,7 +14250,8 @@
+@@ -11739,7 +14284,8 @@
          localNote: "只引用、不复制：改了原文件夹，Bot 就用新的。",
          linked: "已引用",
          linkedHint: "每次都从这个文件夹读取，要改就改那里。",
@@ -5393,7 +5611,7 @@
          localFailed: "读取这个文件夹失败。",
          localNone: "这个文件夹和它的子文件夹里都没有 SKILL.md。",
          localTruncated: "文件夹太大，只搜索了一部分。请选离技能更近的文件夹。",
-@@ -12046,6 +14558,7 @@
+@@ -12046,6 +14592,7 @@
          followUpHint: '在任务来源的聊天里跟进，消息会直接交给那个任务。',
          taskOf: '任务 · {name}',
          stage_question: '等你回答',
@@ -5401,7 +5619,7 @@
          stage_failed: '失败',
          stage_stalled: '卡住了',
          stage_queued: '排队中',
-@@ -12137,9 +14650,14 @@
+@@ -12137,9 +14684,14 @@
          usageHint: '今天 {tokens} tokens',
          usageSub: '每个 Bot、每个任务、每一天的 tokens 和估算费用：对话、记忆整理和上下文压缩都算在内。',
          usageChart: '各 Bot 的 tokens',
@@ -5416,7 +5634,7 @@
          range_7d: '7 天',
          range_30d: '30 天',
          range_90d: '90 天',
-@@ -12383,6 +14901,7 @@
+@@ -12383,6 +14935,7 @@
            failedRemoved: 'Not updated, and {version} could not be put back. Install it again from Plugins.',
            unknown: 'No answer from Harness; check Plugins to see which version is installed.',
            aboutVersion: 'Version {version}',
@@ -5424,7 +5642,7 @@
            aboutSource: 'Source code on GitHub',
          },
          zh: {
-@@ -12407,6 +14926,7 @@
+@@ -12407,6 +14960,7 @@
            failedRemoved: '没有更新，{version} 也没能装回。请到「插件」里重新安装。',
            unknown: 'Harness 没有回音，请到「插件」里看看装的是哪个版本。',
            aboutVersion: '版本 {version}',
@@ -5432,7 +5650,7 @@
            aboutSource: '在 GitHub 上查看源码',
          },
        };
-@@ -12931,6 +15451,8 @@
+@@ -12931,6 +15485,8 @@
        function About(props) {
          const style = props?.style ?? null;
          const size = typeof props?.size === 'number' ? props.size : 14;
@@ -5441,7 +5659,7 @@
          return h(
            'span',
            {
-@@ -12939,7 +15461,9 @@
+@@ -12939,7 +15495,9 @@
            },
            VERSION === ''
              ? null
@@ -5452,7 +5670,7 @@
            h(
              'a',
              {
-@@ -12959,6 +15483,8 @@
+@@ -12959,6 +15517,8 @@
  
        // --- joining ---------------------------------------------------------------------------------
  
@@ -5461,7 +5679,7 @@
        const api = { opens, opened, check, update, later, skip, close, shown, readStore, choose, outcomeOf, headline, local, handoff, About, version: VERSION, repo: REPO };
        if (typeof ctx.effect === 'function') {
          ctx.effect(() => {
-@@ -13034,7 +15560,10 @@
+@@ -13034,7 +15594,10 @@
        apply(ctx) {
          ctx.effect(() => ctx.locale.register(NS, DICTIONARY), 'bots: dictionaries');
          // This plugin's update reminder, checked when its own view opens (see the block above).
@@ -5473,7 +5691,7 @@
          About = updates.About;
          let bound = null;
          const tr = (key, params) => {
-@@ -13056,6 +15585,7 @@
+@@ -13056,6 +15619,7 @@
              return undefined;
            }
          };
@@ -5481,7 +5699,7 @@
          const openPanel = () => {
            try {
              const layout = service('layout');
-@@ -13176,6 +15706,31 @@
+@@ -13176,6 +15740,31 @@
            },
            /** Show a Harness conversation (a task's own one); false when it cannot. */
            openSession: (id) => openSession(id),

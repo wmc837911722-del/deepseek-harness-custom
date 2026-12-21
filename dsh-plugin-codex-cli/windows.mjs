@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { dirname, win32 } from 'node:path'
 import { linkSync, lstatSync, unlinkSync } from 'node:fs'
 import { open, readFile, stat } from 'node:fs/promises'
+import { npmCandidate } from './dist/windows-npm.mjs'
 import { codex, failure } from './core.mjs'
 
 const windows = (op, data) => codex('windows', { op, data })
@@ -48,7 +49,9 @@ export async function windowsCli(configured, {
   }
   for (const dir of prefixes) {
     const root = join(dir, 'node_modules/@openai/codex')
-    const entry = windows('npm', {manifest:await manifest(join(root,'package.json')), id:'codex',
+    const candidate = npmCandidate(await manifest(join(root,'package.json')), 'codex')
+    if (!candidate) continue
+    const entry = windows('npm', {manifest:candidate, id:'codex',
       package:'@openai/codex', entries:['bin/codex.js','bin/codex.exe']})
     if (!entry) continue
     const file = join(root,entry)

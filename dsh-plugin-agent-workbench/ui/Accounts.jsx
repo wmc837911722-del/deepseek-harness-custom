@@ -2,7 +2,6 @@ import React,{useEffect,useState,useRef} from 'react'
 import {ChevronDown,RefreshCw,Search,UsersRound,Plus,Copy,Check,Monitor,ArrowUpRight} from 'lucide-react'
 import {ProviderLogo} from './common.jsx'
 import {isConnected,statusFor} from './account-store.js'
-import './accounts.css'
 
 const section='agent-workbench.accounts'
 const labels={pending:'检测中',connected:'已连接',configured:'已配置',signedOut:'未登录',unknown:'待确认',

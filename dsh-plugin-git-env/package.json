@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-git-env",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "description": "Keep inherited Git configuration groups coherent in DeepSeek Harness subprocesses",
   "type": "module",
   "exports": {
@@ -23,8 +23,8 @@
     }
   },
   "scripts": {
-    "pretest": "python3 -B ../scripts/build_rust.py workbench",
-    "prepack": "python3 -B ../scripts/build_rust.py workbench",
+    "pretest": "python3 -B ../scripts/build_rust.py git-env",
+    "prepack": "python3 -B ../scripts/build_rust.py git-env",
     "test": "node --test test/policy.test.mjs && node test/verify-native.mjs ."
   }
 }

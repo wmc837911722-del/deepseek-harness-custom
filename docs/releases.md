@@ -4,11 +4,13 @@
 
 ## Mac 与 Windows 一键包
 
-[下载和操作说明](one-click.md)。Mac 包含下表六个插件，Windows 包含前五个。两端使用官方 Desktop 的插件管理器和内置运行时。安装前执行来源、架构、版本和文件校验。仅在安装、升级、修复或回滚时写本地插件配置。
+[下载和操作说明](one-click.md)。当前源码为 macOS 构建七个插件，为 Windows 构建六个。两端共用下表前五个插件和 CodingNS，侧栏仅用于 macOS。两端使用官方 Desktop 的插件管理器和内置运行时。安装前执行来源、架构、版本和文件校验。仅在安装、升级、修复或回滚时写本地插件配置。
 
 ## Rust 插件版本
 
-历史附件另列在下方。
+下表记录已发布的 v1.1.0。当前源码生成本地候选包，包含 Bots 1.1.3、IM 5.11.0+local.weixintickets.13、Codex CLI 0.5.4、工作台 1.10.5、Git 环境 0.2.2 和 Codingns4DSH 0.3.0-rc.3+local.harness.4。macOS 侧栏保持 0.1.4。
+
+插件在宿主进程中按需加载各自的 Rust/Wasm 内核。消息通道、会话、任务、模型和权限相关的新规则见各插件说明。此轮仍有部分上游业务在 JavaScript 中运行，例如第三方频道命令、工作流调度和 CodingNS 的各供应商会话编排。用打包后实际执行的路由核对迁移范围，不能仅依据包内存在 Wasm 文件判定全部完成。
 
 | 包 | 版本 | 核对重点 |
 | --- | --- | --- |
@@ -19,10 +21,11 @@
 | Git 环境 | 0.2.0 | 子进程与原生终端配置 |
 | macOS 侧栏 | 0.1.4 | 窗口拖动、交互元素、收起导航 |
 
-先按[根目录构建说明](../README.md#构建与安装)准备 Rust、工作台及 Go 依赖，安装 `jq`、Git 和 Bash，准备 IM 锁定的 npm 依赖与 Harness 安装所需的 pnpm 缓存。验收脚本使用临时 Desktop 配置安装候选包并逐文件核对。最后一个参数应是新目录。真实桌面操作、外部模型和实际消息渠道需要另行验证。
+先按[根目录构建说明](../README.md#构建与安装)准备 Rust、工作台及 Go 依赖，安装 `jq`、Git 和 Bash，准备 IM 锁定的 npm 依赖与 Harness 安装所需的 pnpm 缓存。验收脚本使用临时 Desktop 配置安装候选包并逐文件核对。输出路径应是新目录。使用固定版本的官方 Codingns4DSH npm 包作为第三份上游输入。真实桌面操作、外部模型和实际消息渠道需要另行验证。
 
 ```sh
-python3 scripts/verify_release.py /path/to/kadaliao-dsh-bots-0.21.0.tgz /path/to/im.7.tgz /path/to/output
+npm pack @jingyi0605/codingns4dsh@0.3.0-rc.3 --ignore-scripts
+python3 -B scripts/verify_release.py /path/to/kadaliao-dsh-bots-0.21.0.tgz /path/to/im.7.tgz /path/to/verified --codingns jingyi0605-codingns4dsh-0.3.0-rc.3.tgz
 ```
 
 从已通过组合验收的目录生成安装包并检查压缩包内容，使用下面两条命令。
@@ -34,7 +37,7 @@ python3 -B scripts/test_archives.py /path/to/output
 
 GitHub Actions 在 main 推送、PR 及版本标签上执行构建、插件回归与 Windows 官方 CLI 隔离安装。仅与 Bots VERSION 对应的 v 标签触发发布，两个平台检查通过后才上传附件。发布包不包含账号、个人配置、企业工单和会话记录。
 
-记录清单包含源码提交、工作树是否有改动、上游摘要、构建环境和归档摘要。正式保留的候选包应来自干净提交。Bots 的十一个基础补丁各对应一个上游文件，角色、任务交接、技能与主题的源码单独维护。工具注册及页面接口由对应测试覆盖。
+记录清单包含源码提交、工作树是否有改动、上游摘要、构建环境和归档摘要。正式保留的候选包应来自干净提交。Bots 的基础补丁各对应一个上游文件，角色、任务交接、技能与主题的源码单独维护。工具注册及页面接口由对应测试覆盖。
 
 切换前确认无运行中的任务，退出桌面端。切换时保留原始安装包、配置和投递账本。回退时用原始安装包恢复原版本。投递准备记录是增量表，旧版不消费它，不能用旧数据库覆盖新账本。新版只能恢复已经留下可验证关联的工单，不能推测历史工单的接收人。
 
@@ -105,3 +108,14 @@ macOS 上如果 `dsh` 尚未加入 PATH，可以使用官方客户端自带的 C
 ```
 
 插件沿用各自的包名及版本。已有同名插件直接用选中的发布包替换，原有 Bot 会话和本机设置继续沿用。公开 IM 安装包与早期本机 IM 包使用同一个版本号，下载后用 `SHA256SUMS` 确认归档来源。Codex CLI 登录和各渠道账号继续由本机配置管理。
+
+## 复测 Wasm 性能
+
+将可信的两套插件分别解包到两个独立目录，按 npm 包名保留子目录（含作用域）。用同一 Node 运行下列命令。脚本会加载两套本地适配器，输入为合成数据，无需提供真实配置、会话或模型。
+
+```sh
+node scripts/benchmark-wasm.mjs /path/to/baseline/node_modules /path/to/candidate/node_modules 9 > comparison.json
+node scripts/benchmark-wasm.mjs /path/to/baseline/node_modules /path/to/candidate/node_modules 9 --natural > natural.json
+```
+
+每轮交替先后顺序，每项使用新进程。短调用预热 100 次并对比结果摘要，再计时 1000 次。每项取多轮 p50 和 p95 的中位数。大请求场景在预热后投影一条 2 MiB ASCII 消息，1.25 秒后两端均调用 GC，再回放并核对内容。加上 `--natural` 后单独运行大请求，不显式触发 GC，观察相同等待时间后的实际占用。RSS 含 Node 与加载的模块，无法直接推算整个桌面应用的常驻内存或在线模型耗时。

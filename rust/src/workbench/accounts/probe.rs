@@ -29,6 +29,57 @@ fn connected(email: &V, plan: &V) -> V {
     }
     result
 }
+fn probe_error() -> V {
+    json!({"state":"error","detail":"未能读取本机登录状态，请检查 CLI 版本或稍后刷新"})
+}
+
+// Match just the pending request. Do not accept a response from a different
+// protocol, unsolicited notification or stale request.
+fn route_reply(a: &V) -> V {
+    if a["agent"] == "claude" {
+        let expected = a["seq"].to_string();
+        if a["kind"] != "control_response"
+            || !a["requestId"].is_string()
+            || strval(&a["requestId"]) != expected
+        {
+            return V::Null;
+        }
+        return json!(if a["subtype"] == "success" && a["controlResult"] == true {
+            "control"
+        } else {
+            "fail"
+        });
+    }
+    if truth(&a["method"]) || a["id"] != a["seq"] {
+        return V::Null;
+    }
+    json!(if a["error"] != true && a["result"] == true {
+        "result"
+    } else {
+        "fail"
+    })
+}
+
+fn auth_plan(a: &V) -> V {
+    let result = auth(a);
+    let mut plan = json!({"result":result});
+    if !truth(&a["usage"]) || result["state"] != "connected" {
+        return plan;
+    }
+    if a["agent"] == "codex" {
+        // The probe deadline starts before entering the queue. Leave room for
+        // pipe drain and process group/job cleanup even when quota times out.
+        let remaining = a["remaining"].as_f64().unwrap_or(0.0) - 1700.0;
+        if remaining >= 250.0 {
+            plan["quota"] =
+                json!({"method":"account/rateLimits/read","timeout":remaining.min(4300.0)});
+        }
+    } else if a["agent"] == "claude" {
+        plan["quota"] = json!({"method":"get_usage","params":{},"timeout":3400});
+    }
+    plan
+}
+
 fn auth(a: &V) -> V {
     let data = &a["auth"];
     if a["agent"] == "codex" {
@@ -50,7 +101,7 @@ fn auth(a: &V) -> V {
     } else if data["loggedIn"] == false && (a["code"] == 0 || a["code"] == 1) {
         json!({"state":"signedOut"})
     } else if a["code"] != 0 || data["loggedIn"] != true {
-        json!({"state":"error","detail":"未能读取本机登录状态，请检查 CLI 版本或稍后刷新"})
+        probe_error()
     } else {
         match strval(&data["authMethod"]) {
             "api_key" | "api_key_helper" | "third_party" | "oauth_token" => {
@@ -104,22 +155,20 @@ fn usage(a: &V) -> V {
         json!({"usage":rows})
     }
 }
+const VERSION_ENV: &[&str] = &[
+    "PATH",
+    "LANG",
+    "SystemRoot",
+    "WINDIR",
+    "ComSpec",
+    "PATHEXT",
+    "ProgramFiles",
+    "PROGRAMFILES(X86)",
+    "NoDefaultCurrentDirectoryInExePath",
+    "ELECTRON_RUN_AS_NODE",
+];
 fn version_env(a: &V) -> V {
-    let mut env = select(
-        &a["env"],
-        &[
-            "PATH",
-            "LANG",
-            "SystemRoot",
-            "WINDIR",
-            "ComSpec",
-            "PATHEXT",
-            "ProgramFiles",
-            "PROGRAMFILES(X86)",
-            "NoDefaultCurrentDirectoryInExePath",
-            "ELECTRON_RUN_AS_NODE",
-        ],
-    );
+    let mut env = select(&a["env"], VERSION_ENV);
     let dir = &a["dir"];
     for k in [
         "HOME",
@@ -158,15 +207,26 @@ fn version_env(a: &V) -> V {
 }
 pub(super) fn dispatch(op: &str, a: &V) -> Answer {
     Ok(match op {
-        "auth" => auth(a),
+        "auth" => auth_plan(a),
+        "probeReply" => route_reply(a),
+        "probeError" => probe_error(),
         "usage" => usage(a),
         "same" => json!(!truth(&a["email"]) || a["email"] == a["observed"]),
         "probe" => json!({
             "claude":{"env":{"CLAUDE_CODE_SAFE_MODE":"1","CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1","DISABLE_AUTOUPDATER":"1"},
-                "auth":["auth","status","--json"],
+                "auth":["auth","status","--json"],"authMs":3400,
+                "init":{"method":"initialize","params":{"hooks":null},"timeout":3500},
+                "settings":{"method":"get_settings","params":{},"timeout":1800},
                 "flags":["--safe-mode","--print","--input-format","stream-json","--output-format","stream-json","--verbose","--no-session-persistence","--strict-mcp-config","--tools",""]},
-            "codex":{"flags":["--no-daemon","app-server","--stdio"]}
+            "codex":{"flags":["--no-daemon","app-server","--stdio"],
+                "init":{"method":"initialize","params":{"clientInfo":{"name":"dsh_agent_workbench","version":"1.0.0"}},"timeout":5500},
+                "ready":{"method":"initialized","params":{}},
+                "auth":{"method":"account/read","params":{"refreshToken":false},"timeout":5000},
+                "config":{"method":"config/read","params":{"includeLayers":false},"timeout":2400},
+                "models":{"method":"model/list","timeout":3000}}
         }),
+        "versionPlan" => json!({"keys":VERSION_ENV,"flags":["--version"],
+            "failure":{"state":"error","detail":"无法确认 CLI 版本，请检查安装或稍后重试"}}),
         "versionEnv" => version_env(a),
         "version" => {
             let hint = match strval(&a["agent"]) {

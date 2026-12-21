@@ -10,20 +10,22 @@ function Reply({text}){
       v.startsWith('*') ? <strong key={j}>{v.slice(2,-2)}</strong> : <code key={j}>{v.slice(1,-1)}</code> : v)}</span>)
 }
 
-function Message({item,agent,notify}){
+// A PTY update or a streamed token refreshes the board. Reuse completed
+// messages even when the host sends a fresh JSON object for each item.
+const Message=React.memo(function Message({type,text,agentId,agentName,notify}){
   const [copied,setCopied]=useState(false)
-  if (item.type==='tool') return <details className="wb-tool"><summary><ChevronDown size={13}/>{item.text.split('\n')[0].slice(0,96)}</summary><pre>{item.text}</pre></details>
-  if (item.type!=='text') return <div className={'wb-post '+item.type}>{item.text}</div>
+  if (type==='tool') return <details className="wb-tool"><summary><ChevronDown size={13}/>{text.split('\n',1)[0].slice(0,96)}</summary><pre>{text}</pre></details>
+  if (type!=='text') return <div className={'wb-post '+type}>{text}</div>
   return <div className="wb-answer">
-    <header><Logo agent={agent.id} size={16}/>{agent.name}
+    <header><Logo agent={agentId} size={16}/>{agentName}
       <Btn title="复制回复" onClick={async()=>{
-        try {await navigator.clipboard.writeText(item.text);setCopied(true);setTimeout(()=>setCopied(false),1400)}
+        try {await navigator.clipboard.writeText(text);setCopied(true);setTimeout(()=>setCopied(false),1400)}
         catch {notify('无法复制，可以手动选择文本。')}
       }}>{copied?<Check size={14}/>:<Copy size={14}/>}</Btn>
     </header>
-    <div className="wb-post"><Reply text={item.text}/></div>
+    <div className="wb-post"><Reply text={text}/></div>
   </div>
-}
+})
 
 export function Chat({tab,project,agent,detail,act,drafts,notify,attach}) {
   const [draft,setDraft]=useState(drafts.current[tab.id]||'')
@@ -63,7 +65,7 @@ export function Chat({tab,project,agent,detail,act,drafts,notify,attach}) {
         <h3>开始与 {agent.name} 聊天</h3>
         <p>让它检查代码、解释输出或修改项目文件。</p>
       </div>}
-      {detail?.items?.map((item,i)=><Message key={i} item={item} agent={agent} notify={notify}/>)}
+      {detail?.items?.map(({type,text},i)=><Message key={i} type={type} text={text} agentId={agent.id} agentName={agent.name} notify={notify}/>)}
       {busy && !ask && <span className="wb-pulse">{tab.status==='cancelling'?'正在停止':'正在处理'}…</span>}
     </div>
     {ask && <div className="wb-ask">

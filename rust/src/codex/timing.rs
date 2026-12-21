@@ -3,93 +3,129 @@ use super::*;
 fn num(value: &Value) -> f64 {
     value.as_f64().unwrap_or_default()
 }
-fn ms(n: f64) -> Value {
-    json!(n.round() as i64)
-}
-fn close(state: &mut Value, at: f64) {
-    if let Some(start) = state["windowStart"].as_f64() {
-        let covered = (at.min(num(&state["windowEnd"])) - start).max(0.0);
-        state["covered"] = json!(num(&state["covered"]) + covered);
-        state["windowStart"] = Value::Null;
-    }
-}
-fn add(state: &mut Value, key: &str, n: u64) {
-    state[key] = json!(state[key].as_u64().unwrap_or_default().saturating_add(n));
+
+fn ms(n: f64) -> i64 {
+    n.round() as i64
 }
 
-fn event(s: &mut Value, at: f64, kind: &str, item_type: &str) {
-    if s["firstEventMs"].is_null() {
-        s["firstEventMs"] = ms(at - num(&s["start"]));
+// A turn is local to the caller. Keep the measurements in scalars while
+// inspecting a batch; only retries and full batches need to return state.
+#[derive(Default)]
+struct Timing {
+    start: f64,
+    first_event: Option<i64>,
+    first_model: Option<i64>,
+    window: Option<f64>,
+    end: f64,
+    covered: f64,
+    announced: u64,
+    retries_429: u64,
+    retries_503: u64,
+}
+
+impl Timing {
+    fn load(start: &Value, s: &Value) -> Self {
+        if !s.is_object() {
+            return Self {
+                start: num(start),
+                ..Self::default()
+            };
+        }
+        Self {
+            start: num(&s["start"]),
+            first_event: s["firstEventMs"].as_i64(),
+            first_model: s["firstModelItemMs"].as_i64(),
+            window: s["windowStart"].as_f64(),
+            end: num(&s["windowEnd"]),
+            covered: num(&s["covered"]),
+            announced: s["announced"].as_u64().unwrap_or_default(),
+            retries_429: s["retries429"].as_u64().unwrap_or_default(),
+            retries_503: s["retries503"].as_u64().unwrap_or_default(),
+        }
     }
-    let item = kind.starts_with("item.") || kind.starts_with("item/");
-    if item
-        && s["firstModelItemMs"].is_null()
-        && (matches!(item_type, "agent_message" | "agentMessage" | "reasoning")
-            || kind.starts_with("item/agentMessage/")
-            || kind.starts_with("item/reasoning/"))
-    {
-        s["firstModelItemMs"] = ms(at - num(&s["start"]));
+
+    fn close(&mut self, at: f64) {
+        if let Some(start) = self.window.take() {
+            self.covered += (at.min(self.end) - start).max(0.0);
+        }
     }
-    if item || matches!(kind, "turn.completed" | "turn.failed" | "turn/completed") {
-        close(s, at);
+
+    fn event(&mut self, at: f64, kind: &str, item_type: &str) {
+        if self.first_event.is_none() {
+            self.first_event = Some(ms(at - self.start));
+        }
+        let item = kind.starts_with("item.") || kind.starts_with("item/");
+        if item
+            && self.first_model.is_none()
+            && (matches!(item_type, "agent_message" | "agentMessage" | "reasoning")
+                || kind.starts_with("item/agentMessage/")
+                || kind.starts_with("item/reasoning/"))
+        {
+            self.first_model = Some(ms(at - self.start));
+        }
+        if item || matches!(kind, "turn.completed" | "turn.failed" | "turn/completed") {
+            self.close(at);
+        }
+    }
+
+    fn retry(&mut self, at: f64, status: &Value, wait_ms: &Value) {
+        self.close(at);
+        self.window = Some(at);
+        self.end = at + num(wait_ms);
+        self.announced = self
+            .announced
+            .saturating_add(count(wait_ms).unwrap_or_default());
+        match count(status) {
+            Some(429) => self.retries_429 = self.retries_429.saturating_add(1),
+            Some(503) => self.retries_503 = self.retries_503.saturating_add(1),
+            _ => (),
+        }
     }
 }
 
+// Private wire format shared with timing.mjs. A dense array avoids building a
+// JSON map for each request and final row. State is returned only on a flush.
 pub(super) fn advance(a: &Value) -> Value {
-    let at = num(&a["at"]);
-    let mut s = if a["state"].is_object() {
-        a["state"].clone()
-    } else {
-        json!({"start":a["start"],"announced":0,"covered":0,"retries429":0,"retries503":0})
+    let [op, start, state, batch, args @ ..] = array(a) else {
+        return Value::Null;
     };
-    // The host captures timestamps immediately and sends at most 64 bounded
-    // event labels. Once the first model item and all open windows are known,
-    // later events affect only the host counters until the next retry.
-    for row in array(&a["batch"]) {
-        event(&mut s, num(&row[0]), text(&row[1]), text(&row[2]));
-        if !s["firstModelItemMs"].is_null() && s["windowStart"].is_null() {
+    let mut s = Timing::load(start, state);
+    for row in array(batch) {
+        s.event(num(&row[0]), text(&row[1]), text(&row[2]));
+        if s.first_model.is_some() && s.window.is_none() {
             break;
         }
     }
-    match text(&a["op"]) {
-        "batch" => {}
-        "retry" => {
-            close(&mut s, at);
-            s["windowStart"] = json!(at);
-            s["windowEnd"] = json!(at + num(&a["waitMs"]));
-            add(&mut s, "announced", count(&a["waitMs"]).unwrap_or_default());
-            match count(&a["status"]) {
-                Some(429) => add(&mut s, "retries429", 1),
-                Some(503) => add(&mut s, "retries503", 1),
-                _ => (),
-            }
-        }
-        "finish" => {
-            close(&mut s, at);
-            let elapsed = ms(at - num(&s["start"]));
-            let mut row = json!({"outcome":a["outcome"],"elapsedMs":elapsed,"events":a["events"],"reconnectNotices":a["reconnects"],
-                "observed429Retries":s["retries429"],"observed503Retries":s["retries503"],"announcedRetryMs":s["announced"],
-                "observedRetryWindowMs":ms(num(&s["covered"]))});
-            for key in ["firstEventMs", "firstModelItemMs"] {
-                if let Some(value) = s.get(key) {
-                    row[key] = value.clone();
-                }
-            }
-            let usage = &a["usage"];
-            if let (Some(input), Some(output)) = (
-                count(&usage["input_tokens"]),
-                count(&usage["output_tokens"]),
-            ) {
-                row["totalInputTokens"] = json!(input);
-                row["outputTokens"] = json!(output);
-                if let Some(cached) = count(&usage["cached_input_tokens"]).filter(|n| *n <= input) {
-                    row["cachedInputTokens"] = json!(cached);
-                }
-            }
-            return row;
+    match (text(op), args) {
+        ("batch", []) => {}
+        ("retry", [at, status, wait_ms]) => s.retry(num(at), status, wait_ms),
+        ("finish", [at, outcome, events, reconnects, usage]) => {
+            s.close(num(at));
+            let tokens = count(&usage["input_tokens"])
+                .zip(count(&usage["output_tokens"]))
+                .map(|(input, output)| {
+                    let cached = count(&usage["cached_input_tokens"]).filter(|n| *n <= input);
+                    (input, output, cached)
+                });
+            return json!([
+                outcome,
+                ms(num(at) - s.start),
+                events,
+                reconnects,
+                s.retries_429,
+                s.retries_503,
+                s.announced,
+                ms(s.covered),
+                s.first_event,
+                s.first_model,
+                tokens
+            ]);
         }
         _ => return Value::Null,
     }
-    s["track"] = json!(s["firstModelItemMs"].is_null() || !s["windowStart"].is_null());
-    s
+    json!({"start":s.start, "covered":s.covered, "announced":s.announced,
+        "retries429":s.retries_429, "retries503":s.retries_503,
+        "firstEventMs":s.first_event,"firstModelItemMs":s.first_model,
+        "windowStart":s.window, "windowEnd":s.end,
+        "track":s.first_model.is_none() || s.window.is_some()})
 }

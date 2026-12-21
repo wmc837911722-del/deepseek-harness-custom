@@ -189,3 +189,48 @@ test('bounded timing batches retain the earliest model item and flush repeated l
   assert.equal(result.observedRetryWindowMs,1)
   assert.equal(result.announcedRetryMs,60)
 })
+
+test('timing snapshots isolate turns and distinguish absent, zero and invalid token counts', () => {
+  let now = 20
+  const first = turnTimer(20, () => now)
+  const second = turnTimer(20, () => now)
+  const usage = { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 }
+  first.event('item/agentMessage/delta')
+  first.retry({ status: 429, waitMs: 12 })
+  now = 22
+  const snapshot = first.finish('cancelled', 1, 0, usage)
+  assert.equal(snapshot.firstEventMs, 0)
+  assert.equal(snapshot.firstModelItemMs, 0)
+  assert.equal(snapshot.observedRetryWindowMs, 2)
+  assert.equal(snapshot.cachedInputTokens, 0)
+  snapshot.firstEventMs = 99
+  usage.cached_input_tokens = 1
+  const idle = second.finish('failed', 0, 0, usage)
+  assert.equal(idle.firstEventMs, undefined)
+  assert.equal(idle.firstModelItemMs, undefined)
+  assert.equal(idle.observed429Retries, 0)
+  assert.equal(idle.totalInputTokens, 0)
+  assert.ok(!Object.hasOwn(idle, 'cachedInputTokens'))
+  now = 24
+  first.event('item/agentMessage/delta')
+  usage.output_tokens = -1
+  now = 30
+  const next = first.finish('completed', 2, 1, usage)
+  assert.equal(next.firstEventMs, 0)
+  assert.equal(next.observedRetryWindowMs, 4)
+  assert.equal(next.reconnectNotices, 1)
+  assert.ok(!Object.hasOwn(next, 'totalInputTokens'))
+  assert.ok(!Object.hasOwn(next, 'outputTokens'))
+})
+
+test('distinct event labels cross the batch boundary without losing first timestamps', () => {
+  let now = 0
+  const timer = turnTimer(0, () => ++now)
+  for (let i = 0; i < 130; i++) timer.event('进度' + i + '中'.repeat(90))
+  timer.event('item/reasoning/delta')
+  const result = timer.finish('completed', timer.events, timer.reconnects)
+  assert.equal(result.firstEventMs, 1)
+  assert.equal(result.firstModelItemMs, 131)
+  assert.equal(result.elapsedMs, 132)
+  assert.equal(result.events, 131)
+})

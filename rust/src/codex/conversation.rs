@@ -25,36 +25,49 @@ pub(super) fn directory(tools: &Value, messages: &Value, bot: bool) -> Value {
     if original < 24_000 {
         return Value::Null;
     }
-    let mut preferred: HashSet<_> = [
-        "skill",
-        "read",
-        "read_image",
-        "glob",
-        "grep",
-        "bash",
-        "edit",
-        "write",
-        "bot_send_message",
-        "bot_reply",
-        "bot_recall",
-        "bot_ticket",
-    ]
-    .into_iter()
-    .collect();
-    let extensions: Vec<_> = array(tools)
+    // Retain flags only for the current catalog, even for a long pasted
+    // request with thousands of distinct words or a long tool-call history.
+    let tools = array(tools);
+    let few_extensions = tools
         .iter()
-        .map(|t| text(&t[0]))
-        .filter(|n| n.starts_with("mcp__"))
-        .collect();
-    if extensions.len() <= 4 {
-        preferred.extend(extensions);
+        .filter(|t| text(&t[0]).starts_with("mcp__"))
+        .take(5)
+        .count()
+        <= 4;
+    let mut preferred = HashMap::with_capacity(tools.len());
+    for tool in tools {
+        let name = text(&tool[0]);
+        let builtin = matches!(
+            name,
+            "skill"
+                | "read"
+                | "read_image"
+                | "glob"
+                | "grep"
+                | "bash"
+                | "edit"
+                | "write"
+                | "bot_send_message"
+                | "bot_reply"
+                | "bot_recall"
+                | "bot_ticket"
+        );
+        preferred.insert(
+            name,
+            builtin || (few_extensions && name.starts_with("mcp__")),
+        );
     }
+    let mut select = |name: &str| {
+        if let Some(active) = preferred.get_mut(name) {
+            *active = true;
+        }
+    };
     for msg in array(messages).iter().filter(|m| m["role"] == "assistant") {
         for block in array(&msg["content"])
             .iter()
             .filter(|b| b["type"] == "tool-call")
         {
-            preferred.insert(text(&block["name"]));
+            select(text(&block["name"]));
         }
     }
     if let Some(request) = array(messages).iter().rev().find(|m| {
@@ -66,39 +79,47 @@ pub(super) fn directory(tools: &Value, messages: &Value, bot: bool) -> Value {
             .iter()
             .filter(|b| b["type"] == "text")
         {
-            preferred.extend(
-                text(&block["text"])
-                    .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.')),
-            );
+            for word in text(&block["text"])
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+            {
+                select(word);
+            }
         }
     }
-    let (mut full, mut directory) = (Vec::new(), Vec::new());
+    // Descriptions already exist in the host's exact per-step descriptor
+    // snapshot. Only send the selected indices and any UTF-16 cut positions.
+    let mut full = Vec::new();
+    let mut cuts = serde_json::Map::new();
     let mut reduced = 3u64; // outer brackets and comma
-    for (index, tool) in array(tools).iter().enumerate() {
+    for (index, tool) in tools.iter().enumerate() {
         let name = text(&tool[0]);
-        if preferred.contains(name) {
+        if preferred[name] {
             full.push(index);
             reduced += count(&tool[2]).unwrap_or_default() + 1;
             continue;
         }
         let description = text(&tool[1]);
-        let mut summary: String = description.chars().take(240).collect();
-        if summary.len() < description.len() {
-            summary.push('…');
-        }
+        let summary_len = if let Some((end, _)) = description.char_indices().nth(240) {
+            let prefix = &description[..end];
+            cuts.insert(
+                index.to_string(),
+                Value::from(prefix.encode_utf16().count()),
+            );
+            quoted_len(prefix) + 1 // trailing ellipsis
+        } else {
+            quoted_len(description)
+        };
         // Serialized {"name":...,"description":...} plus array separator.
-        reduced += r#"{"name":,"description":}"#.len() as u64
-            + quoted_len(name)
-            + quoted_len(&summary)
-            + 1;
-        directory.push(json!([index, summary]));
+        reduced += r#"{"name":,"description":}"#.len() as u64 + quoted_len(name) + summary_len + 1;
     }
     reduced += if full.is_empty() { 2 } else { 1 };
-    reduced += if directory.is_empty() { 2 } else { 1 };
+    reduced += if full.len() == tools.len() { 2 } else { 1 };
     if reduced * 4 > original * 3 {
         return Value::Null;
     }
-    json!({"full":full,"directory":directory})
+    let mut plan = json!({"full":full});
+    plan["cuts"] = Value::Object(cuts);
+    plan
 }
 
 pub(super) fn task_input(msg: &Value, retry: bool) -> bool {
@@ -150,7 +171,7 @@ fn loaded(m: &Value) -> Option<&str> {
                 .all(|b| b["type"] == "text" && b["text"].is_string())
     })
 }
-fn gestures(messages: &[Value]) -> HashSet<&str> {
+fn gestures(messages: &[Value]) -> HashSet<String> {
     let mut names = HashSet::new();
     for m in messages.iter().rev() {
         if matches!(text(&m["role"]), "assistant" | "tool") {
@@ -170,7 +191,7 @@ fn gestures(messages: &[Value]) -> HashSet<&str> {
                             .bytes()
                             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
                 }) {
-                    names.insert(name);
+                    names.insert(name.to_owned());
                 }
             }
         }
@@ -199,12 +220,23 @@ pub(super) fn evidence(a: &Value) -> Value {
     json!({"role":"user","source":{"kind":"skill-invocation","form":"instructions","name":name}})
 }
 
-pub(super) fn project(a: &Value) -> Output {
+// Take only the allowlisted fields. A large tool argument or text block need
+// not coexist with a second, identical copy in the projected conversation.
+fn take_fields(mut block: Value, keys: &[&str]) -> Value {
+    Value::Object(
+        keys.iter()
+            .filter_map(|key| block.get_mut(*key).map(|v| ((*key).into(), v.take())))
+            .collect(),
+    )
+}
+
+pub(super) fn project(mut a: Value) -> Output {
     let mut instructions = vec![include_str!("bridge.txt").trim_end().to_owned()];
     if truthy(&a["system"]) {
         instructions.push(text(&a["system"]).into());
     }
-    let messages = array(&a["messages"]);
+    let mut history = a.get_mut("messages").map(Value::take).unwrap_or_default();
+    let messages = array(&history);
     let bot = a["skills"].is_array();
     let skills: HashSet<_> = array(&a["skills"]).iter().map(text).collect();
     let replace = messages.iter().rposition(catalog).filter(|&index| {
@@ -219,16 +251,22 @@ pub(super) fn project(a: &Value) -> Output {
         .filter(|_| bot)
         .map(|i| gestures(&messages[..=i]))
         .unwrap_or_default();
+    // Directory selection uses the unfiltered input, before moving any blocks.
+    let catalog_plan = directory(&a["descriptors"], &history, bot);
     let vision = array(&a["modalities"]).iter().any(|i| i == "image");
     let (mut conversation, mut developers, mut images) = (Vec::new(), Vec::new(), Vec::new());
     let mut indices = HashMap::new();
     let mut active = false;
-    for (index, msg) in messages.iter().enumerate() {
+    let messages = history
+        .as_array_mut()
+        .map(Vec::as_mut_slice)
+        .unwrap_or_default();
+    for (index, msg) in messages.iter_mut().enumerate() {
         if replace.is_some_and(|latest| index < latest) && catalog(msg) {
             continue;
         }
-        let skill = loaded(msg);
-        if let Some(name) = skill {
+        let skill = loaded(msg).map(str::to_owned);
+        if let Some(name) = skill.as_deref() {
             if task.is_some_and(|start| index < start)
                 || (bot && !skills.contains(name) && !explicit.contains(name))
             {
@@ -236,9 +274,14 @@ pub(super) fn project(a: &Value) -> Output {
             }
             active = true;
         }
+        let content = msg
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
         let role = text(&msg["role"]);
         let mut blocks = Vec::new();
-        for (position, block) in array(&msg["content"]).iter().enumerate() {
+        for (position, block) in content.into_iter().enumerate() {
             let kind = text(&block["type"]);
             if kind == "reasoning" {
                 continue;
@@ -254,8 +297,8 @@ pub(super) fn project(a: &Value) -> Output {
                 continue;
             }
             let clean = match kind {
-                "text" => pick(block, &["type", "text"]),
-                "tool-call" => pick(block, &["type", "id", "name", "arguments"]),
+                "text" => take_fields(block, &["type", "text"]),
+                "tool-call" => take_fields(block, &["type", "id", "name", "arguments"]),
                 "image" if matches!(role, "user" | "tool") => {
                     let reference = &block["attachment"];
                     let id = text(&reference["attachmentId"]);
@@ -280,7 +323,7 @@ pub(super) fn project(a: &Value) -> Output {
                                 "The selected Codex CLI model does not declare image input.",
                             ));
                         }
-                        let image = indices.entry(id).or_insert_with(|| {
+                        let image = indices.entry(id.to_owned()).or_insert_with(|| {
                             images.push(json!({"ref":reference,"index":images.len()+1}));
                             images.len()
                         });
@@ -300,14 +343,16 @@ pub(super) fn project(a: &Value) -> Output {
             continue;
         }
         if role == "developer" || skill.is_some() {
-            let mut developer = json!({"position":conversation.len(),"content":blocks});
+            let mut developer = json!({"position":conversation.len()});
+            developer["content"] = Value::Array(blocks);
             if let Some(name) = skill {
                 developer["skill"] = json!(name);
             }
             conversation.push(json!({"role":"developer","instructionIndex":developers.len()}));
             developers.push(developer);
         } else {
-            let mut item = json!({"role":role,"content":blocks});
+            let mut item = json!({"role":role});
+            item["content"] = Value::Array(blocks);
             if role == "tool" {
                 if let Some(id) = msg.get("toolCallId") {
                     item["toolCallId"] = id.clone();
@@ -337,26 +382,17 @@ pub(super) fn project(a: &Value) -> Output {
     if bot {
         instructions.push("For independent read-only lookups whose inputs, scope and permissions are already known, request them together in one toolCalls array. If any lookup depends on another result or an approval, wait for that result first.".into());
     }
-    let catalog = directory(tools, &a["messages"], bot);
-    let names = array(tools).iter().map(|t| &t[0]).collect::<Vec<_>>();
-    let mut output = json!({"images":images,"names":names});
+    let catalog = catalog_plan;
+    let mut output = json!({"input":{}});
+    output["images"] = Value::Array(images);
+    output["input"]["conversation"] = Value::Array(conversation);
     if catalog.is_null() {
-        output["input"] = json!({"conversation":conversation});
         output["mode"] = json!("full");
     } else {
         instructions.insert(0,"When toolDirectory is present, its entries are also available. To get a listed tool’s full definition, request its name with {} in toolCalls. That draft is only a lookup. Harness executes none of its calls. For a tool already in tools, supply its actual arguments directly. When lookedUpTools is present, the tools array now contains the full definitions requested by the previous draft. Decide all calls for the original step from the full definitions.".into());
-        let directory = array(&catalog["directory"])
-            .iter()
-            .map(|pair| {
-                let index = count(&pair[0]).unwrap_or_default() as usize;
-                json!({"name":tools[index][0],"description":pair[1]})
-            })
-            .collect::<Vec<_>>();
-        output["input"] = json!({"toolDirectory":directory,"conversation":conversation});
         output["mode"] = json!("directory");
-        output["full"] = catalog["full"].clone();
-        output["deferred"] = json!(directory.iter().map(|d| &d["name"]).collect::<Vec<_>>());
+        output["catalog"] = catalog;
     }
-    output["instructions"] = json!(instructions.join("\n\n"));
+    output["instructions"] = Value::String(instructions.join("\n\n"));
     Ok(output)
 }

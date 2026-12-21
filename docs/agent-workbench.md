@@ -127,7 +127,7 @@ Codex 读取项目配置与可见模型，Claude Code 以安全模式查询用�
 
 ### Codingns4DSH 在新会话中复用原生入口（1.9.2）
 
-此安装使用 [Codingns4DSH 0.3.0-rc.3](https://github.com/jingyi0605/Codingns4DSH/tree/796c59ea257515673cb92adca0af287bbe5c9af6) 的本地适配版。工作台的 scripts/codingns-package.py 校验 npm 包 SHA-512，仅适配浏览器组件并标注本地版本，保留上游许可证、宿主、驱动和 RPC。重建时向脚本传入原版 tgz 和输出 tgz 两个路径。升级前需重新核对入口与能力声明。
+此安装使用 [Codingns4DSH 0.3.0-rc.3](https://github.com/jingyi0605/Codingns4DSH/tree/796c59ea257515673cb92adca0af287bbe5c9af6) 的本地适配版。当前候选版通过 [dsh-codingns/build.py](../dsh-codingns/build.py) 校验 npm 包的 SHA-512，保留工作台选择器和原生宿主接口。旧会话绑定、原生模型选择、授权及投递规则由 Rust 处理，详见 [CodingNS 说明](../dsh-codingns)。
 
 - 新建本机会话时，工作台在「标准模式」右侧提供唯一的选择菜单，复用当前会话的 Codingns4DSH 选择和保存操作。输入框里保留当前助手标记，原生 DeepSeek 模型与外部模型按会话互斥。会话提交、审批、附件及回复由 Harness 和 Codingns4DSH 处理。选择器不新建工作台标签或另发请求到旧聊天引擎。
 - 可选外部助手取本机已连接的系统默认账号与上游已启用、可用适配器的交集。账户页和左下角按插件的本机完整目录显示图标和状态，包含未安装及未启用项。目录项数量随插件增减，不将 DeepSeek 计入外部助手。现有六种助手保留对应产品的图标，其他项使用插件的适配器图标。单独配置的工作台账号继续通过工作区右键入口使用，以免误用系统登录。右下角模型、思考级别和服务档位由上游目录控制。速度档位统一在模型菜单中选择，模型名称旁不再显示独立闪电按钮。

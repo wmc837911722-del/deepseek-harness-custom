@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { Accounts } from '../engines/accounts.mjs'
 import { probePrimary } from '../engines/account-primary.mjs'
 import { runAccountCommand } from '../engines/account-command.mjs'
 
@@ -46,6 +47,7 @@ else if (AGENT==='claude' && argv[0]==='auth') {
       if(m.method==='initialized') return
       if(m.method==='account/read') {
         assert.deepEqual(m.params,{refreshToken:false})
+        if(s==='slow') return setTimeout(()=>ok({account:{type:'chatgpt',email,planType:'pro',secret}}),2300)
         if(s==='unknown') return ok({})
         if(s==='key') return ok({account:{type:'apiKey', key:secret}})
         if(s==='out'||s==='custom') return ok({account:null,requiresOpenaiAuth:s==='out'})
@@ -72,6 +74,26 @@ else if (AGENT==='claude' && argv[0]==='auth') {
 const cli = (id, scenario) => ({ id, command:process.execPath, args:['-e',fake,'--'],
   env:{ AGENT:id, SCENARIO:scenario, [id==='claude'?'CLAUDE_CONFIG_DIR':'CODEX_HOME']:'isolated' } })
 const probe = (id, scenario='ok', usage=true, signal) => probePrimary(cli(id, scenario), { cwd, signal, usage })
+
+test('slow local Codex account reads remain connected without a second request or login', async () => {
+  const result = await probe('codex','slow',false)
+  assert.deepEqual(result, { state:'connected', identity:'p***@example.org', plan:'pro' })
+})
+
+test('queued checks skip optional usage when little time remains for draining', async t => {
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const accounts = new Accounts(cwd)
+  const wait = Promise.withResolvers()
+  const prior = accounts.serialize('codex/system', () => wait.promise)
+  const pending = accounts.probe({...cli('codex','ok'),chat:true},'system',{usage:true})
+  now = 10200
+  wait.resolve()
+  await prior
+  const {state,usage} = await pending
+  assert.equal(state,'connected')
+  assert.equal(usage,undefined)
+})
 
 test('Codex reads account and quotas without starting a thread, preserving zero and fractional usage', async () => {
   const result = await probe('codex')

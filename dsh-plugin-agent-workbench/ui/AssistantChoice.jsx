@@ -1,3 +1,4 @@
+import policy from './renderer-policy.js'
 import React, {useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react'
 import {ChevronDown} from 'lucide-react'
 import {isConnected,statusFor} from './account-store.js'
@@ -16,7 +17,7 @@ function matchesChip(button,title){
 }
 
 
-const frozen=state=>['sending','submitting','adjudicating'].includes(state.phase)
+const frozen=state=>policy.input.busy.includes(state.phase)
 
 // One submit function serves Enter and the send button. Only a retained,
 // local blank session owns a route; history and Bots keep their own input.
@@ -54,8 +55,8 @@ export function createChoice({accounts,Menu,rpc,resolve,showSessions,blocked,nav
       }
       const draft=input.state.getSnapshot()
       if(frozen(draft))return
-      if(draft.attachmentIds.length)return notice('当前 CLI 暂不支持直接发送附件，请使用 @ 引用工作区文件。')
-      if(draft.phase!=='plain'||draft.draft.trimStart().startsWith('/')){
+      if(draft.attachmentIds.length>policy.input.maxAttachments)return notice('当前 CLI 暂不支持直接发送附件，请使用 @ 引用工作区文件。')
+      if(draft.phase!==policy.input.allowed||draft.draft.trimStart().startsWith(policy.input.commandPrefix)){
         return notice('请切回 DeepSeek 使用原生命令。')
       }
       if(!draft.draft.trim())return
@@ -94,13 +95,13 @@ export function createChoice({accounts,Menu,rpc,resolve,showSessions,blocked,nav
           permission()!==access||binding.session.getSnapshot().blank!==true){
         throw new Error('助手连接、工作区或权限已更改，请重新确认。')
       }
-      if(latest.phase!=='plain'||latest.draftRev!==draft.draftRev||latest.draft!==draft.draft||latest.attachmentIds.length){
+      if(latest.phase!==policy.input.allowed||latest.draftRev!==draft.draftRev||latest.draft!==draft.draft||latest.attachmentIds.length>policy.input.maxAttachments){
         throw new Error('草稿已更新，请重新发送。')
       }
     }
     check()
-    if(access==='read-only'&&agent.id!=='codex')throw new Error('此助手无法确认只读限制，已保留草稿。')
-    if(!['workspace-write','danger-full-access','auto','read-only'].includes(access)){
+    if(access===policy.input.readOnly&&!policy.input.readOnlyAgents.includes(agent.id))throw new Error('此助手无法确认只读限制，已保留草稿。')
+    if(!policy.input.access.includes(access)){
       throw new Error('无法确认该访问模式下的 CLI 权限，已保留草稿。')
     }
     const selection=route.models.read()
@@ -110,21 +111,20 @@ export function createChoice({accounts,Menu,rpc,resolve,showSessions,blocked,nav
       const projectId=await rpc('addProject',{path:workspace.path})
       check()
       const id=await rpc('open',{projectId,agent:agent.id,profile:agent.active,viaSession:agent.viaSession,
-        mode:'chat',...selection,fromPicker:true,prepare:true,readOnly:access==='read-only'})
+        mode:'chat',...selection,fromPicker:true,prepare:true,readOnly:access===policy.input.readOnly})
       check()
       await rpc('send',{id,text:draft.draft})
       selections.delete(key)
       const after=input.state.getSnapshot()
       if(service('sessions')?.binding(sessionId)===binding&&after.draftRev===draft.draftRev&&
-          after.phase==='plain'&&after.draft===draft.draft&&!after.attachmentIds.length)input.setDraft('')
+          after.phase===policy.input.allowed&&after.draft===draft.draft&&!after.attachmentIds.length)input.setDraft('')
       if(matches(route))showSessions({id,projectId})
     }finally{
       sending.delete(sessionId)
       if(read(sessionId)?.models===route.models)publish(sessionId,{...route,busy:false})
     }
   }
-  function LocalChoice({sessionId,useWorkspaces,useSessionRetainInfo}){
-    const here=useSessionRetainInfo(info=>(info?.retainedBy.mainView??0)>0)
+  function LocalChoice({sessionId,useWorkspaces}){
     const workspace=useWorkspaces(s=>s.phase==='ready'?s.items.find(w=>w.sessionIds?.includes(sessionId)):undefined)
     const route=useSyncExternalStore(subscribe,()=>read(sessionId))
     const [open,toggle]=useState(false)
@@ -136,8 +136,8 @@ export function createChoice({accounts,Menu,rpc,resolve,showSessions,blocked,nav
     useLayoutEffect(()=>{
       initialNavigation.current=navigation()
       toggle(false)
-      if(here&&local)return bind(sessionId,anchor.current)
-    },[here,local,sessionId,workspace?.workspaceId,workspace?.path])
+      if(local)return bind(sessionId,anchor.current)
+    },[local,sessionId,workspace?.workspaceId,workspace?.path])
     useLayoutEffect(()=>{
       const agent=route?.agent
       if(!agent||route.busy||read(sessionId)!==route||data.loading||accounts.valid(agent)||accounts.checking(agent))return
@@ -149,7 +149,6 @@ export function createChoice({accounts,Menu,rpc,resolve,showSessions,blocked,nav
       publish(sessionId,{sessionId,input,button,binding,submit,confirm})
       if(confirm)input.notify('error','助手连接或账户已更改，草稿已保留。请重新选择助手。')
     },[route,data,sessionId])
-    if(!here)return null
     function ready(){
       const token=navigation()
       if(token&&token!==initialNavigation.current&&!token.aborted)return false

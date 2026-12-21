@@ -58,7 +58,13 @@ def build(upstream, output, node_modules=None):
         with tarfile.open(upstream) as archive:
             archive.extractall(work, filter="data")
         package = work / "package"
-        patches = ((PATCH,) if digest == UPSTREAM_SHA256 else ()) + (APPROVAL_PATCH, MOBILE_INBOUND_PATCH, "mobile-stream.patch")
+        patches = ((PATCH,) if digest == UPSTREAM_SHA256 else ()) + (
+            APPROVAL_PATCH,
+            MOBILE_INBOUND_PATCH,
+            "mobile-stream.patch",
+            "lazy-host.patch",
+            "channel-policy.patch",
+        )
         for patch in patches:
             subprocess.run(["patch", "--batch", "-F", "0", "-p1", "-i", str(SOURCE / patch)], cwd=package, check=True)
         stage_engine(package)

@@ -1,0 +1,228 @@
+--- a/plugin-src/host/build.mjs
++++ b/plugin-src/host/build.mjs
+@@ -33,7 +33,11 @@
+   mainFields: ['module', 'main'],
+   external,
+   plugins: [larkSdkHandshakePatch],
+-  outfile: outputPath,
++  // Keep every chunk beside index.js for relative Wasm and resource URLs.
++  // The SDK remains bundled locally with the same WebSocket handshake patch.
++  outdir: dirname(outputPath),
++  splitting: true,
++  chunkNames: 'im-[name]-[hash]',
+   banner: {
+     js: [
+       "import { createRequire as __dshCreateRequire } from 'node:module';",
+--- a/plugin-src/host/channels/feishu/production.mjs
++++ b/plugin-src/host/channels/feishu/production.mjs
+@@ -4,7 +4,6 @@
+ import { homedir } from 'node:os';
+ import { join, resolve } from 'node:path';
+ import { unlink } from 'node:fs/promises';
+-import * as Lark from '@larksuiteoapi/node-sdk';
+ import HttpsProxyAgent from 'https-proxy-agent';
+ import { createConnectionSupervisor } from './connection-supervisor.mjs';
+ import { createHarnessCommandExecutor } from '../../harness-command-executor.mjs';
+@@ -106,16 +105,17 @@
+   if (!ctx?.credentials) throw new TypeError('dsh-feishu requires ctx.credentials');
+   const connection = harnessConnection(ctx, config, { competitiveApprovals: true });
+ 
+-  const lark = internals.lark ?? Lark;
++  // Register RPCs immediately, load the SDK on verification, login or runtime creation.
++  const sdk = async () => internals.lark ?? import('@larksuiteoapi/node-sdk');
+   const Controller = internals.Controller ?? MultiBotDshFeishuController;
+   const ConfigStore = internals.ConfigStore ?? PluginConfigStore;
+   const SessionStateStore = internals.StateStore ?? StateStore;
+   const Harness = internals.HarnessClient ?? HarnessClient;
+   const Runtime = internals.FeishuRuntime ?? FeishuRuntime;
+   const verify = internals.verifyFeishuApp ?? verifyFeishuApp;
+-  const verifyApp = (options) => verify({
++  const verifyApp = async (options) => verify({
+     ...options,
+-    httpInstance: lark.defaultHttpInstance,
++    httpInstance: (await sdk()).defaultHttpInstance,
+   });
+   const createSupervisor = internals.createConnectionSupervisor ?? createConnectionSupervisor;
+   const logger = typeof ctx.logger === 'function'
+@@ -241,7 +241,7 @@
+   const modelCatalog = (options) => listModelCatalog(harness, options);
+   const coreController = new Controller({
+     logger,
+-    registerApp: (options) => lark.registerApp(options),
++    registerApp: async (options) => (await sdk()).registerApp(options),
+     verifyApp,
+     credentials: ctx.credentials,
+     configStore: observedConfigStore,
+@@ -267,7 +267,7 @@
+         }
+       }
+       return new Runtime({
+-        lark,
++        lark: await sdk(),
+         consumerMode: botConfig.consumerMode,
+         acceptExternal,
+         botId: id,
+--- a/src/channels/email/transports/imap-smtp.mjs
++++ b/src/channels/email/transports/imap-smtp.mjs
+@@ -6,13 +6,14 @@
+  * transport — thread mapping, allowlist, quote stripping, loop prevention —
+  * is shared with every other transport.
+  */
+-import { ImapFlow } from 'imapflow';
+-import { simpleParser } from 'mailparser';
+-import nodemailer from 'nodemailer';
++import { createRequire } from 'node:module';
+ 
+ import {
+   MAX_REPLY_CHARS, imapSecurity, normalizeAddress, smtpSecurity,
+ } from '../mail-format.mjs';
++
++// These external CommonJS packages are needed only by mailbox operations.
++const loadMail = createRequire(import.meta.url);
+ 
+ export class ImapSmtpTransport {
+   #config;
+@@ -37,6 +38,7 @@
+     if (this.#imap?.usable) return;
+     this.#imap?.close();
+     this.#imap = null;
++    const { ImapFlow } = loadMail('imapflow');
+     const client = new ImapFlow({
+       host: this.#config.imapHost,
+       port: this.#config.imapPort,
+@@ -117,6 +119,7 @@
+     for (const uid of accepted) {
+       const source = await this.#fetchSource(uid);
+       if (!source) continue;
++      const { simpleParser } = loadMail('mailparser');
+       const parsed = await simpleParser(source);
+       // Carry the UID alongside the parsed mail: it is the polling cursor and
+       // is not part of the RFC822 source.
+@@ -163,6 +166,7 @@
+ 
+   async #transportFor() {
+     if (this.#transport) return this.#transport;
++    const nodemailer = loadMail('nodemailer');
+     this.#transport = nodemailer.createTransport({
+       host: this.#config.smtpHost,
+       port: this.#config.smtpPort,
+--- /dev/null
++++ b/plugin-src/host/channels/whatsapp/plugin.mjs
+@@ -0,0 +1,32 @@
++import { createProductionController } from './production.mjs';
++import { createWhatsappRpcHandler, installWhatsappRpc, WHATSAPP_RPC_CHANNEL } from './rpc.mjs';
++import { installProductionChannel } from '../shared/startup.mjs';
++
++export const name = 'dsh-im-whatsapp-host';
++export const inject = ['connection', 'typertGateway'];
++
++export async function apply(ctx, config = {}) {
++  if (config?.controller) {
++    return installWhatsappRpc(ctx, config.controller, config.rpcOptions, config.rpcAuthority);
++  }
++  return installProductionChannel(ctx, config, {
++    channel: 'whatsapp',
++    rpcChannel: WHATSAPP_RPC_CHANNEL,
++    createProduction: () => createProductionController(ctx, config, config.internals ?? {}),
++    createHandler: controller => createWhatsappRpcHandler(controller, config.rpcOptions),
++  });
++}
++
++export function createWhatsappHostPlugin(config) {
++  return Object.freeze({ name, inject, apply: (ctx) => apply(ctx, config) });
++}
++
++export { createProductionController } from './production.mjs';
++export {
++  WHATSAPP_ENDPOINTS,
++  WHATSAPP_RPC_CHANNEL,
++  WHATSAPP_RPC_ENDPOINTS,
++  createWhatsappRpcHandler,
++  installWhatsappRpc,
++} from './rpc.mjs';
++export { WhatsappController } from '../../../../src/channels/whatsapp/whatsapp-controller.mjs';
+--- a/plugin-src/host/channels/whatsapp/index.mjs
++++ b/plugin-src/host/channels/whatsapp/index.mjs
+@@ -1,33 +1,2 @@
+-import { createProductionController } from './production.mjs';
+-import { createWhatsappRpcHandler, installWhatsappRpc, WHATSAPP_RPC_CHANNEL } from './rpc.mjs';
+-import { installProductionChannel } from '../shared/startup.mjs';
+-
+-export const name = 'dsh-im-whatsapp-host';
+-export const inject = ['connection', 'typertGateway'];
+-
+-export async function apply(ctx, config = {}) {
+-  if (config?.controller) {
+-    return installWhatsappRpc(ctx, config.controller, config.rpcOptions, config.rpcAuthority);
+-  }
+-  return installProductionChannel(ctx, config, {
+-    channel: 'whatsapp',
+-    rpcChannel: WHATSAPP_RPC_CHANNEL,
+-    createProduction: () => createProductionController(ctx, config, config.internals ?? {}),
+-    createHandler: controller => createWhatsappRpcHandler(controller, config.rpcOptions),
+-  });
+-}
+-
+-export function createWhatsappHostPlugin(config) {
+-  return Object.freeze({ name, inject, apply: (ctx) => apply(ctx, config) });
+-}
+-
+-export { createProductionController } from './production.mjs';
+-export {
+-  WHATSAPP_ENDPOINTS,
+-  WHATSAPP_RPC_CHANNEL,
+-  WHATSAPP_RPC_ENDPOINTS,
+-  createWhatsappRpcHandler,
+-  installWhatsappRpc,
+-} from './rpc.mjs';
+-export { WhatsappController } from '../../../../src/channels/whatsapp/whatsapp-controller.mjs';
++export * from './plugin.mjs';
+ export { WhatsappRuntime } from '../../../../src/channels/whatsapp/whatsapp-runtime.mjs';
+--- a/plugin-src/host/index.mjs
++++ b/plugin-src/host/index.mjs
+@@ -10,7 +10,7 @@
+ import { apply as applyWecom } from './channels/wecom/index.mjs';
+ import { apply as applyWecomApp } from './channels/wecom-app/index.mjs';
+ import { apply as applyWeixin } from './channels/weixin/index.mjs';
+-import { apply as applyWhatsapp } from './channels/whatsapp/index.mjs';
++import { apply as applyWhatsapp } from './channels/whatsapp/plugin.mjs';
+ import { apply as applyIMessage } from './channels/imessage/index.mjs';
+ import { apply as applyEmail } from './channels/email/index.mjs';
+ import { apply as applyMatrix } from './channels/matrix/index.mjs';
+--- a/plugin-src/host/channels/whatsapp/production.mjs
++++ b/plugin-src/host/channels/whatsapp/production.mjs
+@@ -8,11 +8,6 @@
+ import { WhatsappHarnessClient } from '../../../../src/channels/whatsapp/harness-client.mjs';
+ import { WhatsappStateStore } from '../../../../src/channels/whatsapp/state-store.mjs';
+ import { WhatsappController } from '../../../../src/channels/whatsapp/whatsapp-controller.mjs';
+-import {
+-  WhatsappRuntime,
+-  whatsappAccessPolicyIdsEqual,
+-} from '../../../../src/channels/whatsapp/whatsapp-runtime.mjs';
+-import { createWhatsappWebSession } from '../../../../src/channels/whatsapp/whatsapp-web-session.mjs';
+ import {
+   BotWorkspaceStore,
+   createBotWorkspaceScope,
+@@ -64,8 +59,10 @@
+   const StateStore = internals.StateStore ?? WhatsappStateStore;
+   const Harness = internals.HarnessClient ?? WhatsappHarnessClient;
+   const Controller = internals.Controller ?? WhatsappController;
+-  const Runtime = internals.Runtime ?? WhatsappRuntime;
+-  const createSession = internals.createSession ?? createWhatsappWebSession;
++  const createSession = internals.createSession ?? (async (options) => {
++    const session = await import('../../../../src/channels/whatsapp/whatsapp-web-session.mjs');
++    return session.createWhatsappWebSession(options);
++  });
+   const createSupervisor = internals.createConnectionSupervisor ?? createTokenConnectionSupervisor;
+   const paths = pluginPaths(config);
+   const configStore = await new ConfigStore(paths.config).load();
+@@ -149,6 +146,9 @@
+         dsBot: config.deliveryService?.dsBot,
+         botId, workspaces, state, agentPresetCatalog,
+       });
++      const { WhatsappRuntime, whatsappAccessPolicyIdsEqual } =
++        await import('../../../../src/channels/whatsapp/whatsapp-runtime.mjs');
++      const Runtime = internals.Runtime ?? WhatsappRuntime;
+       return new Runtime({
+         config: botConfig,
+         authDir,

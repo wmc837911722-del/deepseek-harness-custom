@@ -9,10 +9,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
     "installer": ["installer"],
+    "codingns": ["dsh-codingns"],
     "bots": ["dsh-bot-skill-catalog"],
     "codex": ["dsh-plugin-codex-cli"],
     "im": ["dsh-weixin-ticket-replies"],
-    "workbench": ["dsh-plugin-agent-workbench", "dsh-plugin-git-env"],
+    "workbench": ["dsh-plugin-agent-workbench"],
+    "git-env": ["dsh-plugin-git-env"],
 }
 
 

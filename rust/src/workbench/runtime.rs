@@ -58,16 +58,87 @@ fn restored(a: &V) -> Answer {
     )
 }
 
+// Synchronous menu snapshots must remain available while the host is asleep.
+// Compile the finite policy once at bundle time. The renderer holds a tiny
+// lookup table, without loading a second Wasm module, process or HTTP client.
+fn renderer_policy() -> V {
+    let detection = ["error", "pending", "running"];
+    let runtime = ["missing", "installed"];
+    let mut states = serde_json::Map::new();
+    for enabled in [false, true] {
+        for installed in [false, true] {
+            for detected in detection.into_iter().chain([""]) {
+                for stage in runtime.into_iter().chain([""]) {
+                    let state = match (enabled, detected, installed, stage) {
+                        (false, _, _, _) => "disabled",
+                        (_, "error", _, _) => "error",
+                        (_, "pending" | "running", _, _) => "pending",
+                        (_, _, false, _) | (_, _, _, "missing") => "missing",
+                        (_, _, _, "installed") => "offline",
+                        _ => "",
+                    };
+                    let key = format!(
+                        "{}{}:{detected}:{stage}",
+                        u8::from(enabled),
+                        u8::from(installed)
+                    );
+                    states.insert(key, json!(state));
+                }
+            }
+        }
+    }
+    json!({
+        "catalog":{"detection":detection,"runtime":runtime,"states":states,
+            "aliases":{"claude-code":"claude"},"exclude":["dsh"],
+            "proofFields":["id","version","command","checkedAt"],"expiryMs":300000,
+            "auth":{"true":"connected","false":"signedOut"},"unverified":"unknown",
+            "details":{"disabled":"请先在 Codingns4DSH 中启用此助手。","error":"检测失败，请刷新重试。",
+                "missing":"本机未检测到此助手。安装后请刷新列表。","offline":"已安装，尚未连接到本机运行时。"}},
+        "accounts":{"concurrency":4,"refreshMs":60000,"focusMs":120000,"ready":"connected"},
+        "input":{"busy":["sending","submitting","adjudicating"],"allowed":"plain","commandPrefix":"/","maxAttachments":0,
+            "access":["workspace-write","danger-full-access","auto","read-only"],"readOnly":"read-only","readOnlyAgents":["codex"]},
+        "models":{"refreshMs":60000,"native":["deepseek-account","deepseek-official"],"automatic":"@cli-default"}
+    })
+}
+
 pub(super) fn dispatch(op: &str, a: &V) -> Answer {
     match op {
+        "renderer" => Ok(renderer_policy()),
         "limits" => Ok(
             json!({"requestMs":60000,"approvalMs":600000,"cancelMs":1800,"preparedMs":30000,
             "maxViews":4,"httpBytes":524288,"pipeBytes":16*1024*1024,"terminalBytes":1024*1024,
-            "probeMs":12000,"modelsMs":10000,"accountDrainMs":3500}),
+            "probeMs":12000,"modelsMs":10000,"accountDrainMs":3500,"accountMs":5000,"accountBytes":512*1024,"killGraceMs":1000}),
         ),
         "restore" => restored(a),
         "idle" => Ok(json!(if a == "terminal" { "stopped" } else { "idle" })),
         "reply" => reply(a),
+        "finish" => {
+            let mut events = Vec::new();
+            if a["cancelled"] == true {
+                events.push(json!({"type":"status","text":"已停止"}));
+            } else if let Some(message) = a["error"].as_str() {
+                events.push(json!({"type":"error","text":head(message,3000)}));
+            }
+            events.push(json!({"type":"done"}));
+            Ok(json!(events))
+        }
+        "disconnected" => Ok(
+            json!({"type":"status","text":"助手进程已断开。已完成的消息不会重发，下一次发送时尝试重新连接。"}),
+        ),
+        "expired" => {
+            Ok(json!({"type":"status","text":"审批等待超过 10 分钟，已拒绝本次操作","allow":false}))
+        }
+        "launch" => Ok(json!(if a["cancelled"] == true || a["disposed"] == true {
+            "finish"
+        } else if a["connected"] == true {
+            "prompt"
+        } else {
+            "init"
+        })),
+        "cancel" => Ok(json!({
+            "cancel":a["active"] == true && a["cancelled"]!=true,
+            "connected":a["connected"]==true,"allow":false,
+        })),
         "send" => {
             require(a["disposed"] != true, "会话已关闭")?;
             require(a["active"] != true, "请等待当前回复完成")?;

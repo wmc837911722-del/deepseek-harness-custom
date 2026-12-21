@@ -20,8 +20,9 @@ CODEX = "dsh-plugin-codex-cli"
 GIT = "dsh-plugin-git-env"
 RAIL = "dsh-plugin-macos-sidebar-rail"
 WORKBENCH = "dsh-plugin-agent-workbench"
+CODINGNS = "@jingyi0605/codingns4dsh"
 LOCAL = (CODEX, GIT, RAIL, WORKBENCH)
-PLUGINS = (CODEX, IM, BOTS, RAIL, GIT, WORKBENCH)
+PLUGINS = (CODEX, IM, BOTS, RAIL, GIT, WORKBENCH, CODINGNS)
 APP = Path("/Applications/DeepSeek Harness.app/Contents")
 CLI = APP / "Resources/runtime/cli/bin/dsh"
 ELECTRON = APP / "MacOS/DeepSeek Harness"
@@ -48,13 +49,14 @@ def pack_local(name, output):
 
 
 def build(args, output):
-    command(sys.executable, "-B", "scripts/build_rust.py", "codex", "workbench", "tools")
+    command(sys.executable, "-B", "scripts/build_rust.py", "codex", "workbench", "git-env", "tools")
     command("node", "build.mjs", cwd=ROOT / WORKBENCH)
     command("node", "windows/build.mjs", cwd=ROOT / WORKBENCH)
     packages = {}
     for name, script, upstream in (
         (BOTS, "dsh-bot-skill-catalog/build.py", args.bots),
         (IM, "dsh-weixin-ticket-replies/build_from_upstream.py", args.im),
+        (CODINGNS, "dsh-codingns/build.py", args.codingns),
     ):
         result = command(sys.executable, "-B", script, upstream.resolve(), output)
         want, path = result.splitlines()[-1].split(maxsplit=1)
@@ -99,7 +101,7 @@ def install(packages, work):
                 if installed.read_bytes() != tar.extractfile(item).read():
                     raise ValueError(f"Installed content differs for {name}/{item.name}")
         if name != RAIL:
-            engine = folder / ("lib" if name in (BOTS, IM) else "") / "dsh_core.wasm"
+            engine = folder / ("lib" if name in (BOTS, IM, CODINGNS) else "") / "dsh_core.wasm"
             command("node", "-e",
                     "const m=new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));"
                     "if(WebAssembly.Module.imports(m).length) throw Error('Unexpected engine imports');"
@@ -130,6 +132,8 @@ def verify(modules, work, logs):
     # Test package contents, not adjacent source copies or previous desktop installs.
     shutil.copytree(ROOT / CODEX / "test", modules / CODEX / "test")
     run("codex", "node", "--test", *sorted((modules / CODEX / "test").glob("*.test.mjs")))
+    run("codingns", "node", ROOT / "dsh-codingns/test/verify.mjs", modules / CODINGNS)
+    run("im-lazy", "node", ROOT / "dsh-weixin-ticket-replies/test/verify-lazy-host.mjs", im)
     run("im", "node", "--test", *sorted((ROOT / "dsh-weixin-ticket-replies/test").glob("*.test.mjs")))
     shutil.copytree(ROOT / GIT / "test", modules / GIT / "test")
     run("git-policy", "node", "--test", modules / GIT / "test/policy.test.mjs")
@@ -170,6 +174,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bots", type=Path, help="upstream Bots 0.21.0 tarball")
     parser.add_argument("im", type=Path, help="upstream IM 5.11.0 or pinned .7 tarball")
+    parser.add_argument("--codingns", type=Path, required=True, help="upstream Codingns4DSH 0.3.0-rc.3 tarball")
     parser.add_argument("output", type=Path, help="new directory for the verified candidate")
     args = parser.parse_args()
     output = args.output.resolve()
@@ -193,7 +198,7 @@ def main():
         "cargo": command(cargo_executable(), "--version"), "go": command("go", "version"),
         "rust_lock": digest(ROOT / "Cargo.lock"),
         "native_engine": digest(ROOT / "dsh-secretary/dsh-tools"),
-        "inputs": {"bots": digest(args.bots), "im": digest(args.im)},
+        "inputs": {"bots": digest(args.bots), "im": digest(args.im), "codingns": digest(args.codingns)},
         "packages": manifest, "checks": sorted(f.stem for f in logs.glob("*.log")),
     }
     (output / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")

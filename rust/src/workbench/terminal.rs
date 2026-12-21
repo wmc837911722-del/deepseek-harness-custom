@@ -20,13 +20,11 @@ fn args(a: &V) -> Answer {
     Ok(json!(flags))
 }
 
-fn available(a: &V) -> V {
-    let entry = &a["entry"];
+fn available(entry: &V, windows: bool, ready: bool) -> V {
     let id = strval(&entry["id"]);
     let name = strval(&entry["name"]);
-    let ready = truth(&a["ready"]);
     let command = truth(&entry["command"]);
-    let (chat, terminal, reason) = if a["windows"] == true {
+    let (chat, terminal, reason) = if windows {
         let reason = match id {
             _ if !ready => "缺少本机 Windows 工作台组件，需要 x64 或 ARM64 安装包".to_owned(),
             "workbuddy" => "办公版暂无已验证的独立会话入口。可另选腾讯 CodeBuddy CLI".into(),
@@ -42,7 +40,11 @@ fn available(a: &V) -> V {
         )
     } else {
         let terminal = entry["terminal"] != false;
-        let reason = if command && terminal && !ready {
+        let reason = if id == "dsh" && !command {
+            "未安装 dsh".to_owned()
+        } else if id == "dsh" && !terminal {
+            "支持 ACP 聊天。终端模式需要已初始化的 dsh-tui".to_owned()
+        } else if command && terminal && !ready {
             "本机终端需要 Python 3".to_owned()
         } else if truth(&entry["reason"]) {
             strval(&entry["reason"]).into()
@@ -52,12 +54,78 @@ fn available(a: &V) -> V {
             format!("未检测到 {name}")
         };
         (
-            command && entry["chat"] != false,
+            command && id != "shell",
             command && terminal && ready,
             reason,
         )
     };
     json!({"chat":chat,"terminal":terminal,"reason":reason})
+}
+
+fn mac_policy() -> V {
+    let env = [
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "TZ",
+        "LC_ALL",
+        "LC_CTYPE",
+        "SHELL",
+        "SSH_AUTH_SOCK",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+    ];
+
+    json!({
+        "envKeys":env,"metadataBytes":1024*1024,
+        "relativeBins":[".local/bin",".opencode/bin",".bun/bin",".volta/bin",".npm-global/bin"],
+        "systemBins":["/opt/homebrew/bin","/usr/local/bin","/opt/local/bin","/usr/bin","/bin","/usr/sbin","/sbin"],
+        "nodeRoots":[".local/share/mise/installs/node",".nvm/versions/node"],
+        "shells":["/bin/zsh","/bin/bash","/bin/sh"],
+        "tuiPackage":"@deepseek-harness-tui/dsh-tui",
+        "workBuddy":["WorkBuddy","WorkBuddy AI"],
+        "missing":"未找到 WorkBuddy 桌面版内置 CLI",
+        "unknown":"无法识别 WorkBuddy 内置 CLI 的版本",
+        "tools":[
+            {"id":"codex","name":"Codex","profile":home(&json!("codex")),
+             "apps":["ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex","Codex.app/Contents/Resources/codex"]},
+            {"id":"claude","name":"Claude Code","profile":home(&json!("claude"))},
+            {"id":"dsh","name":"DeepSeek Harness","profile":home(&json!("dsh")),"apps":["DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"]},
+            {"id":"gemini","name":"Gemini CLI","managed":true},
+            {"id":"opencode","name":"OpenCode","managed":true},
+            {"id":"codebuddy","name":"腾讯 CodeBuddy CLI","managed":true},
+            {"id":"workbuddy","name":"WorkBuddy"},
+            {"id":"shell","name":"本机终端"}
+        ]
+    })
+}
+
+fn work_buddy(a: &V) -> V {
+    let expected = match strval(&a["product"]) {
+        "WorkBuddy" => ".workbuddy",
+        "WorkBuddy AI" => ".workbuddy-ai",
+        _ => return V::Null,
+    };
+    if a["folder"] != expected {
+        return V::Null;
+    }
+    let tui = a["tui"] == true;
+    if !tui && a["headless"] != true {
+        return json!({"reason":"内置 CLI 为精简版，暂不支持独立会话。可另选腾讯 CodeBuddy CLI"});
+    }
+    json!({"folder":expected,"terminal":tui,"reason":if tui {""} else {"仅支持 ACP 聊天，需要在 WorkBuddy 中登录"}})
 }
 
 pub(super) fn dispatch(op: &str, a: &V) -> Answer {
@@ -96,40 +164,22 @@ pub(super) fn dispatch(op: &str, a: &V) -> Answer {
                 json!({"program":program,"argv":argv,"root":home(&a["id"]),"extra":{"TERM":"xterm-256color","COLORTERM":"truecolor","PWD":a["cwd"]}}),
             )
         }
-        "available" => Ok(available(a)),
-        "envKeys" => {
-            let mut names = vec![
-                "USER",
-                "LOGNAME",
-                "TMPDIR",
-                "TZ",
-                "LC_ALL",
-                "LC_CTYPE",
-                "SHELL",
-                "SSH_AUTH_SOCK",
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "NO_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "no_proxy",
-                "all_proxy",
-                "SSL_CERT_FILE",
-                "NODE_EXTRA_CA_CERTS",
-                "XDG_CONFIG_HOME",
-                "XDG_DATA_HOME",
-                "XDG_CACHE_HOME",
-                "XDG_STATE_HOME",
-            ];
-            let key = home(a);
-            if !key.is_empty() {
-                names.push(key)
-            }
-            Ok(json!(names))
-        }
+        "availability" => Ok(json!(list(&a["entries"])
+            .iter()
+            .map(|entry| available(entry, a["windows"] == true, a["ready"] == true))
+            .collect::<Vec<_>>())),
+        "mac" => Ok(mac_policy()),
+        "versions" => Ok(json!(list(a)
+            .iter()
+            .filter(|v| re!(r"^v?[0-9]+\.[0-9]+\.[0-9]+$").is_match(strval(v)))
+            .collect::<Vec<_>>())),
+        "workBuddy" => Ok(work_buddy(a)),
         "local" => windows::dispatch("local", a),
         "windows" => Ok(json!({
+        "metadataBytes":1024*1024,
+        "hostFolders":["DeepSeek Harness","deepseek-harness"],
+        "hostEntries":["@deepseek-ai/dsh-desktop-host/lib/cli.js","@deepseek-ai/dsh/lib/bin.js"],
+        "shellArgs":["-NoLogo","-NoProfile"],
         "pathKeys":["TEMP","TMP","PROGRAMDATA","PROGRAMFILES(X86)","SSL_CERT_FILE","NODE_EXTRA_CA_CERTS"],
         "envKeys":["USERNAME","USERDOMAIN","COMPUTERNAME","TZ","HTTP_PROXY","HTTPS_PROXY","NO_PROXY","ALL_PROXY"],
         "profiles":{"codex":"CODEX_HOME","claude":"CLAUDE_CONFIG_DIR","dsh":"DSH_HOME"},

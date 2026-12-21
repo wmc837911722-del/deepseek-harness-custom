@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 
 const empty = () => ({projects:[],tabs:[],agents:[],details:{}})
-export function mergeFrame(old, frame){
+export function mergeFrame(old, frame, panes){
   const base = old.instance === frame.instance ? old : empty()
   const details = {...base.details}
   for (const [id, delta] of Object.entries(frame.details)) {
+    if (panes && !panes.includes(id)) continue
     if (!('chunk' in delta)) { details[id] = delta; continue }
+    const {chunk,...meta}=delta
     const prev = details[id]
     const reset = delta.lost || delta.generation !== prev?.generation
-    const content = ((reset ? '' : prev.content) + delta.chunk).slice(-256000)
-    details[id] = {...delta, content, lost:delta.lost || (!reset && prev.lost)}
+    const content = ((reset ? '' : prev.content) + chunk).slice(-256000)
+    details[id] = {...meta, content, lost:delta.lost || (!reset && prev.lost)}
   }
   if (frame.tabs) {
     const open = new Set(frame.tabs.filter(t=>t.open).map(t=>t.id))
@@ -28,26 +30,55 @@ export function useFeed(rpc, panes) {
   const key = panes.join(',')
   useEffect(()=>{
     ids.current = [...panes]
+    // Unsaved drafts live outside this cache. A returning pane requests its
+    // current transcript or PTY tail from the host without a stale revision.
+    const details=state.current.details
+    if(Object.keys(details).some(id=>!panes.includes(id))){
+      const retained=Object.fromEntries(Object.entries(details).filter(([id])=>panes.includes(id)))
+      state.current={...state.current,details:retained}
+      setBoard(state.current)
+    }
     poke.current()
   },[key])
   useEffect(()=>{
-    let alive = true, busy = false, again = false, timer
+    let alive = true, busy = false, again = false, timer, scanned=false, refreshPending
+    // A mounted PTY may still need xterm to answer a cursor query while
+    // minimized. Other background sessions continue entirely in the host.
+    const mountedTerminal=activeOnly=>state.current.tabs.some(
+      t=>t.mode==='terminal'&&(!activeOnly||t.active)&&ids.current.includes(t.id))
+    const needed=()=>document.visibilityState!=='hidden'||mountedTerminal(true)
     async function poll(){
-      if (!alive) return
-      if (busy) { again = true; return }
       clearTimeout(timer)
+      if (!alive || (!refreshPending && !needed())) return
+      if (busy) { again = true; return }
       busy = true
-      let delay = 1300
+      let delay = 1300, refresh, failed = false
       try {
+        if(!scanned){
+          scanned=true
+          try {await rpc('scan')} catch(e){if(alive)setError(e.message)}
+          if(!alive || (!refreshPending && !needed()))return
+        }
         const {instance,serial,details} = state.current
-        const views = ids.current.map(id=>{
+        const requested=ids.current
+        const views = requested.map(id=>{
           const d = details[id]
           return {id,rev:d?.rev,end:d?.end,generation:d?.generation}
         })
+        // A completed start can make the mounted PTY live while the last
+        // frame still says inactive. Only a sync begun after it can tell.
+        refresh = refreshPending
+        refreshPending = undefined
+        again = false
         const frame = await rpc('sync',{instance,serial,views})
-        if (!alive) return
+        // Switching A -> B -> A during a request also invalidates a partial
+        // delta for A. The next poll will fetch its whole current view.
+        if (!alive || requested!==ids.current) {
+          refreshPending ||= refresh
+          return
+        }
         if (frame.instance !== instance || frame.tabs || Object.keys(frame.details).length) {
-          state.current = mergeFrame(state.current,frame)
+          state.current = mergeFrame(state.current,frame,requested)
           setBoard(state.current)
         }
         setError('')
@@ -55,17 +86,31 @@ export function useFeed(rpc, panes) {
         if (open.some(t=>t.mode === 'terminal' && t.active)) delay=85
         else if (open.some(t=>['running','approval','cancelling'].includes(t.status))) delay=230
         else delay = 950
-      } catch(e) { if(alive) setError(e.message) }
+      } catch(e) {
+        failed = true
+        // Retry only the read. A new PTY may not yet appear in the old board.
+        // After one retry, hidden windows without a mounted terminal can sleep.
+        if (refresh && (refresh === 'requested' || mountedTerminal(false))) refreshPending ||= 'retry'
+        if(alive) setError(e.message)
+      }
       finally {
         busy = false
-        if (alive) timer=setTimeout(poll,again?0:delay)
+        if (alive && (refreshPending || needed())) timer=setTimeout(poll,!failed && (refreshPending || again) ? 0 : delay)
         again=false
       }
     }
-    poke.current = poll
-    rpc('scan').catch(e=>{if(alive)setError(e.message)}).finally(poll)
-    return ()=>{alive=false;clearTimeout(timer)}
+    poke.current = force => {
+      if (force) refreshPending = 'requested'
+      return poll()
+    }
+    document.addEventListener('visibilitychange',poll)
+    void poll()
+    return ()=>{
+      alive=false
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange',poll)
+    }
   },[rpc])
-  return {board,error,refresh:()=>poke.current()}
+  return {board,error,refresh:()=>poke.current(true)}
 }
 

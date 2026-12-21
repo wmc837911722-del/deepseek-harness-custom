@@ -12,7 +12,7 @@ function candidate(variable, name, version) {
   return resolve(path);
 }
 
-export const imPackage = candidate('DSH_IM_PACKAGE', '@xmanrui/dsh-im', '5.11.0+local.weixintickets.10');
+export const imPackage = candidate('DSH_IM_PACKAGE', '@xmanrui/dsh-im', '5.11.0+local.weixintickets.13');
 export const botsPackage = () => candidate('DSH_BOTS_PACKAGE', '@kadaliao/dsh-bots');
 
 export const imHostModule = filename =>

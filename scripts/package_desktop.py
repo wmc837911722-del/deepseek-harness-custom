@@ -12,7 +12,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SETUP = ROOT / "installer"
 PLUGINS = ("@kadaliao/dsh-bots", "@xmanrui/dsh-im", "dsh-plugin-codex-cli",
-           "dsh-plugin-git-env", "dsh-plugin-agent-workbench")
+           "dsh-plugin-git-env", "dsh-plugin-agent-workbench", "@jingyi0605/codingns4dsh")
 RAIL = "dsh-plugin-macos-sidebar-rail"
 ACTIONS = {"Install": "install", "Manage": "status", "Rollback": "rollback"}
 
@@ -70,6 +70,13 @@ def package(packages, output, platform):
         text = template.replace("@ACTION@", action)
         payload[title + ext] = (text.replace("\n", "\r\n") if windows else text).encode()
     payload["README.txt"] = (SETUP / "README.txt").read_bytes()
+    if windows:
+        tools = ROOT / "scripts/windows-memory"
+        for file in ("Measure-Before.cmd", "Measure-After.cmd", "measure.mjs", "README.md"):
+            resource = (tools / file).read_text(encoding="utf-8")
+            if file.endswith(".cmd"):
+                resource = resource.replace("\n", "\r\n")
+            payload["Memory/" + file] = resource.encode("utf-8")
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
         for path, data in sorted(payload.items()):
             entry = zipfile.ZipInfo(f"DeepSeek-Harness-{system}/" + path, (2026, 1, 1, 0, 0, 0))

@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
 import { codex, failure } from './core.mjs'
 
-const note = text => ({ kind: 'success', text })
-const invalid = text => ({ kind: 'error', text })
+function transition(event, row, args) {
+  return codex('session', { op: 'transition', event, row, ...args })
+}
 
 export function isCodexSelection(selection) {
   return codex('session', { op: 'selected', selection })
@@ -67,9 +68,8 @@ export function createSessionBridge({ connect, get: load, save, resolveSelection
         if (!owner) return
         void serialized(owner, undefined, async () => {
           const binding = await get(owner)
-          if (binding?.threadId === threadId && !binding.archived) {
-            await save(owner, { ...binding, hasContext: true, contextUsage: change.contextUsage })
-          }
+          const updated = transition('usage', binding, { threadId, usage: change.contextUsage })
+          if (updated) await save(owner, updated)
         }).catch(() => {})
       })
       return connection
@@ -126,12 +126,10 @@ export function createSessionBridge({ connect, get: load, save, resolveSelection
     const plan = codex('session',{op:'attach',row:existing,attached:attached.get(sessionId),create})
     if (plan.start) {
       const { threadId } = await connection.startThread(params)
-      codex('session',{op:'thread',id:threadId})
+      const { row, items } = transition('started', undefined, { id: threadId, identity: connection.identity })
       claim(sessionId, threadId)
       // The native server does not persist an empty thread on start alone.
-      await connection.injectItems({ threadId, signal, items: [{ type: 'message', role: 'developer',
-        content: [{ type: 'input_text', text: 'This persistent Codex thread belongs to a DeepSeek Harness conversation.' }] }] })
-      const row = { threadId, identity: connection.identity }
+      await connection.injectItems({ threadId, signal, items })
       await save(sessionId, row)
       attached.set(sessionId, threadId)
       owners.set(threadId, sessionId)
@@ -139,7 +137,7 @@ export function createSessionBridge({ connect, get: load, save, resolveSelection
     }
     if (plan.unarchive) {
       await connection.unarchiveThread({ threadId: existing.threadId, signal })
-      existing = { ...existing, archived: false }
+      existing = transition('unarchive', existing)
       await save(sessionId, existing)
     }
     if (plan.resume) {
@@ -173,11 +171,11 @@ export function createSessionBridge({ connect, get: load, save, resolveSelection
           row = await binding(connection, sessionId, selection, row, instructions, signal, true)
         },
         async markSent() {
-          row = { ...row, pending: cursor }
+          row = transition('sent', row, { cursor })
           await save(sessionId, row)
         },
         async accept(contextUsage) {
-          row = codex('session',{op:'accepted',row,cursor,usage:contextUsage})
+          row = transition('accepted', row, { cursor, usage: contextUsage })
           await save(sessionId, row)
         },
       })
@@ -189,7 +187,7 @@ export function createSessionBridge({ connect, get: load, save, resolveSelection
     const plan = codex('session', { op: 'goal', input: rawInput, attachments: attachments?.length })
     if (plan.message) return plan.message
     return serialized(sessionId, signal, async acquire => {
-      if (!stillCodex(sessionId, selection)) return invalid('当前会话已切换模型，请重新执行命令。')
+      if (!stillCodex(sessionId, selection)) return codex('session', { op: 'selectionError' })
       const existing = await get(sessionId)
       if (!existing && !plan.creates) return visibleGoal(null)
       const connection = await acquire()
@@ -201,19 +199,19 @@ export function createSessionBridge({ connect, get: load, save, resolveSelection
         await connection.allowGoalContinuation?.({ threadId: row.threadId, allowed: false })
         await connection.clearGoal(request)
         activity.delete(row.threadId)
-        return note('已清除当前 Codex 会话的目标。')
+        return plan.result
       }
       const prior = (await connection.getGoal(request)).goal
       if (plan.action === 'show') return visibleGoal(prior, activity.get(row.threadId)?.latest)
-      const { message, objective, status, tokenBudget } = codex('session', {
+      const { message, objective, status, tokenBudget, stopContinuation, resetProgress } = codex('session', {
         op: 'goal', input: rawInput, hasPrior: !!prior,
       })
       if (message) return message
-      if (status === 'paused') await connection.allowGoalContinuation?.({ threadId: row.threadId, allowed: false })
+      if (stopContinuation) await connection.allowGoalContinuation?.({ threadId: row.threadId, allowed: false })
       const allowContinuation = codex('session',{op:'continuation',status,disabled:disabledFor.has(sessionId),
         selected:stillCodex(sessionId, selection)})
       const latest = activity.get(row.threadId) ?? {}
-      if (objective) delete latest.latest
+      if (resetProgress) delete latest.latest
       activity.set(row.threadId, latest)
       const result = await connection.setGoal({ ...request, objective, status, tokenBudget, allowContinuation })
       return visibleGoal(result.goal)
@@ -223,27 +221,27 @@ export function createSessionBridge({ connect, get: load, save, resolveSelection
   async function compact({ sessionId, selection, signal }) {
     if (!isCodexSelection(selection)) return
     return serialized(sessionId, signal, async acquire => {
-      if (!stillCodex(sessionId, selection)) return invalid('当前会话已切换模型，请重新执行命令。')
+      if (!stillCodex(sessionId, selection)) return codex('session', { op: 'selectionError' })
       const existing = await get(sessionId)
-      if (!existing) return note('当前会话还没有可压缩的 Codex 上下文。')
+      if (!existing) return codex('session', { op: 'emptyContext' })
       const connection = await acquire()
       const row = await binding(connection, sessionId, selection, existing, {}, signal, false)
       if (!codex('session', { op: 'compact', row, inputTokens: activity.get(row.threadId)?.usage?.last?.inputTokens })) {
         const { goal } = await connection.getGoal({ threadId: row.threadId, signal })
-        if (!codex('session', { op: 'compact', row, tokensUsed: goal?.tokensUsed })) return note('当前会话还没有可压缩的 Codex 上下文。')
+        if (!codex('session', { op: 'compact', row, tokensUsed: goal?.tokensUsed })) return codex('session', { op: 'emptyContext' })
       }
       await connection.compactThread({ threadId: row.threadId, signal })
       const usage = activity.get(row.threadId)
       if (usage) delete usage.usage
-      await save(sessionId, { ...row, hasContext: true, contextUsage: undefined })
-      return note('已压缩当前 Codex 会话的上下文。')
+      await save(sessionId, transition('compacted', row))
+      return codex('session', { op: 'compacted' })
     })
   }
 
   async function status({ sessionId, selection, signal }) {
     if (!isCodexSelection(selection)) return
     return serialized(sessionId, signal, async acquire => {
-      if (!stillCodex(sessionId, selection)) return invalid('当前会话已切换模型，请重新执行命令。')
+      if (!stillCodex(sessionId, selection)) return codex('session', { op: 'selectionError' })
       const row = await get(sessionId)
       const connection = await acquire()
       assertIdentity(connection, row)
@@ -257,14 +255,16 @@ export function createSessionBridge({ connect, get: load, save, resolveSelection
   async function archive({ sessionId, signal }) {
     return serialized(sessionId, signal, async acquire => {
       const row = await get(sessionId)
-      if (!row || row.archived) return
+      const archived = transition('archive', row)
+      if (!archived) return
       const connection = await acquire()
       assertIdentity(connection, row)
       await connection.allowGoalContinuation?.({ threadId: row.threadId, allowed: false })
       const active = (await connection.getGoal({ threadId: row.threadId, signal })).goal
-      if (active?.status === 'active') await connection.setGoal({ threadId: row.threadId, status: 'paused', signal })
+      const status = codex('session', { op: 'pauseOnArchive', status: active?.status })
+      if (status) await connection.setGoal({ threadId: row.threadId, status, signal })
       await connection.archiveThread({ threadId: row.threadId, signal })
-      await save(sessionId, { ...row, archived: true })
+      await save(sessionId, archived)
       attached.delete(sessionId)
       owners.delete(row.threadId)
       activity.delete(row.threadId)
@@ -288,7 +288,8 @@ export function createSessionBridge({ connect, get: load, save, resolveSelection
     if (closed) return
     void serialized(sessionId, undefined, async () => {
       const row = await get(sessionId)
-      if (row?.cursor) await save(sessionId, { ...row, cursor: undefined })
+      const updated = transition('deselected', row)
+      if (updated) await save(sessionId, updated)
     }).catch(() => {})
   }
 

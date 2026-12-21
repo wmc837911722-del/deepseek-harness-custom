@@ -19,7 +19,7 @@
 +import { installSkillPreload } from './lib/skill-preload.mjs';
 +import { DESKTOP_TOOL, SCREENSHOT_TOOL, desktopInput, desktopOperatorOf, desktopTool, screenshotInput } from './lib/desktop-operator.mjs';
 +import { createDesktopClient, desktopRuntimeAvailable } from './lib/desktop-client.mjs';
-+import { createBotPermissionPolicy } from './lib/bot-permissions.mjs';
++import { createBotPermissionPolicy, checkAnswers } from './lib/bot-permissions.mjs';
  import { createStore, initialsOf, slugify, SKILL_RE, PALETTE, MAX_SKILLS, MAX_SKILLS_ON } from './lib/store.mjs';
 +import { createModelPolicy, configuredModel, describeRoute, modelDetails, modelRequest, selectionOf, projectModel } from './lib/model-policy.mjs';
 +import { addRolePersonaDefaults, addRoleSkillDefaults } from './lib/role-skill-defaults.mjs';
@@ -40,9 +40,10 @@
 +import { planningInputs, staffingPlan, positionList, staffingBrief, staffingStatus } from './lib/team-planning.mjs';
  import { createPriceCatalog, priceOf } from './lib/prices.mjs';
  import { createLedger, promptTokens, report, ticketUsage, todayByBot, usageRow } from './lib/usage.mjs';
+-import { createSlots, createTickets, parkedOf, REPORT_STATUSES, sessionIdOf, stageOf } from './lib/tickets.mjs';
 +import { attachmentRefs } from './lib/files.mjs';
 +import { earlierUploads, mobileFiles } from './lib/mobile-media.mjs';
- import { createSlots, createTickets, parkedOf, REPORT_STATUSES, sessionIdOf, stageOf } from './lib/tickets.mjs';
++import { createSlots, createTickets, parkedOf, REPORT_STATUSES, sessionIdOf, stageOf, stagesOf } from './lib/tickets.mjs';
 +import { MissingInvestigationScope, investigationAssignment, investigationExecution, investigationReport } from './lib/engineering-investigation.mjs';
  import { clampNeedTitle, createNeeds, MAX_AFTER, MAX_DESCRIPTION, NEED_ID_RE, needStatus } from './lib/needs.mjs';
  import { CARD_REF_RE, createProjects, PROJECT_ID_RE } from './lib/projects.mjs';
@@ -545,34 +546,35 @@
      try {
 -      const cur = agent?.model?.current?.();
 -      if (cur?.provider && cur?.model) return { provider: cur.provider, model: cur.model };
-+      const def = service(ctx, 'agentDefaultModel')?.currentSelection?.();
+-    } catch {
+-      // Not resolvable.
+-    }
+-    try {
+       const def = service(ctx, 'agentDefaultModel')?.currentSelection?.();
+-      if (def?.provider && def?.model) return { provider: def.provider, model: def.model };
 +      return def?.provider && def?.model ? selectionOf(def) : null;
      } catch {
--      // Not resolvable.
+-      // No default either.
 +      return null;
      }
-+  }
+-    return null;
+   }
+-  /** The model memory work for `bot` runs on: the setting, else the bot's own. */
+-  const memoryModelOf = (bot) => settings.get().memory.model ?? modelOfBot(bot);
 +
 +  function memoryModelOf(bot, sessionId = bot?.sessionId) {
 +    const memory = settings.get().memory.model;
 +    const pendingReset = Boolean(sessionId && bot && store.pendingModelResets(bot.id).includes(sessionId));
 +    let current;
-     try {
--      const def = service(ctx, 'agentDefaultModel')?.currentSelection?.();
--      if (def?.provider && def?.model) return { provider: def.provider, model: def.model };
--    } catch {
--      // No default either.
++    try {
 +      if (sessionId) current = agents()?.get?.(sessionId)?.model?.current?.();
 +    } catch {
 +      // An unavailable model service cannot supply a session choice.
-     }
--    return null;
++    }
 +    return rustCall('bots.model.memory', {
 +      memory: projectModel(memory), bot: projectModel(bot?.model), pendingReset, current: projectModel(current),
 +    }) ?? harnessSelection();
-   }
--  /** The model memory work for `bot` runs on: the setting, else the bot's own. */
--  const memoryModelOf = (bot) => settings.get().memory.model ?? modelOfBot(bot);
++  }
  
    /**
     * One model call outside any conversation (memory summaries): the text of the
@@ -817,7 +819,7 @@
      } catch (error) {
        store.patchMessage(id, { hidden: true });
        if (first) discussions.patch(key, { noted: null });
-@@ -2103,6 +2378,11 @@
+@@ -2103,16 +2378,26 @@
    // --- tickets: delegated work in Sessions of their own ---------------------------------
    /** What cards and relays read about the team and the tickets. */
    const cardCtx = () => ({ bots: store.list(), threads: tickets, tickets, stageOf, cardOf: (t) => cardLineOf(t) });
@@ -829,15 +831,24 @@
    const handleOf = (botId) => (store.get(botId) ? `@${store.get(botId).handle}` : 'a removed bot');
  
    /** A ticket as the panel lists it (PLAN-0.8 §6.3 `TicketRow`). */
-@@ -2113,6 +2393,7 @@
+-  function ticketRow(t) {
++  function ticketRows(list) {
++    const stages = stagesOf(list);
++    return list.map((ticket, i) => ticketRow(ticket, stages[i]));
++  }
++  function ticketRow(t, stage = stageOf(t)) {
+     const last = t.reports.at(-1);
+     return {
+       id: t.id,
        title: t.title,
        botId: t.botId,
-       stage: stageOf(t),
-+      ...(last?.awaitingEvidence && stageOf(t) === 'question' ? { awaitingEvidence: true } : {}),
+-      stage: stageOf(t),
++      stage,
++      ...(last?.awaitingEvidence && stage === 'question' ? { awaitingEvidence: true } : {}),
        requester: t.requester?.kind === 'session' && t.requester.botId ? { kind: 'bot', botId: t.requester.botId } : { kind: 'user' },
        ...(t.origin?.via ? { via: t.origin.via } : {}),
        // The person handed a card to this bot themselves (Bots 0.12): the dispatcher only carries it.
-@@ -2123,7 +2404,7 @@
+@@ -2123,7 +2408,7 @@
        ...(!t.ended && activity.get(t.sessionId) ? { activity: activity.get(t.sessionId) } : {}),
        createdAt: t.createdAt,
        updatedAt: t.updatedAt,
@@ -846,7 +857,7 @@
      };
    }
    const threadView = (key) => {
-@@ -2139,6 +2420,7 @@
+@@ -2139,6 +2424,7 @@
      const use = ticketUsage({ calls: ledger.calls(), tasks: ledger.tasks(), running }, t.id, (m) => priceOf(m, overrides, catalog));
      return {
        ...ticketRow(t),
@@ -854,7 +865,7 @@
        text: t.text,
        ...(t.images?.length ? { images: imageViews(t.images) } : {}),
        ...(t.files?.length ? { files: t.files } : {}),
-@@ -2153,7 +2435,8 @@
+@@ -2153,7 +2439,8 @@
        ...(t.nudgedAt ? { nudgedAt: t.nudgedAt } : {}),
        ...(t.stalledAt ? { stalledAt: t.stalledAt } : {}),
        ...(t.retries ? { retries: t.retries } : {}),
@@ -864,7 +875,93 @@
        threads: t.threads.map(threadView),
        runs: use.runs,
        usage: { tokens: use.tokens, calls: use.calls, cost: use.cost },
-@@ -2480,12 +2763,14 @@
+@@ -2303,7 +2590,7 @@
+    */
+   function afterState(n) {
+     const list = afterOf(n).map((x) => ({ need: x, status: needStatusOf(x).status }));
+-    const state = list.every((x) => x.status === 'done') ? 'ready' : list.some((x) => x.status === 'stopped' || x.status === 'failed') ? 'stuck' : 'waiting';
++    const state = rustCall('bots.board.state', list.map(x => x.status));
+     return { state, list };
+   }
+   /** What a card that waited reads when it starts: each card it waited for, and the start of what that delivered. */
+@@ -2324,24 +2611,19 @@
+    */
+   function checkAfter(n, refs) {
+     const list = (Array.isArray(refs) ? refs : String(refs ?? '').split(/[\s,，、]+/)).map((r) => String(r ?? '').trim()).filter(Boolean);
+-    const ids = [];
+-    for (const r of list) {
+-      const x = needByRef(r);
+-      if (!x) throw new Error(`no card ${r} to wait for`);
+-      if (x.id === n.id) throw new Error('a card cannot wait for itself');
+-      if (!ids.includes(x.id)) ids.push(x.id);
++    // Only project reachable edges. The resolver follows merged cards.
++    const refsById = list.map(ref => {
++      const x = needByRef(ref);
++      return { ref, id: x?.id, card: x && cardRefOf(x) };
++    });
++    const keys = new Set(refsById.map(x => x.id).filter(Boolean));
++    const edges = [];
++    for (const id of keys) {
++      const after = needs.get(id)?.after ?? [];
++      edges.push({ id, after });
++      for (const key of after) keys.add(key);
+     }
+-    if (ids.length > MAX_AFTER) throw new Error(`a card waits for at most ${MAX_AFTER} others`);
+-    // Through the cards it would wait for, back to itself: a loop that never starts.
+-    const seen = new Set();
+-    const walk = (id) => {
+-      if (id === n.id) return true;
+-      if (seen.has(id)) return false;
+-      seen.add(id);
+-      return (needs.get(id)?.after ?? []).some(walk);
+-    };
+-    for (const id of ids) if (walk(id)) throw new Error(`${cardRefOf(needs.get(id)) || id} already waits for this card: they would wait for each other`);
+-    return ids;
++    return rustCall('bots.board.dependencies', { id: n.id, refs: refsById, edges });
+   }
+   /** Who takes a waiting card when it starts: a bot by @handle, id or name, or '' for the dispatcher. */
+   const startWithOf = (ref) => {
+@@ -2353,7 +2635,7 @@
+   /** Set what a card waits for (and who takes it then): only a card in To do waits. */
+   function waitCard(n, { after, startWith } = {}) {
+     const ids = after === undefined ? n.after ?? [] : checkAfter(n, after);
+-    if (ids.length && needStatusOf(n).status !== 'todo') throw new Error('only a card in To do waits for others: this one is under way already');
++    rustCall('bots.board.canWait', { waiting: !!ids.length, status: ids.length ? needStatusOf(n).status : undefined });
+     const next = needs.wait(n.id, { after: ids, startWith: startWith === undefined ? n.startWith ?? '' : startWithOf(startWith) });
+     scheduleWaiting();
+     return next;
+@@ -2364,7 +2646,6 @@
+   // A card whose start failed is tried again at the next upkeep, not at once (its restore is a change too);
+   // the board says why it has not started (`afterError`), and a change the person saves tries it again at once.
+   const startFailed = new Map();
+-  const RETRY_WAITING_MS = 4 * 60_000;
+   function scheduleWaiting() {
+     if (waitingTimer) return;
+     waitingTimer = setTimer(() => {
+@@ -2375,8 +2656,11 @@
+   }
+   async function startWaiting() {
+     for (const n of needs.list()) {
+-      if (!n.todo || !n.after?.length || startingNow.has(n.id)) continue;
+-      if (nowMs() - (startFailed.get(n.id)?.at ?? 0) < RETRY_WAITING_MS) continue;
++      if (!n.after?.length) continue;
++      if (!rustCall('bots.board.canStart', {
++        todo: !!n.todo, waiting: !!n.after?.length, busy: startingNow.has(n.id),
++        now: nowMs(), failedAt: startFailed.get(n.id)?.at,
++      })) continue;
+       const { state, list } = afterState(n);
+       if (state !== 'ready') continue;
+       startingNow.add(n.id);
+@@ -2469,7 +2753,7 @@
+       ...(n.images?.length ? { images: imageViews(n.images) } : {}),
+       ...(n.files?.length ? { files: n.files } : {}),
+       asks: n.asks,
+-      tickets: list.map(ticketRow),
++      tickets: ticketRows(list),
+       results,
+     };
+   }
+@@ -2480,12 +2764,14 @@
    };
    /** Drop a need: its open tasks stop, and it shows as dropped. */
    function dropNeed(n, by) {
@@ -881,7 +978,7 @@
      return needs.close(n.id, { by, outcome: 'done' });
    }
    /** Where a need was asked, from the task that serves it. */
-@@ -2628,13 +2913,6 @@
+@@ -2628,13 +2914,6 @@
      } catch {
        // A title is cosmetic.
      }
@@ -895,7 +992,7 @@
      return agent;
    }
  
-@@ -2650,8 +2928,16 @@
+@@ -2650,8 +2929,16 @@
     */
    async function launch(t) {
      try {
@@ -912,7 +1009,7 @@
        if (!now || now.ended || now.startedAt) {
          // Its Session stays known to it, so upkeep archives it with the ticket.
          if (now && !now.startedAt && !now.sessionId) tickets.patch(now.id, { sessionId: agent.session.id });
-@@ -2659,7 +2945,7 @@
+@@ -2659,7 +2946,7 @@
          return false;
        }
        const started = tickets.start(t.id, { sessionId: agent.session.id });
@@ -921,7 +1018,7 @@
        return true;
      } catch (error) {
        const reason = String(error?.message ?? error);
-@@ -2667,7 +2953,9 @@
+@@ -2667,7 +2954,9 @@
        slots.release(t.id);
        // Stopped while it was starting: it stays as the person left it.
        if (tickets.get(t.id)?.ended) return false;
@@ -932,7 +1029,7 @@
        if (failed && !quietFailures.has(t.id)) void notifyRequester(failed, `[Failed] Task ${t.id} (${handleOf(t.botId)}: ${t.title}) could not start: ${reason}`, { key: `failed:${t.id}:${failed.ended.at}` });
        return false;
      }
-@@ -2682,75 +2970,58 @@
+@@ -2682,75 +2971,58 @@
    async function toTicket(t, { content, source, key, human = false }) {
      const waiting = parkedOf(tickets.get(t.id) ?? t);
      if (waiting.some((m) => m.key === key)) return { parked: true };
@@ -1045,7 +1142,7 @@
  
    /** The Agent of whoever asked for a ticket: a parent ticket's Session, or a bot's current home. */
    async function requesterAgent(t) {
-@@ -2775,15 +3046,152 @@
+@@ -2775,15 +3047,152 @@
      // The asking bot may have started a new topic since: its report goes to the conversation it has now.
      if (bot && bot.sessionId !== r.sessionId) return agentOf(bot);
      return (await resolveId(r.sessionId)) ?? (bot ? agentOf(bot) : null);
@@ -1090,8 +1187,8 @@
 +      key: notice.key, id: t.id, at: report?.at, panel: !!notice.directPanel, dispatch: !!t.dispatchKey,
 +      wake: !!t.wakeRequesterOnEnd, by: t.ended?.by, outcome: t.ended?.outcome, endedAt: t.ended?.at, ...extra,
 +    });
-+  }
-+
+   }
+ 
 +  async function deliverReportNotice(t, notice) {
 +    const action = reportNoticeAction(t, notice);
 +    if (action === 'ack') {
@@ -1153,8 +1250,8 @@
 +        }
 +      }
 +    }
-   }
- 
++  }
++
 +  // Hints carry no ticket contents and never establish that a delivery succeeded.
 +  // Startup and upkeep also reconcile notices if either plugin missed an event.
 +  ctx.on('dsh-im/weixin-ticket-deliveries-updated', () => recoverRequesterNotices(true), { global: true });
@@ -1202,15 +1299,23 @@
      } catch (error) {
        ctx.logger?.warn?.(`bots: a notice about task ${t.id} did not reach its requester: ${error?.message ?? error}`);
        return false;
-@@ -2815,6 +3223,7 @@
- 
+@@ -2816,10 +3225,11 @@
    /** Who may add to a ticket from `sessionId`: its requester (or the requesting bot from its current home), or the router. */
    function mayAppend(t, sender, sessionId) {
-+    if (collaborationTicket(t)) return false;
      const r = t.requester ?? {};
-     if (r.sessionId === sessionId) return true;
-     // The asking bot's home, or a thread of it (Bots 0.10): the person may carry a task on there.
-@@ -2831,7 +3240,7 @@
+-    if (r.sessionId === sessionId) return true;
+-    // The asking bot's home, or a thread of it (Bots 0.10): the person may carry a task on there.
+-    if (sender && r.botId === sender.id && !r.ticketId && isHomeOf(sender, sessionId)) return true;
+-    return Boolean(sender) && isRouterHome(sender, sessionId);
++    return rustCall('bots.governance.append', {
++      collaboration: !!collaborationTicket(t), same: r.sessionId === sessionId,
++      author: !!sender && r.botId === sender.id, nested: !!r.ticketId,
++      home: !!sender && isHomeOf(sender, sessionId), router: !!sender && isRouterHome(sender, sessionId),
++    });
+   }
+ 
+   /**
+@@ -2831,7 +3241,7 @@
     * take the extra one); until then it waits on the ticket. A message whose `key` was delivered (or
     * parked) already changes nothing: a replay after a restart neither reopens nor wakes the ticket.
     */
@@ -1219,7 +1324,7 @@
      const body = String(text ?? '').trim();
      if (body === '' && !refs.length && !files.length) throw new Error('text must not be empty');
      if (t.archivedAt) throw new Error(`task ${t.id} is archived; open a new task instead`);
-@@ -2844,7 +3253,15 @@
+@@ -2844,7 +3254,15 @@
        const target = store.get(t.botId);
        if (target && !admitPair(sender.id, target.id)) throw pairRefusal(sender, target);
      }
@@ -1236,7 +1341,7 @@
      if (cur.ended) {
        const back = tickets.resume(cur.id, { force });
        if (back === null) throw new Error(`task ${t.id} was stopped by the user; it stays stopped (open a new task if the work is still wanted)`);
-@@ -2863,9 +3280,10 @@
+@@ -2863,9 +3281,10 @@
      const who = sender ? `@${sender.handle} (${sender.name})` : 'the user';
      if (!cur.startedAt) {
        // Images go with the task's assignment, after those it had.
@@ -1248,7 +1353,7 @@
        cur = tickets.patch(cur.id, { text: `${cur.text}\n\n--- Added by ${who} ---\n${body || wordless(refs)}${context ? `\n\n${context}` : ''}`, ...more }) ?? cur;
        void pump();
        return cur;
-@@ -2888,6 +3306,7 @@
+@@ -2888,6 +3307,7 @@
              : []),
        ...fileBlocks(files),
        ...imageBlocks(refs),
@@ -1256,24 +1361,29 @@
      ];
      // A person's follow-up may take the extra slot (new work cannot crowd it out); a bot's may not.
      await toTicket(cur, { content, source: sender && senderSessionId ? { kind: 'agent-message', form: 'relay', senderSessionId } : { kind: 'user' }, key: key || `msg:${cur.id}:${randomUUID()}`, human: human && !sender });
-@@ -2909,11 +3328,13 @@
+@@ -2909,21 +3329,31 @@
     * once the ticket exists and before it starts (the dispatcher counts it toward a need there, which
     * may file it under a project).
     */
 -  async function openTicket(sender, target, text, senderSessionId, { title, thread: chosen, relay = false, projectId = '', onCreate = null, images: refs = [], files = [] } = {}) {
 +  async function openTicket(sender, target, text, senderSessionId, { dispatchCall, title, thread: chosen, relay = false, projectId = '', onCreate = null, images: refs = [], files = [], fileAttachments = [], mediaScope, investigation: requestedInvestigation } = {}) {
      const body = String(text ?? '').trim();
-     if (body === '') throw new Error('text must not be empty');
-     // The dispatcher only hands out (Bots 0.10; 0.9 let it hand work to itself): the work goes to a teammate.
+-    if (body === '') throw new Error('text must not be empty');
+-    // The dispatcher only hands out (Bots 0.10; 0.9 let it hand work to itself): the work goes to a teammate.
 -    if (sender.id === target.id) {
-+    const engineeringSelfAssignment = requestedInvestigation?.phase === 'coordinate' &&
-+      sender.team === 'dev' && sender.lead && isHomeOf(sender, senderSessionId);
-+    if (sender.id === target.id && !engineeringSelfAssignment) {
-       throw new Error(
-         isRouterHome(sender, senderSessionId)
-           ? 'you are the dispatcher: hand the work to a teammate, the closest fit (any of them can look things up and write); answer yourself only from what you already know'
-@@ -2924,6 +3345,22 @@
-     if (isRouter(target)) throw new Error(`@${target.handle} is the dispatcher and takes no tasks; message it without a task, or give the work to the teammate who does it`);
+-      throw new Error(
+-        isRouterHome(sender, senderSessionId)
+-          ? 'you are the dispatcher: hand the work to a teammate, the closest fit (any of them can look things up and write); answer yourself only from what you already know'
+-          : 'a bot cannot message itself',
+-      );
+-    }
+-    // Nor does it take tasks from its teammates (0.10.1): their messages go into its conversation (bot_send_message).
+-    if (isRouter(target)) throw new Error(`@${target.handle} is the dispatcher and takes no tasks; message it without a task, or give the work to the teammate who does it`);
++    rustCall('bots.governance.assignment', {
++      body: !!body, same: sender.id === target.id, phase: requestedInvestigation?.phase, team: sender.team,
++      lead: sender.lead === true, home: isHomeOf(sender, senderSessionId), router: isRouterHome(sender, senderSessionId),
++      targetRouter: isRouter(target), target: target.handle,
++    });
      if (!service(ctx, 'sessionController')) throw new Error('tasks need the Web profile (no session controller here)');
      const parent = ticketOf(senderSessionId);
 +    let investigation;
@@ -1295,7 +1405,7 @@
      const { origin, thread } = originOfTurn(senderSessionId, chosen);
      if (!admitPair(sender.id, target.id)) throw pairRefusal(sender, target);
      const t = tickets.create({
-@@ -2935,9 +3372,12 @@
+@@ -2935,9 +3365,12 @@
        threads: thread ? [thread] : [],
        relay,
        projectId: parent?.projectId || projectId,
@@ -1309,7 +1419,7 @@
      store.log({ from: sender.id, to: target.id, text: body, kind: 'dm', ticket: t.id, ...topicFieldsOf(t), ...imageIdsOf(refs), ...filesOf(files) });
      if (onCreate) {
        try {
-@@ -2948,49 +3388,105 @@
+@@ -2948,49 +3381,105 @@
      }
      quietFailures.add(t.id);
      try {
@@ -1430,7 +1540,7 @@
    }
  
    /** A person's message to a ticket that its worker has not read yet: parked for a slot, or pending in its conversation. */
-@@ -3007,7 +3503,7 @@
+@@ -3007,7 +3496,7 @@
     * the chat belongs to. Returns `{where}` (how the place reads), or null when it cannot be reached
     * (the report then goes to whoever asked, as in 0.8).
     */
@@ -1439,7 +1549,7 @@
      // Where the person carries the task on (a thread opened on it, Bots 0.10), else where it came from.
      const key = t.showIn || t.origin?.threadKey;
      if (!key) return null;
-@@ -3017,7 +3513,7 @@
+@@ -3017,7 +3506,7 @@
      const body = String(report.text ?? '').trim();
      if (isPanelThread(key)) {
        const topic = panelTopicOf(key);
@@ -1448,7 +1558,7 @@
        return { where: threadLabel({ threadKey: key, ...(topic ? { threadTitle: store.message(topic)?.text } : {}) }) };
      }
      const signed = worker && owner && worker.id !== owner.id ? `【${worker.name}】\n${body}` : body;
-@@ -3028,14 +3524,29 @@
+@@ -3028,14 +3517,29 @@
        ctx.logger?.warn?.(`bots: the report on task ${t.id} was not posted to its chat: ${error?.message ?? error}`);
      }
      if (!sent) return null;
@@ -1481,7 +1591,7 @@
      if (next.sessionId) {
        try {
          agents()?.get?.(next.sessionId)?.cancel?.(by === 'user' ? { kind: 'user' } : { kind: 'hook', reason: `bots: task ${t.id} ${outcome === 'done' ? 'closed' : 'stopped'}` });
-@@ -3045,10 +3556,7 @@
+@@ -3045,10 +3549,7 @@
      }
      if (wasOpen) ticketEnded(next);
      else slots.release(next.id);
@@ -1493,7 +1603,7 @@
      return next;
    }
  
-@@ -3062,23 +3570,30 @@
+@@ -3062,23 +3563,30 @@
      if (back === null && sender && !t.archivedAt) throw new Error(`task ${t.id} was stopped by the user; it stays stopped (open a new task if the work is still wanted)`);
      if (!back) throw new Error(`task ${t.id} is archived; open a new task instead`);
      tickets.touch(back.id, sender ? { requester: true } : { human: true });
@@ -1531,7 +1641,7 @@
    }
  
    // --- the task watchdog (PLAN-0.8 §4.5): deterministic rules from lib/watchdog.mjs ---------------
-@@ -3089,24 +3604,99 @@
+@@ -3089,59 +3597,137 @@
     * `jobs.list`) and its subagents still running (`subagents.listChildren`, or `listDescendants` as
     * Harness 0.2.2 has it). Nothing is waited for; a service that is missing counts nothing.
     */
@@ -1561,6 +1671,12 @@
      return n;
    }
  
+-  /** The time a bot's home last spoke to a person (a reply in the timeline), for reminders. */
+-  function lastReplyAt(botId) {
+-    const rows = store.messages({ bot: botId, limit: 2000 });
+-    // Plain text that reached no chat (`notSent`: the turn had several) told nobody, nor did the notice of a failed turn.
+-    for (let i = rows.length - 1; i >= 0; i -= 1) if (rows[i].from === botId && rows[i].kind === 'reply' && !rows[i].notSent && !rows[i].error) return Number(rows[i].at) || 0;
+-    return 0;
 +  // A handoff concludes a model turn only while its requester can safely resume in this session.
 +  function readyToWait(t, exec) {
 +    const agent = exec.agent;
@@ -1577,8 +1693,35 @@
 +      stage: t && stageOf(t), parked: t && parkedOf(t).length,
 +      parent: parent && { ended: !!parent.ended, archivedAt: parent.archivedAt },
 +    });
-+  }
-+
+   }
+ 
+-  /** One watchdog pass (the 5-minute sweep): status checks, stalls, and reminders for requesters with nothing left to wait for. */
+-  async function watch(now = nowMs()) {
+-    const stallMinutes = settings.get().tickets.stallMinutes;
+-    const open = tickets.open();
+-    const items = [];
+-    for (const t of open) {
+-      // A ticket whose messages wait for a slot is `queued`: it is not judged until it has one. One
+-      // waiting for the person's answer to its question is not quiet either.
+-      const stage = stageOf(t);
+-      if (stage !== 'working' || askingIn(t.sessionId)) continue;
+-      const status = agentStatusOf(t.sessionId);
+-      // A sub-task still working (or waiting for a slot) is this ticket's background work too: it waits for its report.
+-      const children = tickets.children(t.id).filter((c) => ['working', 'queued'].includes(stageOf(c))).length;
+-      items.push({ ticket: t, stage, agentStatus: status, backgroundJobs: status === 'idle' ? children + (t.sessionId ? await backgroundOf(t.sessionId) : 0) : 0 });
+-    }
+-    for (const action of checkTickets(items, { stallMinutes }, now)) {
+-      const t = tickets.get(action.ticketId);
+-      if (!t || t.ended) continue;
+-      try {
+-        if (action.kind === 'nudge') {
+-          tickets.patch(t.id, { nudgedAt: now });
+-          await toTicket(t, { content: [{ type: 'text', text: nudgeText(t) }], source: sourceFrom(t.requester), key: `nudge:${t.id}:${now}` });
+-        } else {
+-          const stalled = tickets.patch(t.id, { stalledAt: now });
+-          store.log({ from: t.botId, to: t.requester?.botId ?? 'user', text: `Task ${t.id} stalled: no report after a status check.`, kind: 'dm', ticket: t.id, status: 'stalled', ...topicFieldsOf(t) });
+-          if (slots.release(t.id)) void pump();
+-          // A ticket the user asked for has no Session to tell: the panel shows it (attention).
 +  // End an explicit progress/wait step after all the actions it promised have committed.
 +  function canWaitForChild(t, exec) {
 +    const session = exec.agent?.session;
@@ -1636,31 +1779,58 @@
 +    else for (const id of newlyMarked) tickets.patch(id, { wakeRequesterOnEnd: undefined });
 +  }
 +
-   /** The time a bot's home last spoke to a person (a reply in the timeline), for reminders. */
-   function lastReplyAt(botId) {
-     const rows = store.messages({ bot: botId, limit: 2000 });
-@@ -3128,7 +3718,10 @@
-       const status = agentStatusOf(t.sessionId);
-       // A sub-task still working (or waiting for a slot) is this ticket's background work too: it waits for its report.
-       const children = tickets.children(t.id).filter((c) => ['working', 'queued'].includes(stageOf(c))).length;
--      items.push({ ticket: t, stage, agentStatus: status, backgroundJobs: status === 'idle' ? children + (t.sessionId ? await backgroundOf(t.sessionId) : 0) : 0 });
++  /** The time a bot's home last spoke to a person (a reply in the timeline), for reminders. */
++  function lastReplyAt(botId) {
++    const rows = store.messages({ bot: botId, limit: 2000 });
++    // Plain text that reached no chat (`notSent`: the turn had several) told nobody, nor did the notice of a failed turn.
++    for (let i = rows.length - 1; i >= 0; i -= 1) if (rows[i].from === botId && rows[i].kind === 'reply' && !rows[i].notSent && !rows[i].error) return Number(rows[i].at) || 0;
++    return 0;
++  }
++
++  /** One watchdog pass (the 5-minute sweep): status checks, stalls, and reminders for requesters with nothing left to wait for. */
++  async function watch(now = nowMs()) {
++    const stallMinutes = settings.get().tickets.stallMinutes;
++    const open = tickets.open();
++    const items = [];
++    for (const t of open) {
++      // A ticket whose messages wait for a slot is `queued`: it is not judged until it has one. One
++      // waiting for the person's answer to its question is not quiet either.
++      const stage = stageOf(t);
++      if (stage !== 'working' || askingIn(t.sessionId)) continue;
++      const status = agentStatusOf(t.sessionId);
++      // A sub-task still working (or waiting for a slot) is this ticket's background work too: it waits for its report.
++      const children = stagesOf(tickets.children(t.id)).filter(s => s === 'working' || s === 'queued').length;
 +      const background = status === 'idle' && t.sessionId ? await backgroundOf(t.sessionId) : 0;
 +      // Native background jobs may finish after their parent has already gone idle.
 +      if (children && !background && status === 'idle') await ticketIdle(t, agents()?.get?.(t.sessionId), true);
 +      items.push({ ticket: t, stage, agentStatus: status, backgroundJobs: status === 'idle' ? children + background : 0 });
-     }
-     for (const action of checkTickets(items, { stallMinutes }, now)) {
-       const t = tickets.get(action.ticketId);
-@@ -3139,7 +3732,7 @@
-           await toTicket(t, { content: [{ type: 'text', text: nudgeText(t) }], source: sourceFrom(t.requester), key: `nudge:${t.id}:${now}` });
-         } else {
-           const stalled = tickets.patch(t.id, { stalledAt: now });
--          store.log({ from: t.botId, to: t.requester?.botId ?? 'user', text: `Task ${t.id} stalled: no report after a status check.`, kind: 'dm', ticket: t.id, status: 'stalled', ...topicFieldsOf(t) });
++    }
++    for (const action of checkTickets(items, { stallMinutes }, now)) {
++      const t = tickets.get(action.ticketId);
++      if (!t || t.ended) continue;
++      try {
++        if (action.kind === 'nudge') {
++          tickets.patch(t.id, { nudgedAt: now });
++          await toTicket(t, { content: [{ type: 'text', text: nudgeText(t) }], source: sourceFrom(t.requester), key: `nudge:${t.id}:${now}` });
++        } else {
++          const stalled = tickets.patch(t.id, { stalledAt: now });
 +          if (!collaborationTicket(t)) store.log({ from: t.botId, to: t.requester?.botId ?? 'user', text: `Task ${t.id} stalled: no report after a status check.`, kind: 'dm', ticket: t.id, status: 'stalled', ...topicFieldsOf(t) });
-           if (slots.release(t.id)) void pump();
-           // A ticket the user asked for has no Session to tell: the panel shows it (attention).
++          if (slots.release(t.id)) void pump();
++          // A ticket the user asked for has no Session to tell: the panel shows it (attention).
            if (stalled.requester?.kind === 'session') await notifyRequester(stalled, stalledNoticeText(stalled, cardCtx()), { key: `stalled:${t.id}:${now}` });
-@@ -3215,9 +3808,10 @@
+         }
+       } catch (error) {
+@@ -3162,7 +3748,8 @@
+     };
+     // A task that answers the person itself (Bots 0.9) leaves its requester nothing to pass on.
+     const relayed = all.filter((t) => !reportsGoDirect(t));
+-    for (const r of requesterReminders(relayed.map((t) => ({ ticket: t, stage: stageOf(t) })), facts, now)) {
++    const stages = stagesOf(relayed);
++    for (const r of requesterReminders(relayed.map((t, i) => ({ ticket: t, stage: stages[i] })), facts, now)) {
+       const list = r.ticketIds.map((id) => tickets.get(id)).filter(Boolean);
+       if (!list.length) continue;
+       try {
+@@ -3215,9 +3802,10 @@
        retryTimers.set(t.id, timer);
        return;
      }
@@ -1673,7 +1843,7 @@
      ticketEnded(failed);
      if (failed.requester?.kind === 'session') void notifyRequester(failed, failedNoticeText(failed, cardCtx()), { key: `failed:${failed.id}:${failed.ended.at}` });
    }
-@@ -3236,6 +3830,7 @@
+@@ -3236,6 +3824,7 @@
        const owner = event?.job?.owner ?? event?.owner;
        const t = owner ? ticketOf(owner) : undefined;
        if (t && (event.type === 'registered' || event.type === 'settled')) tickets.touch(t.id);
@@ -1681,7 +1851,7 @@
      });
      if (typeof off !== 'function') return;
      if (typeof scope.effect === 'function') scope.effect(() => off, 'bots: task background jobs');
-@@ -3285,12 +3880,14 @@
+@@ -3285,12 +3874,14 @@
          // own id keeps one still in the inbox from doubling.
          const neverTook = Array.isArray(events) && events.length < HISTORY_TAIL && !events.some((e) => e?.type === 'user/message');
          if (info.created) {
@@ -1699,7 +1869,7 @@
          }
        } catch (error) {
          ctx.logger?.warn?.(`bots: recovering task ${t.id}: ${error?.message ?? error}`);
-@@ -3304,6 +3901,7 @@
+@@ -3304,6 +3895,7 @@
      scheduleWaiting();
      const hours = settings.get().tickets.archiveHours;
      for (const t of tickets.list({ open: false, archived: false })) {
@@ -1707,7 +1877,7 @@
        if (now - (t.ended?.at ?? 0) < hours * 3_600_000) continue;
        if (t.sessionId && (openTasks.has(t.sessionId) || agents()?.get?.(t.sessionId)?.status === 'running')) continue;
        if (t.sessionId) {
-@@ -3319,7 +3917,10 @@
+@@ -3319,7 +3911,10 @@
        slots.release(t.id);
      }
      // Threads quiet for a day leave the sidebar; a new reply brings one back (Bots 0.10).
@@ -1718,7 +1888,7 @@
        if (openTasks.has(d.sessionId) || agents()?.get?.(d.sessionId)?.status === 'running') continue;
        uninstall(d.sessionId);
        forgetSession(d.sessionId);
-@@ -3332,6 +3933,9 @@
+@@ -3332,6 +3927,9 @@
          ctx.logger?.warn?.(`bots: archiving a thread of @${store.get(d.botId)?.handle ?? '?'}: ${error?.message ?? error}`);
        }
      }
@@ -1728,7 +1898,19 @@
      await watch(now);
      tickets.flush();
      tickets.prune();
-@@ -3346,6 +3950,9 @@
+@@ -3340,12 +3938,20 @@
+   }
+ 
+   // Only tickets already working at startup need recovery. New work can arrive before the timer fires.
+-  const workingAtStartup = tickets.open().filter((t) => stageOf(t) === 'working').map((t) => t.id);
++  function workingTicketIds() {
++    const open = tickets.open();
++    const stages = stagesOf(open);
++    return open.filter((_t, i) => stages[i] === 'working').map(t => t.id);
++  }
++  const workingAtStartup = workingTicketIds();
+   for (const id of workingAtStartup) slots.acquire(id);
+   /** The startup pass, once: recovery notes, then the queue. Resolves when done (tests wait on it). */
    let startupDone = null;
    const startup = () => (startupDone ??= recoverTickets()
      .catch((error) => ctx.logger?.warn?.(`bots: task recovery: ${error?.message ?? error}`))
@@ -1738,26 +1920,10 @@
      .then(() => migrateTeams())
      .catch((error) => ctx.logger?.warn?.(`bots: team migration: ${error?.message ?? error}`))
      .then(() => pump())
-@@ -3525,26 +4132,97 @@
+@@ -3525,11 +4131,82 @@
     * with bot_send_message (`ticket`), and `acted`, any other bot_send_message (a new task, say).
     */
    const turnState = new Map();
--  /**
--   * Closing words that reach no one: the turn's only inputs were reports, and all the bot did about
--   * them was answer those tasks. Anything more (a person in the turn, a new task) and its text is a
--   * message to the person.
--   */
--  const closingOnly = (sessionId) => {
--    const st = turnState.get(sessionId);
--    return Boolean(st) && !st.other && st.reports.size > 0 && st.answers.size > 0 && !st.acted;
--  };
--  /** What a turn answers that the person reads: their message, a report passed on to them, a scheduled run. */
--  const NOTICE_TRIGGERS = new Set(['user', 'report', 'schedule']);
--  /**
--   * A home or thread turn ended in an error once Harness's own retries were spent (the model
--   * could not be reached, say). The person hears so where the answer would have gone, the panel
--   * and the turn's chats; otherwise the chat just goes quiet. A model that answered with nothing
--   * ends its turn quietly as before, and a stopped turn says nothing.
 +  // A home turn starts unconfirmed; only a direct composer input confirms it.
 +  const teamCreationTurns = new Map();
 +  // A router may steer several conversations into one model turn. Scope each source's
@@ -1825,27 +1991,20 @@
 +    return { images: imageRefs(plan.images), files: selected.files.map(i => files[i]),
 +      fileAttachments: selected.attachments.map(i => fileAttachments[i]), mediaScope: plan.route };
 +  }
-+  /**
-+   * Closing words that reach no one: the turn's only inputs were reports, and all the bot did about
-+   * them was answer those tasks. Anything more (a person in the turn, a new task) and its text is a
-+   * message to the person.
+   /**
+    * Closing words that reach no one: the turn's only inputs were reports, and all the bot did about
+    * them was answer those tasks. Anything more (a person in the turn, a new task) and its text is a
+    * message to the person.
     */
 +  const receiptOnly = (sessionId) => {
 +    const st = turnState.get(sessionId);
 +    return Boolean(st?.receipt && !st.actionableInput);
 +  };
-+  const closingOnly = (sessionId) => {
-+    const st = turnState.get(sessionId);
-+    return Boolean(st) && !st.other && st.reports.size > 0 && st.answers.size > 0 && !st.acted;
-+  };
-+  /** What a turn answers that the person reads: their message, a report passed on to them, a scheduled run. */
-+  const NOTICE_TRIGGERS = new Set(['user', 'report', 'schedule']);
-+  /**
-+   * A home or thread turn ended in an error once Harness's own retries were spent (the model
-+   * could not be reached, say). The person hears so where the answer would have gone, the panel
-+   * and the turn's chats; otherwise the chat just goes quiet. A model that answered with nothing
-+   * ends its turn quietly as before, and a stopped turn says nothing.
-+   */
+   const closingOnly = (sessionId) => {
+     const st = turnState.get(sessionId);
+     return Boolean(st) && !st.other && st.reports.size > 0 && st.answers.size > 0 && !st.acted;
+@@ -3544,7 +4221,7 @@
+    */
    function failedTurnNotice(bot, sessionId, event) {
      const reason = event.data?.reason;
 -    if (reason?.kind !== 'error') return;
@@ -1853,7 +2012,7 @@
      const error = reason.error ?? reason.failure;
      if (isEmptyResponse(error)) return;
      const why = trigger.get(sessionId);
-@@ -3592,11 +4270,132 @@
+@@ -3592,11 +4269,132 @@
      trigger.delete(sessionId);
      answered.delete(sessionId);
      turnState.delete(sessionId);
@@ -1986,7 +2145,7 @@
    /** The tickets a relay is about, from its message id (`bots:report:<id>:…`) or its sender (a ticket Session). */
    function relayTickets(message) {
      const id = String(message?.id ?? '');
-@@ -3611,7 +4410,16 @@
+@@ -3611,7 +4409,16 @@
    const reminded = new Map();
    /** sessionId → the seq of its latest event: where a tool's chat message was said, as an anchor. */
    const lastSeq = new Map();
@@ -2003,7 +2162,7 @@
      if (Number.isSafeInteger(event?.seq) && session?.id) lastSeq.set(session.id, event.seq);
      // A thread's Session starts with its source's events; should Harness ever report them, they were logged already.
      const forkedFrom = session?.id ? discussions.bySession(session.id)?.source : undefined;
-@@ -3626,16 +4434,61 @@
+@@ -3626,16 +4433,61 @@
        bot = botOfSession(session?.id);
        if (!bot || !event) return;
        ticket = ticketOf(session.id);
@@ -2066,7 +2225,7 @@
          } else if (event.type === 'turn/end') {
            channels.noteTurnEnd(session.id);
            // A turn that went through ends a run of temporary errors.
-@@ -3646,7 +4499,14 @@
+@@ -3646,7 +4498,14 @@
          const id = String(event.data?.id ?? '');
          // The Harness tells a session about task edits made elsewhere; that is not a delivery.
          if (kind === 'schedule' && /^\[SCHEDULE CHANGE\]/.test(textOf(event.data.content))) kind = 'schedule-notice';
@@ -2082,7 +2241,7 @@
            // A follow-up went to its tasks directly, or a report went to the person (injected notes that
            // woke nothing): no input of the turn.
            kind = 'followup-notice';
-@@ -3658,13 +4518,13 @@
+@@ -3658,13 +4517,13 @@
            trigger.set(session.id, isReport ? 'report' : kind);
            answered.delete(session.id);
            const st = turnState.get(session.id) ?? { other: false, reports: new Set() };
@@ -2097,7 +2256,7 @@
            turnState.set(session.id, st);
            // The router's list of open needs before a chat message is context, not what the person said.
            let said = kind === 'user' ? withoutNeedsLine(textOf(event.data.content)) : textOf(event.data.content);
-@@ -3673,9 +4533,17 @@
+@@ -3673,9 +4532,17 @@
            const typed = panelId ? store.message(panelId) : undefined;
            if (typed) said = typedText = typed.text;
            // The files it references: the work this turn hands out carries them, as it does the images.
@@ -2116,7 +2275,7 @@
            if (typed && home) {
              discussions.anchor(messageRef(typed.id), { sessionId: session.id, seq: event.seq });
              st.anchored = [...(st.anchored ?? []), messageRef(typed.id)];
-@@ -3702,7 +4570,12 @@
+@@ -3702,7 +4569,12 @@
              // The answer quotes the message that started the task, not whatever was said there last.
              channels.noteInput(session.id, { threadKey: key, origin: { ...(t.origin?.who ? { who: t.origin.who } : {}), ...(th?.label ? { label: th.label } : {}), ...(t.origin?.replyTo ? { replyTo: t.origin.replyTo } : {}) }, ticket: t.id });
            }
@@ -2130,7 +2289,7 @@
            // The cards the person names, so the dispatcher may start one in To do they name (Bots 0.13).
            const refsOf = (text) => {
              const named = cardsNamed(text).map((n) => n.id);
-@@ -3720,7 +4593,7 @@
+@@ -3720,7 +4592,7 @@
              // A GitHub issue filed as a card (Bots 0.14): the chat links the card, and the dispatcher's work counts toward it.
              const issueCard = issueDeliveries.get(id);
              issueDeliveries.delete(id);
@@ -2139,7 +2298,7 @@
              asked(logged);
              if (home) {
                const refs = [messageRef(logged.id)];
-@@ -3759,7 +4632,7 @@
+@@ -3759,7 +4631,7 @@
          // The panel as a whole had an input too (the person there, a task from no chat): the closing words are its answer.
          const panelToo = plan.origins.some((o) => !isTopicThread(o.threadKey));
          const allAnswered = topicsOfTurn.length > 0 && unanswered.length === 0 && !panelToo;
@@ -2148,7 +2307,7 @@
          if (text && !hidden) {
            // To the turn's one chat Thread; with several (or the panel and a chat) it stays in the panel,
            // and bot_reply says where each answer goes.
-@@ -3772,7 +4645,9 @@
+@@ -3772,7 +4644,9 @@
            const topic = isPanelThread(thread) ? panelTopicOf(thread) : '';
            // Marked as sent nowhere while a chat of the turn still waits for its answer.
            const choices = plan.mode === 'choose' && unanswered.length ? plan.origins.filter((o) => o.kind !== 'panel').map((o) => o.threadKey) : [];
@@ -2159,7 +2318,7 @@
            if (home) {
              discussions.anchor(messageRef(logged.id), at);
              if (sent && sent.kind !== 'panel') discussions.anchor(sent.threadKey, at);
-@@ -3852,7 +4727,7 @@
+@@ -3852,7 +4726,7 @@
        if (sid && payload.status === 'idle') activity.clear(sid);
        if (sid && payload.status === 'idle' && openTasks.has(sid)) settleSoon(sid, 300);
        else if (sid && payload.status === 'idle' && memoStale.delete(sid)) memoText.delete(sid);
@@ -2168,7 +2327,7 @@
      } catch {
        // Ignored.
      }
-@@ -3974,11 +4849,11 @@
+@@ -3974,12 +4848,16 @@
     */
    function approvalRequest(request, next) {
      const sessionId = request?.agent?.session?.id;
@@ -2178,11 +2337,52 @@
      const ticket = ticketOf(sessionId);
      const tool = typeof request.toolName === 'string' ? request.toolName.trim() : '';
 -    if (bot.autoApprove === true) {
-+    if (bot.autoApprove === true && tool !== DESKTOP_TOOL && tool !== SCREENSHOT_TOOL) {
-       if (request.signal instanceof AbortSignal && request.signal.aborted) return Promise.resolve('cancelled');
+-      if (request.signal instanceof AbortSignal && request.signal.aborted) return Promise.resolve('cancelled');
++    const decision = rustCall('bots.governance.approval', {
++      enabled: bot.autoApprove === true, tool: tool.isWellFormed() ? tool : null, interactive: [DESKTOP_TOOL, SCREENSHOT_TOOL],
++      aborted: request.signal instanceof AbortSignal && request.signal.aborted,
++    });
++    if (decision === 'cancelled') return Promise.resolve('cancelled');
++    if (decision === 'allowed-once') {
        ctx.logger?.info?.(`bots: allowed ${tool || 'a tool'} for @${bot.handle} without asking (approves tools automatically)${ticket ? ` in task ${ticket.id}` : ''}`);
        return Promise.resolve('allowed-once');
-@@ -4093,7 +4968,7 @@
+     }
+@@ -4039,25 +4917,6 @@
+     for (const a of asks.values()) if (a.continued && a.sessionId === session?.id && a.callId === source.callId) asks.delete(a.id);
+   });
+ 
+-  /** One item per question, ids matching; labels among its options; a single-select question takes one answer. A reason when not. */
+-  function checkAnswers(questions, answers) {
+-    if (!Array.isArray(answers) || answers.length !== questions.length) return `give one answer for each of the ${questions.length} question(s)`;
+-    const out = [];
+-    for (const q of questions) {
+-      const mine = answers.filter((a) => a && typeof a === 'object' && a.id === q.id);
+-      if (mine.length !== 1) return `answer question "${q.id}" exactly once`;
+-      const a = mine[0];
+-      if (!Array.isArray(a.selected) || a.selected.some((s) => typeof s !== 'string')) return `"selected" of question "${q.id}" must be a list of option labels`;
+-      const selected = [...new Set(a.selected)];
+-      const custom = typeof a.custom === 'string' ? a.custom.trim().slice(0, 4000) : '';
+-      const unknown = selected.find((s) => !(q.options ?? []).some((o) => o.label === s));
+-      if (unknown !== undefined) return `"${unknown}" is not an option of question "${q.id}"`;
+-      if (selected.length === 0 && !custom) return `question "${q.id}" has no answer`;
+-      if (!q.multiSelect && selected.length + (custom ? 1 : 0) > 1) return `question "${q.id}" takes one answer`;
+-      out.push({ id: q.id, selected, ...(custom ? { custom } : {}) });
+-    }
+-    return out;
+-  }
+   /**
+    * POST /asks/:id/answer `{answers}`: the panel answers a waiting question; the timeline shows what was
+    * answered. An approval takes `{outcome}`: 'allowed-once' or 'rejected' (Bots 0.17.2).
+@@ -4067,7 +4926,7 @@
+     if (!ask) return { ok: false, reason: 'no such question: it was answered already or is no longer waiting' };
+     if (ask.approval) {
+       const outcome = body?.outcome;
+-      if (outcome !== 'allowed-once' && outcome !== 'rejected') return { ok: false, reason: 'answer an approval with outcome "allowed-once" or "rejected"' };
++      if (!rustCall('bots.governance.outcome', { outcome: typeof outcome === 'string' ? outcome : null })) return { ok: false, reason: 'answer an approval with outcome "allowed-once" or "rejected"' };
+       if (!ask.settle) return { ok: false, reason: 'the approval is no longer waiting' };
+       ask.settle(outcome);
+       return { ok: true };
+@@ -4093,7 +4952,7 @@
        const a = items.find((x) => x.id === q.id);
        return `${q.question}\n→ ${[...a.selected, ...(a.custom ? [a.custom] : [])].join(', ')}`;
      };
@@ -2191,11 +2391,25 @@
      return { ok: true };
    }
  
-@@ -4142,6 +5017,58 @@
+@@ -4131,18 +4990,68 @@
+   async function scheduleSave(bot, { id, title, prompt, timing }, actor) {
+     const t = String(title ?? '').trim().slice(0, 120);
+     const p = String(prompt ?? '').trim();
++    const fields = rustCall('bots.scheduling.save', { edit: !!id, title: !!t, prompt: !!p, timing: !!timing });
+     if (id) {
+-      const patch = {};
+-      if (t) patch.title = t;
+-      if (p) patch.prompt = p;
+-      if (timing) patch.timing = timing;
++      const values = { title: t, prompt: p, timing };
++      const patch = Object.fromEntries(fields.map(field => [field, values[field]]));
+       return entryView(checkEntry(await schedule().edit({ id, action: 'update', patch }, actor)));
+     }
+-    if (!t || !p || !timing) throw new Error('a new task needs a title, a prompt and a timing');
      const sessionId = await ensureSession(bot);
      return entryView(await schedule().create({ title: t, prompt: p, timing, target: { kind: 'session', sessionId } }, actor));
    }
-+
+ 
 +  let eventSchedulesActive = true;
 +  const eventScheduleAction = async (botId, id) => {
 +    const bot = store.get(botId);
@@ -2247,10 +2461,11 @@
 +      unsubscribe();
 +    };
 +  }, 'bots: observe successful task completion for opt-in schedules');
- 
++
    // --- bot lifecycle helpers -----------------------------------------------------------
    async function removeBot(bot) {
-@@ -4175,7 +5102,7 @@
+     dropDrawing(bot.id, 'deleted');
+@@ -4175,7 +5084,7 @@
      }
      // Its tickets end with it; their conversations are archived now.
      for (const t of tickets.list({ botId: bot.id, archived: false })) {
@@ -2259,7 +2474,7 @@
        if (t.sessionId) {
          uninstall(t.sessionId);
          forgetSession(t.sessionId);
-@@ -4190,7 +5117,7 @@
+@@ -4190,7 +5099,7 @@
      // The tasks it asked for (from its home or its tasks) end too: nobody is left to read their reports.
      // They stay in the panel, stopped, where the user can still retry one.
      for (const t of tickets.list({ open: true })) {
@@ -2268,7 +2483,7 @@
      }
      store.remove(bot.id);
      memory.dropBot(bot.id);
-@@ -4204,15 +5131,23 @@
+@@ -4204,15 +5113,23 @@
    }
  
    function applyModel(bot) {
@@ -2296,7 +2511,7 @@
      }
    }
  
-@@ -4577,10 +5512,10 @@
+@@ -4577,10 +5494,10 @@
        return isPanelThread(key) ? { key, kind: 'panel', label: threadLabel(key) } : undefined;
      },
      subscribers: (key) => tickets.subscribers(key),
@@ -2309,7 +2524,7 @@
          .slice(-10)
          .map((m) => ({ at: m.at, who: m.from === 'user' ? m.who || 'the user' : m.from === 'schedule' ? 'schedule' : handleOf(m.from), text: m.text })),
    };
-@@ -4624,9 +5559,23 @@
+@@ -4624,9 +5541,23 @@
  
    // --- the model's tools ------------------------------------------------------------------
    const callerBot = (exec) => actor(exec).bot;
@@ -2335,12 +2550,10 @@
      return bot;
    };
    const anyValue = { type: 'object', additionalProperties: true, properties: { ok: { type: 'boolean', required: true } } };
-@@ -4646,22 +5595,96 @@
+@@ -4646,22 +5577,96 @@
      return off.length ? ` Added switched off, since at most ${MAX_SKILLS_ON} skills can be on at once: ${off.join(', ')}. To use them, remove skills it no longer needs (remove_skills) or ask the user to switch some off in Bots.` : '';
    };
  
--  const tools = [
--    defineTool({
 +  const modelInput = {
 +    type: 'object',
 +    additionalProperties: false,
@@ -2407,7 +2620,8 @@
 +      return definition.execute(args, exec);
 +    },
 +  });
-+  const tools = [
+   const tools = [
+-    defineTool({
 +    defineRoomAwareTool({
        name: 'bot_list',
 -      description: "List the user's bots: handle, name, role, team, status, bio, skills, apps and scheduled tasks. Use it before delegating to find the right bot.",
@@ -2437,7 +2651,7 @@
            const sk = b.skills.filter((s) => s.enabled).map((s) => s.name);
            const ap = b.apps.filter((a) => a.enabled).map((a) => a.name);
            const ts = tasks.filter((t) => t.botId === b.id).map((t) => `${t.title} (${t.describe}${t.status !== 'active' ? `, ${t.status}` : ''})`);
-@@ -4669,15 +5692,101 @@
+@@ -4669,15 +5674,101 @@
            // Its team (0.16), by id and name, as bot_create and bot_update take it.
            const team = b.team && b.role !== 'primary' ? teamsHere().find((x) => x.id === b.team) : undefined;
            const on = team ? `, team ${team.id} (${team.name.en})${b.lead ? ', lead' : ''}` : '';
@@ -2542,7 +2756,7 @@
          name: { type: 'string', required: true, description: 'Display name.' },
          handle: { type: 'string', description: 'Lowercase a-z, 0-9 and dashes; derived from the name when left out.' },
          bio: { type: 'string', description: 'One line describing what the bot does, shown on its card and to other bots.' },
-@@ -4686,35 +5795,46 @@
+@@ -4686,35 +5777,46 @@
          color: { type: 'string', description: 'Avatar background colour, CSS hex.' },
          ...AVATAR_PARAMS,
          skills: { ...skillInput, description: 'Skills to give it.' },
@@ -2596,7 +2810,7 @@
          name: { type: 'string' },
          bio: { type: 'string' },
          persona: { type: 'string', description: 'Replaces the whole persona.' },
-@@ -4732,8 +5852,23 @@
+@@ -4732,8 +5834,23 @@
        execute: async (args, exec) => {
          // A helper whose line cannot be traced still changes bots, as before; it waits for a drawing.
          const caller = actorOf(exec);
@@ -2621,7 +2835,7 @@
          for (const k of ['name', 'bio', 'persona']) if (typeof args[k] === 'string') next[k] = args[k];
          if (args.initials || args.color) next.avatar = { ...(bot.avatar.kind === 'image' ? { kind: 'initials' } : bot.avatar), kind: 'initials', ...(args.initials ? { text: args.initials } : {}), color: args.color ?? bot.avatar.color };
          if (args.add_skills || args.remove_skills) {
-@@ -4751,67 +5886,106 @@
+@@ -4751,67 +5868,106 @@
            if (args.lead && (bot.role === 'primary' || next.role === 'primary')) throw new Error('the dispatcher leads no team: it hands out the work of all of them');
            next.lead = args.lead;
          }
@@ -2744,7 +2958,7 @@
              const to = requesterBot ? store.get(requesterBot) : null;
              const said =
                waits
-@@ -4823,18 +5997,56 @@
+@@ -4823,18 +5979,56 @@
                  : unread
                    ? `Recorded "${status}" on task ${ticket.id}, but nobody is told: ${unread === 'ended' ? `the task has ended (${stageOf(ticket)})` : `the task that asked for it${parent ? `, ${parent},` : ''} has ended`}. The report is kept on the task; end your turn now with only ${NO_REPLY}.`
                    : `Reported "${status}" on task ${ticket.id} to ${to ? `@${to.handle}` : 'the user'}${relayed || !to ? '' : ' (it could not be reached just now; the report is kept on the task)'}.${status === 'done' ? ` The task is done: end your turn with only ${NO_REPLY}.` : ` An answer will arrive here by itself; end your turn now with only ${NO_REPLY}.`}`;
@@ -2807,7 +3021,7 @@
            const parts = [refs.length ? (refs.length === 1 ? 'an image' : `${refs.length} images`) : '', files.length ? (files.length === 1 ? 'a file reference' : `${files.length} file references`) : ''].filter(Boolean);
            return parts.length ? ` It carries ${parts.join(' and ')}.` : '';
          };
-@@ -4881,14 +6093,16 @@
+@@ -4881,14 +6075,16 @@
          if (wantTicket) {
            const t = tickets.get(wantTicket);
            if (!t) throw new Error(`no task ${wantTicket}`);
@@ -2830,7 +3044,7 @@
            // Carried on from a thread (Bots 0.10): the task follows the thread, and its reports show there.
            const here = !mine ? discussions.bySession(sessionId) : undefined;
            if (here && reportsGoDirect(next) && (next.showIn ?? next.origin?.threadKey) !== here.key) {
-@@ -4901,6 +6115,7 @@
+@@ -4901,6 +6097,7 @@
            const need = routing ? needOf(next) : undefined;
            // A task held up by the person (Bots 0.17.2): adding more does not move it; they have to answer.
            const held = waitingFor(next) ? ` It waits for ${waitingFor(next)}: tell the person to answer it there; your message reaches it after that.` : '';
@@ -2838,7 +3052,7 @@
            return { ok: true, text: `Added to task ${next.id} (${stageOf(next)}${waits}).${carries(added, addedFiles)}${held} ${after}; do not wait for it.${needText(need)}`, ticket: row(next), ...(need ? { need: { id: need.id, title: need.title } } : {}), to: face(target), from: face(sender) };
          }
          if (!named) throw new Error(mine ? 'say which bot with `to`, or leave it out and give a `status` to report on your task' : 'say which bot with `to`');
-@@ -4908,7 +6123,7 @@
+@@ -4908,7 +6105,7 @@
          // A teammate's message to the router dispatcher (0.10.1): no task for it (it does no work itself),
          // the text goes into its own conversation, where its router limits hold and it routes it.
          if (sender && named.id !== sender.id && isRouter(named)) {
@@ -2847,7 +3061,7 @@
            return {
              ok: true,
              text: `Delivered to @${named.handle}, the dispatcher, in its own conversation:${carries(ownImages, ownFiles)} it does no work itself, so this opens no task. It tells the person what they should know; if it answers you, the answer ${mine ? 'arrives here' : 'reaches you'} by itself (do not wait for it). Work you need done goes to the teammate who does it.`,
-@@ -4917,47 +6132,65 @@
+@@ -4917,47 +6114,65 @@
            };
          }
  
@@ -2924,7 +3138,7 @@
        name: 'bot_reply',
        description:
          'Answer in a topic or chat: the one a task came from (`ticket`: its id), or a thread (`thread`: as message headers "(thread …)" and task cards show it — a panel topic `p…`, or a chat thread key). Use it when this turn involves more than one topic or chat, so each answer stays in its own; your plain text then reaches none of them. With a single one in the turn, plain text goes there already.',
-@@ -4971,6 +6204,7 @@
+@@ -4971,6 +6186,7 @@
          const { sessionId, bot } = actor(exec);
          if (ticketOf(sessionId)) throw new Error('a task conversation talks to no chat: report with bot_send_message (leave out "to"), and whoever asked passes it on');
          if (!bot) throw new Error("bot_reply answers from a bot's own conversation; this conversation has no chats");
@@ -2932,7 +3146,7 @@
          const body = String(args.text ?? '').trim();
          if (body === '') throw new Error('text must not be empty');
          const thread = typeof args.thread === 'string' && args.thread.trim() !== '' ? threadRef(args.thread, sessionId) : '';
-@@ -4998,7 +6232,10 @@
+@@ -4998,7 +6214,10 @@
          if (target.kind === 'panel') {
            const topic = panelTopicOf(target.threadKey);
            const chat = (topic && store.message(topic)?.chat) || bot.id;
@@ -2944,7 +3158,7 @@
            answeredHere();
            return { ok: true, text: topic ? `Shown in the panel, in thread ${topic}.` : 'That thread is the panel: the reply is shown there.', thread: target.threadKey };
          }
-@@ -5010,7 +6247,7 @@
+@@ -5010,7 +6229,7 @@
          return { ok: true, text: `Sent to ${threadLabel(target)}.`, thread: target.threadKey, via: target.kind };
        },
      }),
@@ -2953,7 +3167,7 @@
        name: 'bot_recall',
        description:
          'Read tasks (tickets) and chat threads by reference instead of guessing: `tickets` (a page of them, open ones first), `ticket/<id>` (its card), `ticket/<id>/text` (what was asked), `ticket/<id>/source` (the chat message it came from and its chat context), `ticket/<id>/reports`, `ticket/<id>/transcript` (its conversation), `thread/<key>` (a chat thread: its tasks and latest messages), `bot/<handle>` (that bot\'s tasks). Every id on a card can be read this way; long text comes in pages (`offset`). From a task conversation you can read that task, its parent and sub-tasks, and its threads.',
-@@ -5022,22 +6259,30 @@
+@@ -5022,22 +6241,30 @@
        isConcurrencySafe: () => true,
        execute: async (args, exec) => {
          const ref = String(args.ref ?? '').trim();
@@ -2990,7 +3204,7 @@
            stageOf,
            waitingFor: (t) => waitingFor(t),
            transcript: (t) => transcriptOf(t),
-@@ -5047,7 +6292,7 @@
+@@ -5047,7 +6274,7 @@
          return { ok: true, ...result, text: JSON.stringify(result, null, 1) };
        },
      }),
@@ -2999,7 +3213,7 @@
        name: 'bot_ticket',
        description:
          'Act on a task (ticket) you asked for: `stop` it (its work is cancelled), `close` it as done, `retry` it (its bot takes it up again from the assignment), or `status` (asks its bot for a report when it is idle; the report arrives here by itself, never wait for it). From a task conversation you can act only on the sub-tasks it opened.',
-@@ -5065,6 +6310,9 @@
+@@ -5065,6 +6292,9 @@
          if (!['stop', 'close', 'retry', 'status'].includes(action)) throw new Error('action is one of stop, close, retry, status');
          const t = tickets.get(id);
          if (!t) throw new Error(`no task ${id}. bot_recall {"ref":"tickets"} lists them.`);
@@ -3009,7 +3223,7 @@
          const mine = ticketOf(sessionId);
          if (mine) {
            if (t.parentId !== mine.id) throw new Error(`from task ${mine.id} you can act only on the sub-tasks it opened${t.id === mine.id ? '; to finish this task, report "done" with bot_send_message' : ''}`);
-@@ -5081,6 +6329,8 @@
+@@ -5081,6 +6311,8 @@
            said = action === 'stop' ? `Stopped task ${t.id} (${bot}).` : `Closed task ${t.id} (${bot}) as done.`;
          } else if (action === 'retry') {
            next = await retryTicket(t, sender ? { sender, senderSessionId: sessionId } : {});
@@ -3018,7 +3232,7 @@
            said = `Task ${t.id} (${bot}) is ${stageOf(next)} again; its report will arrive here by itself.`;
          } else if (t.ended) {
            said = `Task ${t.id} (${bot}) is ${stageOf(t)}; there is no work to report on. bot_recall reads its reports.`;
-@@ -5102,7 +6352,7 @@
+@@ -5102,7 +6334,7 @@
          return { ok: true, text: said, ticket: ticketRow(tickets.get(next.id) ?? next) };
        },
      }),
@@ -3027,7 +3241,7 @@
        name: 'bot_need',
        description:
          'Keep the person\'s requests (needs) as they mean them; the panel shows each as a card on its board, with how far its tasks got. `rename` one when they change what they want (`title`: the new short line), `merge` one into another when two turn out to be the same request (`into`: the need that stays), `drop` one when they no longer want it (its open tasks stop), mark one `done` when it was answered without a task (a card you answered yourself) or the person says it is done (its open tasks are closed), `file` one under a project (`project`: its key; empty for none), make a card in To do wait for others with `after` (it starts by itself once they are done: when the person says "do OPC-12 after OPC-11"). `bot_recall` with `needs` lists them.',
-@@ -5149,14 +6399,15 @@
+@@ -5149,14 +6381,15 @@
            next = fileNeed(n, p);
            said = p ? `Need ${n.id} is card ${cardRefOf(next)} of project ${p.key} (${p.name}).` : `Need ${n.id} is filed under no project.`;
          } else if (action === 'after') {
@@ -3045,24 +3259,24 @@
        name: 'bot_schedule',
        description:
          "Manage a bot's scheduled tasks: at each occurrence the prompt is delivered to that bot's conversation as a scheduled instruction. Actions: create, list, update, delete, pause, resume, run (now). Timing: kind=at (at: ISO date-time with offset), every (every_minutes), daily (time HH:MM), weekly (time + weekdays 1=Mon…7=Sun), cron (five fields). Times are in time_zone, default the user's zone.",
-@@ -5177,7 +6428,15 @@
+@@ -5177,7 +6410,15 @@
        output: { schema: anyValue, render: (_a, v) => text(v.text), presentationMeta: (_a, v) => lossless({ bot: v.bot, task: v.task }) },
        execute: async (args, exec) => {
          const actorId = exec?.agent?.session?.id;
 -        const bot = args.bot ? resolve(args.bot) : callerBot(exec) ?? store.primary();
 +        const caller = callerBot(exec);
 +        const bot = args.bot ? resolve(args.bot, caller) : caller ?? store.primary();
-+        if (caller?.role === 'primary' && ['update', 'run', 'pause', 'resume', 'delete'].includes(args.action)) {
++        if (rustCall('bots.scheduling.lookup', { primary: caller?.role === 'primary', action: args.action })) {
 +          const entry = (await schedule().catalog()).find(item => item.id === args.id);
 +          const target = entry?.target?.kind === 'session' ? store.bySession(entry.target.sessionId) : null;
-+          if (!target || (target.id !== caller.id && departmentHead(store.list(), target)?.id !== target.id)) {
-+            throw new Error('The dispatcher can manage schedules only for itself and department heads.');
-+          }
++          rustCall('bots.scheduling.check', {
++            actor: caller.id, target: target?.id, head: target && departmentHead(store.list(), target)?.id,
++          });
 +        }
          if (!bot && (args.action === 'create' || args.action === 'list')) throw new Error('say which bot with `bot`');
          switch (args.action) {
            case 'list': {
-@@ -5206,7 +6465,7 @@
+@@ -5206,7 +6447,7 @@
          }
        },
      }),
@@ -3071,7 +3285,7 @@
        name: 'memory_save',
        description:
          "Save a note to long-term memory, which outlasts this conversation and every new topic. Use it when the user asks you to remember something, or you learn a lasting fact, preference, decision or lesson. scope 'self' is your own memory; 'team' is read by every bot (only for what all of them should know in every piece of work: the user, the business, the setup); 'project' is read by every task of one project (what concerns that work only). One self-contained sentence; never secrets, never the state of work or where a file is.",
-@@ -5246,7 +6505,7 @@
+@@ -5246,7 +6487,7 @@
          return { ok: true, scope, ...(proj ? { project: proj.key } : {}), note, text: `${r.added ? 'Saved' : args.replace_id ? 'Updated' : 'Already remembered'} (${where}${note ? `, id ${note.id}` : ''}${note?.until ? `, until ${note.until}` : ''}).` };
        },
      }),
@@ -3080,7 +3294,7 @@
        name: 'memory_forget',
        description: 'Remove a note from long-term memory that is wrong or no longer true, by its id (shown in brackets in your memory).',
        parameters: { id: { type: 'string', required: true }, scope: { type: 'string', enum: ['self', 'team', 'project'], description: 'Default: as the id says (t- team, p- a project, n- yours).' } },
-@@ -5265,7 +6524,7 @@
+@@ -5265,7 +6506,7 @@
          return { ok: true, text: `Forgot ${args.id}.` };
        },
      }),
@@ -3089,7 +3303,7 @@
        name: 'memory_search',
        description:
          "Search long-term memory, the team's work journal (what every bot did, task by task), daily digests, and tasks (their titles and reports), for words in the query. Use it when the user refers to earlier work that is not in this conversation; a task it finds can be read with bot_recall (ticket/<id>).",
-@@ -5282,9 +6541,12 @@
+@@ -5282,9 +6523,12 @@
          const tz = tzMinutes();
          const when = (ms) => new Date(ms + tz * 60_000).toISOString().slice(0, 16).replace('T', ' ');
          const scope = mine ? new Set([mine.id, mine.parentId, ...tickets.children(mine.id).map((c) => c.id)].filter(Boolean)) : null;
@@ -3105,7 +3319,7 @@
          const lines = [
            ...r.notes.map((n) => `[${n.id}] (${n.scope === 'team' ? 'team' : n.scope === 'project' ? `project ${projects.get(n.project)?.key ?? '?'}` : 'yours'}) ${n.text}${n.until ? ` (until ${n.until})` : ''}`),
            ...journal.map((j) => `${when(j.at)} @${store.get(j.bot)?.handle ?? 'removed'}: ${j.summary || j.title}${j.ticket ? ` (task ${j.ticket})` : ''}`),
-@@ -5312,6 +6574,106 @@
+@@ -5312,6 +6556,106 @@
          handler: () => ({ kind: 'success', text: `${store.list().length} bot(s). Open the Bots panel from the sidebar.` }),
        }),
      );
@@ -3212,7 +3426,7 @@
    }
  
    // --- routes --------------------------------------------------------------------------
-@@ -5345,22 +6707,7 @@
+@@ -5345,22 +6689,7 @@
      return out;
    }
  
@@ -3236,7 +3450,7 @@
      const models = [];
      try {
        const llm = service(ctx, 'llm');
-@@ -5395,6 +6742,26 @@
+@@ -5395,6 +6724,26 @@
      } catch {
        // No model service.
      }
@@ -3263,7 +3477,7 @@
      let defaultModel = null;
      try {
        const def = service(ctx, 'agentDefaultModel')?.currentSelection?.();
-@@ -5511,7 +6878,7 @@
+@@ -5511,7 +6860,7 @@
        // The key may be gone already.
      }
      // Bots on it go back to the Harness default.
@@ -3272,7 +3486,7 @@
      return { ok: true };
    }
    async function testEndpoint(body) {
-@@ -5567,7 +6934,7 @@
+@@ -5567,7 +6916,7 @@
      // Only what connecting added goes: a route the user had configured before stays.
      if (route && piProviders()[CODEX_ROUTE]) {
        await writeProvider(CODEX_ROUTE, undefined);
@@ -3281,7 +3495,7 @@
      }
      return { ok: true };
    }
-@@ -5678,7 +7045,63 @@
+@@ -5678,7 +7027,84 @@
      const last = t.reports.at(-1);
      return Boolean(last && last.status !== 'progress' && t.ended?.by !== 'user' && !((t.lastHumanAt ?? 0) > last.at));
    };
@@ -3340,12 +3554,33 @@
 +    return result;
 +  }
 +
++  function sessionMaps(bots, live) {
++    const ids = new Set(bots.map((b) => b.id));
++    const sessionMap = {};
++    for (const b of bots) if (b.sessionId) sessionMap[b.sessionId] = b.id;
++    // Ticket Sessions carry their bot's badge in Harness too; `ticketMap` says which task each one is.
++    const ticketMap = {};
++    for (const t of live) {
++      if (!t.sessionId || !ids.has(t.botId)) continue;
++      sessionMap[t.sessionId] = t.botId;
++      ticketMap[t.sessionId] = t.id;
++    }
++    return { sessionMap, ticketMap };
++  }
++
++  // The sidebar stays mounted outside Bots. Avoid reading skills, apps, usage and permissions for its badges.
++  function badgeState() {
++    const bots = store.list();
++    const { sessionMap } = sessionMaps(bots, tickets.list({ archived: false }));
++    return { at: nowMs(), rotatedAt, sessionMap, bots: bots.map((b) => ({ ...face(b), status: botStatus(b) })) };
++  }
++
    function state() {
 +    const permissions = permissionViews();
      const tpl = templates();
      const today = todayByBot(ledger.calls(), tzMinutes());
      const live = tickets.list({ archived: false });
-@@ -5691,6 +7114,7 @@
+@@ -5691,6 +7117,7 @@
      }
      const bots = store.list().map((b) => {
        const appIssues = {};
@@ -3353,7 +3588,7 @@
        for (const app of b.apps) {
          const entry = channelEntry(app, tpl);
          if (entry) {
-@@ -5699,7 +7123,8 @@
+@@ -5699,7 +7126,8 @@
            continue;
          }
          try {
@@ -3363,7 +3598,7 @@
          } catch (error) {
            appIssues[app.id] = error?.message ?? String(error);
          }
-@@ -5708,8 +7133,8 @@
+@@ -5708,8 +7136,8 @@
          if (s.source === 'dsh' && !s.description && dshSkillInfo.get(s.name)) return { ...s, description: dshSkillInfo.get(s.name) };
          if (!s.linked) return s;
          // A linked folder is shown as it is now, or flagged when it is gone.
@@ -3374,7 +3609,7 @@
        });
        const topic = topics.peek(b.id);
        return {
-@@ -5717,6 +7142,8 @@
+@@ -5717,6 +7145,8 @@
          skills,
          status: botStatus(b),
          appIssues,
@@ -3383,7 +3618,23 @@
          channels: channels.view(b),
          topic: topic && topic.sessionId === b.sessionId ? { startedAt: topic.startedAt, lastActiveAt: topic.lastActiveAt, tasks: topic.tasks, context: topic.lastPrompt } : null,
          usageToday: today[b.id] ?? 0,
-@@ -5742,6 +7169,14 @@
+@@ -5727,21 +7157,21 @@
+         ...liveOf(b),
+       };
+     });
+-    const sessionMap = {};
+-    for (const b of bots) if (b.sessionId) sessionMap[b.sessionId] = b.id;
+-    // Ticket Sessions carry their bot's badge in Harness too; `ticketMap` says which task each one is.
+-    const ticketMap = {};
+-    for (const t of live) {
+-      if (!t.sessionId || !store.get(t.botId)) continue;
+-      sessionMap[t.sessionId] = t.botId;
+-      ticketMap[t.sessionId] = t.id;
+-    }
++    const { sessionMap, ticketMap } = sessionMaps(bots, live);
+     const s = settings.get();
+     return {
+       // The Host's clock, so the page can time what runs.
        at: nowMs(),
        bots,
        primaryId: store.primary()?.id ?? null,
@@ -3398,7 +3649,16 @@
        sessionMap,
        ticketMap,
        messageCount: store.messageCount(),
-@@ -5782,8 +7217,8 @@
+@@ -5764,7 +7194,7 @@
+       // The teams here (Bots 0.17): hired template teams and the person's own, with their own names.
+       teams: teamsHere(),
+       // A task whose conversation waits for an answer to its question needs you too (its row says `asking`).
+-      attention: live.filter((t) => needsPerson(t) || askingIn(t.sessionId)).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 50).map(ticketRow),
++      attention: ticketRows(live.filter((t) => needsPerson(t) || askingIn(t.sessionId)).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 50)),
+       asks: waiting.sort((a, b) => a.at - b.at).map(askView),
+       // What each running task Session does now, by task id (with its bot); a bot's home under `bots[].activity`.
+       taskActivity: taskActivity(),
+@@ -5782,8 +7212,8 @@
      const out = {};
      for (const sid of activity.sessions()) {
        const t = ticketOf(sid);
@@ -3409,7 +3669,7 @@
      }
      return out;
    }
-@@ -5793,7 +7228,7 @@
+@@ -5793,7 +7223,7 @@
     */
    function activityView() {
      const bots = {};
@@ -3418,7 +3678,7 @@
      return { ok: true, at: nowMs(), bots, taskActivity: taskActivity() };
    }
  
-@@ -5930,14 +7365,10 @@
+@@ -5930,14 +7360,10 @@
     * Only a team here (hired, or made by the person: 0.17), and never for the dispatcher, which hands out the work of all of them.
     */
    function teamArg(value, { primary = false } = {}) {
@@ -3437,7 +3697,7 @@
    }
    /** One team here by id, or an error naming it. */
    function teamHere(id) {
-@@ -5968,6 +7399,7 @@
+@@ -5968,6 +7394,7 @@
          else delete next[k];
        }
        if (fields.custom) next.custom = true;
@@ -3445,7 +3705,7 @@
        next.at ??= nowMs();
        const meta = normalizeTeamMeta(next);
        if (meta) metas[id] = meta;
-@@ -5977,34 +7409,34 @@
+@@ -5977,34 +7404,34 @@
      settings.save({ teams: metas });
    }
    /** What a team route gets of a name, description (`tagline`, or `description`) and colour: strings, checked. */
@@ -3493,7 +3753,7 @@
      for (const b of members) store.save({ id: b.id, team: id, ...(b.id === leadId ? { lead: true } : {}) });
      return teamHere(id);
    }
-@@ -6012,7 +7444,7 @@
+@@ -6012,7 +7439,7 @@
    function updateTeam(body) {
      const team = teamHere(body?.id);
      const fields = teamFields(body, { custom: Boolean(team.custom) });
@@ -3502,7 +3762,7 @@
      saveTeamMeta(team.id, fields);
      return teamHere(team.id);
    }
-@@ -6036,10 +7468,33 @@
+@@ -6036,10 +7463,33 @@
  
    /** Bots hired as a team's lead before 0.11.1 that are not the dispatcher: they only pass messages on. */
    const oldLeads = () => store.list().filter((b) => b.role !== 'primary' && b.team && OLD_LEADS[b.team] === b.handle);
@@ -3538,7 +3798,7 @@
    }
  
    /**
-@@ -6050,22 +7505,39 @@
+@@ -6050,22 +7500,39 @@
     * twice); the bot its template names leads it (0.15). Returns what was made and what was skipped.
     * `only` (keys): just those members, and no desk tasks (a lead joining a team hired before, 0.16).
     */
@@ -3581,7 +3841,7 @@
          if (have.has(n)) skills.push({ name: n, source: 'dsh', description: have.get(n) ?? '', enabled: true });
          else skipped.push({ bot: b.handle, kind: 'skill', name: n });
        }
-@@ -6088,7 +7560,7 @@
+@@ -6088,7 +7555,7 @@
          }
          apps.push({ template: t.id, name: pick(t.name), serverName: t.serverName, enabled: true, values: {} });
        }
@@ -3590,7 +3850,7 @@
        // Team bots never need to reconfigure Harness itself; plugin management starts off.
        for (const off of [...new Set([...(b.off ?? []), 'plugins'])]) for (const t of ABILITIES.find((a) => a.id === off)?.tools ?? []) deny.push(t);
        // Hiring a team again updates its members; a bot of yours with the same handle is left alone.
-@@ -6097,12 +7569,13 @@
+@@ -6097,12 +7564,13 @@
          {
            ...(existing ? { id: existing.id, skills: [...existing.skills.filter((x) => !skills.some((y) => y.name === x.name)), ...skills], apps: [...existing.apps.filter((x) => !apps.some((y) => y.serverName === x.serverName)), ...apps] } : {}),
            name: pick(b.name),
@@ -3605,7 +3865,7 @@
            ...(existing ? {} : { skills, apps }),
            tools: { deny },
            team: team.id,
-@@ -6111,6 +7584,7 @@
+@@ -6111,6 +7579,7 @@
          },
          { createdBy: 'user' },
        );
@@ -3613,7 +3873,7 @@
        created.push({ bot, spec: b });
      }
      // Scheduled tasks need each bot's conversation; create them after all bots exist.
-@@ -6226,7 +7700,7 @@
+@@ -6226,7 +7695,7 @@
          // The person's own name, description or colour for it, given with the hire (Bots 0.17): checked before anything is made.
          const own = teamFields(body, { custom: false });
          const named = Object.values(own).some(Boolean);
@@ -3622,7 +3882,7 @@
          if (named) saveTeamMeta(r.team, own);
          return { ok: true, ...r, bots: r.bots.map(publicBot), ...(named ? { teamView: teamHere(r.team) } : {}) };
        },
-@@ -6263,6 +7737,15 @@
+@@ -6263,6 +7732,15 @@
          return { ok: true, ...(await listGithubSkills(loc, { signal: AbortSignal.timeout(60_000) })) };
        },
      },
@@ -3638,7 +3898,19 @@
      'skills/import': {
        post: async (body) => {
          const bot = store.get(String(body.botId ?? ''));
-@@ -6379,8 +7862,8 @@
+@@ -6347,7 +7825,10 @@
+       },
+     },
+     // The first read fills Harness skill descriptions for skills stored without one.
+-    state: { get: async () => (dshSkillInfo.size ? state() : dshSkills().then(state, state)) },
++    state: { get: async (url) => {
++      if (url?.searchParams.get('view') === 'badges') return badgeState();
++      return dshSkillInfo.size ? state() : dshSkills().then(state, state);
++    } },
+     catalog: { get: () => catalog() },
+     // A link preview card for the chat: YouTube, X posts, or any page's OpenGraph meta.
+     unfurl: { get: (url) => unfurlLink(url.searchParams.get('url') ?? '') },
+@@ -6379,8 +7860,8 @@
            }
          }
          const bot = store.save(input, { createdBy: 'user' });
@@ -3649,7 +3921,7 @@
        },
      },
      delete: {
-@@ -6393,6 +7876,17 @@
+@@ -6393,6 +7874,17 @@
        },
      },
      primary: { post: (body) => ({ ok: store.setPrimary(String(body.id ?? '')) }) },
@@ -3667,7 +3939,7 @@
      open: {
        post: async (body) => {
          const bot = store.get(String(body.id ?? ''));
-@@ -6404,7 +7898,7 @@
+@@ -6404,7 +7896,7 @@
        post: async (body) => {
          const bot = store.get(String(body.to ?? ''));
          if (!bot) return { ok: false, reason: 'no such bot' };
@@ -3676,10 +3948,12 @@
          return { ok: true, sessionId: sent.sessionId, ...(sent.message ? { message: sent.message } : {}) };
        },
      },
-@@ -6487,6 +7981,33 @@
+@@ -6485,6 +7977,33 @@
+         } finally {
+           imagesInstalling = false;
          }
-       },
-     },
++      },
++    },
 +    'schedules/events': {
 +      get: (url) => {
 +        const bot = store.get(url.searchParams.get('bot') ?? '');
@@ -3705,12 +3979,37 @@
 +        const bot = store.get(String(body.botId ?? ''));
 +        if (!bot) return { ok: false, reason: 'no such Bot' };
 +        return { ok: true, item: eventSchedules.cancel(bot.id, body.ticketId) };
-+      },
-+    },
+       },
+     },
      'schedules/save': {
-       post: async (body) => {
-         const bot = store.get(String(body.botId ?? ''));
-@@ -6738,6 +8259,19 @@
+@@ -6650,7 +8169,7 @@
+       unread,
+       running,
+       answering,
+-      tickets: list.map(ticketRow),
++      tickets: ticketRows(list),
+     };
+   }
+ 
+@@ -6664,7 +8183,7 @@
+     const all = tickets
+       .list({ botId: bot, ...(stage.length ? { stage } : {}), ...(archived === '0' || archived === 'false' ? { archived: false } : archived === '1' || archived === 'true' ? { archived: true } : {}) })
+       .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+-    const items = all.slice(offset, offset + limit).map(ticketRow);
++    const items = ticketRows(all.slice(offset, offset + limit));
+     return { items, next_offset: offset + limit < all.length ? offset + limit : null };
+   }
+   /** GET /threads/:key: a Thread, the tickets subscribed to it and what was said there lately. */
+@@ -6679,7 +8198,7 @@
+       .filter((m) => m.thread === key || (whole && String(m.thread ?? '').startsWith(`${key}:`)))
+       .slice(-10)
+       .map((m) => ({ at: m.at, from: m.from, to: m.to, ...(m.who ? { who: m.who } : {}), text: clip(String(m.text ?? ''), 300).text }));
+-    return { key, label: th?.label ?? threadLabel(key), kind: th?.kind ?? parsed?.kind ?? '', tickets: tickets.subscribers(key).map(ticketRow), recent };
++    return { key, label: th?.label ?? threadLabel(key), kind: th?.kind ?? parsed?.kind ?? '', tickets: ticketRows(tickets.subscribers(key)), recent };
+   }
+   const ticketOr404 = (id) => {
+     const t = tickets.get(String(id ?? ''));
+@@ -6738,6 +8257,19 @@
    }
    /** Routes with a path parameter: `tickets/<id>[/<action>]`, `needs/<id>[/<action>]`, `threads/<key>` (the key URI-encoded). */
    const paramRoutes = {

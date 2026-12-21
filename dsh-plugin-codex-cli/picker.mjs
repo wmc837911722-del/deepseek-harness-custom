@@ -9,11 +9,11 @@ const DRAIN_MS = policy.drainMs
 export async function readModelPicker(configuredExecutable, signal) {
   signal?.throwIfAborted()
   const executable = await cliPath(configuredExecutable)
-  const { child, closed, kill } = startCli(executable, ['app-server', '--stdio'], tmpdir(), cliEnvironment(), signal,
+  const { child, closed, kill } = startCli(executable, policy.catalog.picker, tmpdir(), cliEnvironment(), signal,
     { reapGroupOnClose: true })
   const exit = closed.then(code => ({ code }), error => ({ error }))
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
-  let requestId = 1, timedOut = false, oversized = false, bytes = 0, drain
+  let requestId = policy.catalog.initialize.id, timedOut = false, oversized = false, bytes = 0, drain
   const closePipes = () => {
     lines.close()
     closeCliPipes(child)
@@ -31,38 +31,30 @@ export async function readModelPicker(configuredExecutable, signal) {
     if (bytes > policy.frameBytes && !oversized) { oversized = true; stop() }
   })
   const send = message => child.stdin.write(JSON.stringify(message) + '\n')
-  const nextPage = cursor => send({
-    id: ++requestId, method: 'model/list',
-    params: { modelProvider: 'openai', includeHidden: false, limit: 100, ...(cursor ? { cursor } : {}) },
-  })
   const models = [], cursors = new Set()
   try {
-    send({ id: requestId, method: 'initialize', params: { clientInfo: { name: 'dsh_codex_cli', version: '0.3.0' } } })
+    send(policy.catalog.initialize)
     for await (const line of lines) {
       signal?.throwIfAborted()
       if (oversized || timedOut) break
       const page = codex('model', { op: 'page', line, id: requestId, cursors: [...cursors] })
       if (!page) continue
-      if (page.initialized) {
-        send({ method: 'initialized' })
-        nextPage()
-        continue
-      }
+      if (page.initialized) send(page.initialized)
       models.push(...page.models)
-      if (!page.next) return models
-      cursors.add(page.next)
-      nextPage(page.next)
+      if (!page.request) return models
+      const { id, params } = page.request
+      if (params.cursor) cursors.add(params.cursor)
+      requestId = id
+      send(page.request)
     }
     signal?.throwIfAborted()
-    if (timedOut) throw failure('TIMEOUT', 'Timed out reading the Codex model picker.')
-    if (oversized) throw failure('INVALID_CATALOG', 'Codex model picker response exceeds 16 MiB.')
+    if (oversized || timedOut) codex('model', { op: 'catalogExit', picker: true, timedOut, oversized })
     const { error, code } = await exit
     if (error?.code === 'ENOENT' && error.path === executable) {
       throw failure('INVALID_CONFIG', 'Codex CLI executable was not found. Install the CLI or set executable to its absolute path.')
     }
     if (error) throw error
-    const status = Number.isSafeInteger(code) ? ` (exit ${code})` : ''
-    throw failure('INVALID_CATALOG', `Codex closed its model picker before returning a model list${status}.`)
+    codex('model', { op: 'catalogExit', picker: true, code })
   } finally {
     clearTimeout(timer)
     clearTimeout(drain)

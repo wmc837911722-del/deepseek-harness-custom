@@ -3,6 +3,7 @@ import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { win32 } from 'node:path'
 import { windowsHome } from '../windows/setup/home.mjs'
+import { npmCandidate } from './windows-npm.mjs'
 import { bridgePath } from './windows-bridge.mjs'
 
 const { basename, dirname, join, normalize } = win32
@@ -10,6 +11,7 @@ const { basename, dirname, join, normalize } = win32
 // Never let a relative, UNC, device or PATH-list value turn into a search
 // directory. All candidates are installation locations, never the project.
 function local(path) {
+  if (!path) return ''
   return rustCall('workbench.terminal.local', path ?? null) ? normalize(path) : ''
 }
 
@@ -17,10 +19,10 @@ function file(path) {
   try { return statSync(path).isFile() } catch { return false }
 }
 
-function metadata(path) {
+function metadata(path, limit) {
   try {
     const item = statSync(path)
-    if (item.isFile() && item.size <= 1024 * 1024) return readFileSync(path, 'utf8')
+    if (item.isFile() && item.size <= limit) return readFileSync(path, 'utf8')
   } catch { /* Optional application or package not installed. */ }
   return ''
 }
@@ -40,7 +42,7 @@ function executable(path) {
   finally { if (fd !== undefined) closeSync(fd) }
 }
 
-function desktop({ execPath, resourcesPath, apps, isExe, hasFile, read }) {
+function desktop({ execPath, resourcesPath, apps, isExe, hasFile, read, policy }) {
   const candidates = []
   if (local(execPath) && /\.exe$/i.test(execPath)) {
     // Under the setup tool the host executable is the bundled Node.
@@ -53,7 +55,7 @@ function desktop({ execPath, resourcesPath, apps, isExe, hasFile, read }) {
         || /^deepseek[ -]harness\.exe$/i.test(basename(execPath))) candidates.push(execPath)
   }
   for (const root of apps) {
-    for (const folder of ['DeepSeek Harness', 'deepseek-harness']) {
+    for (const folder of policy.hostFolders) {
       candidates.push(join(root, folder, 'DeepSeek Harness.exe'))
     }
   }
@@ -66,7 +68,7 @@ function desktop({ execPath, resourcesPath, apps, isExe, hasFile, read }) {
     // Electron can stat ASAR contents. In ordinary Node (diagnostics), use
     // dsh.cmd only to identify which known, fixed entry is present.
     const launcher = read(shim).replaceAll('\\', '/')
-    for (const path of ['@deepseek-ai/dsh-desktop-host/lib/cli.js', '@deepseek-ai/dsh/lib/bin.js']) {
+    for (const path of policy.hostEntries) {
       const entry = join(asar, 'dsh/node_modules', path)
       if (hasFile(entry) || (hasFile(asar) && launcher.includes('/dsh/node_modules/' + path))) {
         return { command, args: ['--expose-internals', entry], resources }
@@ -81,7 +83,8 @@ function npmEntry({ prefixes, node, isExe, hasFile, read }, id, pkg, entries) {
     const manifest = read(join(dir, 'package.json'))
     if (!manifest) continue
     let data
-    try { data = JSON.parse(manifest) } catch { continue }
+    try { data = npmCandidate(JSON.parse(manifest), id) } catch { continue }
+    if (!data) continue
     const entry = rustCall('workbench.windows.npm', {manifest:data, package:pkg, id, entries})
     if (entry) {
       const script = join(dir, entry)
@@ -94,15 +97,18 @@ function npmEntry({ prefixes, node, isExe, hasFile, read }, id, pkg, entries) {
 
 export function windowsCatalog({
   env = process.env, home = homedir(), execPath = process.execPath, resourcesPath = process.resourcesPath,
-  arch = process.arch, bridge = bridgePath(arch), isExe = executable, hasFile = file, read = metadata,
+  arch = process.arch, bridge, isExe = executable, hasFile = file, read = metadata,
 } = {}) {
   const source = Object.fromEntries(Object.entries(env).map(([key, value]) => [key.toUpperCase(), value]))
   const roots = {user:home, systemRoot:source.SYSTEMROOT, windir:source.WINDIR, programFiles:source.PROGRAMFILES,
     appData:source.APPDATA, localAppData:source.LOCALAPPDATA}
-  const {user,windows,program,app,data,apps,prefixes,bins} = rustCall('workbench.windows.layout',roots)
+  const layout = rustCall('workbench.windows.layout',roots)
+  const {user,windows,program,app,data,apps,prefixes,bins} = layout
   const system = join(windows,'System32')
-  const dsh = desktop({ execPath, resourcesPath, apps, isExe, hasFile, read })
-  const {nodes} = rustCall('workbench.windows.layout',{...roots,resources:dsh?.resources})
+  const policy = rustCall('workbench.terminal.windows')
+  if (read === metadata) read = path => metadata(path, policy.metadataBytes)
+  const dsh = desktop({ execPath, resourcesPath, apps, isExe, hasFile, read, policy })
+  const {nodes} = dsh ? rustCall('workbench.windows.layout',{...roots,resources:dsh.resources}) : layout
   const node = nodes.find(isExe)
   const find = (id, pkg, entries) => {
     const command = bins.map(dir => join(dir, id + '.exe')).find(isExe)
@@ -127,9 +133,9 @@ export function windowsCatalog({
   })
   if (app) base.APPDATA = app
   if (data) base.LOCALAPPDATA = data
-  const policy = rustCall('workbench.terminal.windows')
   for (const key of policy.pathKeys) {
-    if (local(source[key])) base[key] = local(source[key])
+    const dir = local(source[key])
+    if (dir) base[key] = dir
   }
   for (const key of policy.envKeys) {
     if (source[key]) base[key] = source[key]
@@ -140,10 +146,14 @@ export function windowsCatalog({
       id, name, ...(id === 'dsh' && dsh || find(id, pkg, paths))
     })),
     { id: 'workbuddy', name: 'WorkBuddy' },
-    { id: 'shell', name: '本机终端', command: shell, args: ['-NoLogo', '-NoProfile'] },
+    { id: 'shell', name: '本机终端', command: shell, args: policy.shellArgs },
   ]
-  const ready = !!bridgePath(arch) && !!local(bridge) && isExe(bridge)
-  const agents = entries.map(({ id, name, command = '', args = [] }) => {
+  const expectedBridge = bridgePath(arch)
+  if (bridge === undefined) bridge = expectedBridge
+  const ready = !!expectedBridge && !!local(bridge) && isExe(bridge)
+  const capabilities = rustCall('workbench.terminal.availability', { ready, windows: true,
+    entries: entries.map(({ id, name, command }) => ({ id, name, command: !!command })) })
+  const agents = entries.map(({ id, name, command = '', args = [] }, index) => {
     const env = { ...base }
     if (id === 'shell') {
       // An interactive shell needs the trusted CLI install directories for
@@ -152,14 +162,14 @@ export function windowsCatalog({
       env.PATH=[...new Set([...env.PATH.split(';'),cli,...bins].filter(Boolean))].join(';')
     }
     const config = policy.profiles[id]
-    if (config && local(source[config])) env[config] = local(source[config])
+    const profile = config && local(source[config])
+    if (profile) env[config] = profile
     if (id === 'claude' && bash && isExe(bash)) env.CLAUDE_CODE_GIT_BASH_PATH = bash
     if (id === 'dsh') {
       env.DSH_HOME=windowsHome(source.DSH_HOME,user)
       if (dsh) env.ELECTRON_RUN_AS_NODE = '1'
     }
-    const entry = { id, name, command }
-    return { ...entry, args, env, ...rustCall('workbench.terminal.available', { entry, ready, windows:true }) }
+    return { id, name, command, args, env, ...capabilities[index] }
   })
   return { python: '', tui: '', agents }
 }

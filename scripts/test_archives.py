@@ -26,7 +26,7 @@ def run(folder):
                 archive.extractall(base)
             payload = base / name / "installer"
             manifest = json.loads((payload / "manifest.json").read_text())
-            expected = 6 if platform == "Mac" else 5
+            expected = 7 if platform == "Mac" else 6
             if len(manifest["packages"]) != expected:
                 raise RuntimeError("Unexpected plugin count")
             for plugin, item in manifest["packages"].items():
@@ -39,6 +39,9 @@ def run(folder):
                 for path, digest in item["files"].items():
                     if hashlib.sha256((dest / "package" / path).read_bytes()).hexdigest() != digest:
                         raise RuntimeError("Unpacked content mismatch")
+            subprocess.run(["node", ROOT / "dsh-codingns/test/verify.mjs",
+                            base / name / "staged/@jingyi0605/codingns4dsh/package"],
+                           env=env, check=True, timeout=90)
             print(platform, expected, "archives checked")
         env["DSH_BOTS_PACKAGE"] = str(base / name / "staged/@kadaliao/dsh-bots/package")
         env["DSH_IM_PACKAGE"] = str(base / name / "staged/@xmanrui/dsh-im/package")

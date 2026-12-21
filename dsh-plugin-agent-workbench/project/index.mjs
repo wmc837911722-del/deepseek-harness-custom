@@ -9,10 +9,9 @@ import { isWindowsProject, matchesWindowsEntry, windowsGit, windowsPointer } fro
 const run = promisify(execFile)
 const windows = process.platform === 'win32'
 const names = new Intl.Collator('zh-CN', { numeric: true })
-const MAX_ITEMS = 1000
-const MAX_TEXT = 256 * 1024
 import { rustCall } from '../rust-core.mjs'
 const policy = (op, args) => rustCall('workbench.project.' + op, args)
+const limits = policy('limits')
 const blocked = '只能读取项目内的普通文件和目录，敏感路径及链接已隐藏'
 const tooLarge = '内容超过预览上限，请在编辑器中打开'
 
@@ -53,12 +52,18 @@ async function list(root, rel) {
   let limited = false
   const dir = await opendir(path)
   try {
-    for (;;) {
-      const row = await dir.read()
-      if (!row) break
-      if (!visible(row.name) || !(row.isDirectory() || row.isFile())) continue
-      if (entries.length >= MAX_ITEMS) { limited = true; break }
-      entries.push({ name: row.name, folder: row.isDirectory() })
+    let done = false
+    while (!done && !limited) {
+      const batch = []
+      for (let i = 0; i < limits.batch; i++) {
+        const row = await dir.read()
+        if (!row) { done = true; break }
+        if (row.isDirectory() || row.isFile()) batch.push({ name: row.name, folder: row.isDirectory() })
+      }
+      if (!batch.length) continue
+      const page = policy('entries', { windows, count: entries.length, names: batch.map(row => row.name) })
+      for (const index of page.indices) entries.push(batch[index])
+      limited = page.limited
     }
   } finally {
     await dir.close()
@@ -68,7 +73,7 @@ async function list(root, rel) {
   return { entries, limited }
 }
 
-async function readText(path, limit = MAX_TEXT) {
+async function readText(path, limit = limits.text) {
   const before = await lstat(path, { bigint: true })
   if (!before.isFile() || before.nlink !== 1n) throw new InspectionError(blocked)
   const flags = windows ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
@@ -100,14 +105,14 @@ async function gitDir(root) {
   if (!meta) return null
   if (meta.isSymbolicLink()) throw new InspectionError(blocked)
   if (meta.isDirectory()) return path
-  const gitpath = (await readText(path, 8192)).trim().match(/^gitdir: (.+)$/)?.[1]
+  const gitpath = policy('gitPointer', await readText(path, limits.pointer))
   if (!gitpath) return null
   const linked = windows ? windowsPointer(root, gitpath) : resolve(root, gitpath)
   if (!linked) throw new InspectionError(blocked)
   const target = await realpath(linked)
   if (windows && !isWindowsProject(target)) throw new InspectionError(blocked)
   if (basename(dirname(target)) !== 'worktrees') return null
-  const pointer = (await readText(join(target, 'gitdir'), 8192)).trim()
+  const pointer = (await readText(join(target, 'gitdir'), limits.pointer)).trim()
   const back = windows ? windowsPointer(target, pointer) : resolve(target, pointer)
   if (!back || (windows ? await realpath(back) : back) !== path) return null
   return target
@@ -122,7 +127,7 @@ async function reader(root, git) {
   async function invoke(...args) {
     try {
       const { stdout } = await run(runtime.command, [...options, ...args], {
-        cwd: root, env, shell: false, windowsHide: true, timeout: 6000, maxBuffer: 4 * 1024 * 1024,
+        cwd: root, env, shell: false, windowsHide: true, timeout: plan.timeout, maxBuffer: plan.maxBuffer,
       })
       return stdout
     } catch (e) {
@@ -135,29 +140,24 @@ async function reader(root, git) {
   return { invoke, plan }
 }
 
-async function status({ invoke, plan }) {
+async function status({ invoke, plan }, rel, canonical) {
   const result = await invoke(...plan.status)
-  const data = policy('status', { result, windows })
-  return { ...data, changes: new Map(Object.entries(data.changes)) }
+  return policy('status', { result, windows, rel, canonical })
 }
 
 async function summary(root, git) {
-  const { branch, changes, hidden, unborn } = await status(git)
+  const { branch, changes, count, hidden, unborn, parents } = await status(git)
   const commits = unborn ? [] : policy('commits', await git.invoke(...git.plan.log))
-  const rows = [...changes.values()].slice(0, MAX_ITEMS)
   // Some Windows git versions can enumerate untracked files inside junctions.
   // Keep those names out of the inspector as well as blocking the preview.
-  const blockedParents = new Set()
-  const parentOf = row => row.path.slice(0, Math.max(0, row.path.lastIndexOf('/')))
-  if (windows) {
-    for (const parent of new Set(rows.map(parentOf))) {
-      if (!parent) continue
-      try { await locate(root, parent, true) } catch { blockedParents.add(parent) }
+  const blockedRows = new Set()
+  for (const [parent, indices] of Object.entries(parents ?? {})) {
+    try { await locate(root, parent, true) } catch {
+      for (const index of indices) blockedRows.add(index)
     }
   }
-  const shown = blockedParents.size ? rows.filter(row => !blockedParents.has(parentOf(row))) : rows
-  const skipped = rows.length - shown.length
-  return { repository: true, branch, commits, hidden: hidden + skipped, count: changes.size - skipped, changes: shown }
+  const shown = blockedRows.size ? changes.filter((_, index) => !blockedRows.has(index)) : changes
+  return { repository: true, branch, commits, hidden: hidden + blockedRows.size, count: count - blockedRows.size, changes: shown }
 }
 
 async function diff(root, git, rel) {
@@ -165,18 +165,18 @@ async function diff(root, git, rel) {
   if (path) {
     const meta = await lstat(path)
     if (!meta.isFile() || meta.nlink !== 1) throw new InspectionError(blocked)
-    if (meta.size > MAX_TEXT) throw new InspectionError(tooLarge)
+    if (meta.size > limits.text) throw new InspectionError(tooLarge)
   }
-  const { changes } = await status(git)
-  if (windows && path && !changes.has(rel)) rel = relative(root, path).replaceAll('\\', '/')
-  const entry = changes.get(rel)
+  const canonical = windows && path ? relative(root, path).replaceAll('\\', '/') : undefined
+  const entry = await status(git, rel, canonical)
   if (!entry) throw new InspectionError('这项变更已不存在，请刷新列表')
+  rel = entry.path
   const sections = []
   for (const { title, args } of policy('diff', { entry, rel, windows, exists: !!path })) {
     const text = args ? await git.invoke(...args) : policy('untracked', await readText(path))
     sections.push({ title, text })
   }
-  if (sections.some(s => s.text.length > MAX_TEXT * 2)) throw new InspectionError(tooLarge)
+  if (sections.some(s => s.text.length > limits.section)) throw new InspectionError(tooLarge)
   return { sections }
 }
 

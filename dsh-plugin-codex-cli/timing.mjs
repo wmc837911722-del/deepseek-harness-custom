@@ -6,12 +6,12 @@ const fingerprint = value => createHash('sha256').update(value).digest('hex').sl
 
 // These are CLI event timestamps. The CLI does not expose service-side queue/compute boundaries.
 export function turnTimer(start, now = () => performance.now()) {
-  let state, events=0, reconnects=0
-  const batch=[]
-  const label = s => typeof s !== 'string' ? '' : s.length<=64 ? s : s.slice(0,64).toWellFormed()
-  function flush(op, fields) {
-    state = codex('timer',{op,start,state,batch,...fields})
-    batch.length=0
+  let state, events = 0, reconnects = 0
+  const batch = []
+  const label = s => typeof s !== 'string' ? '' : s.length <= 64 ? s : s.slice(0, 64).toWellFormed()
+  function flush(op, ...fields) {
+    state = codex('timer', [op, start, state, batch, ...fields])
+    batch.length = 0
   }
   return {
     get events() { return events },
@@ -19,19 +19,38 @@ export function turnTimer(start, now = () => performance.now()) {
     reconnect() { reconnects++ },
     event(type, itemType) {
       events++
-      const at=now()
+      const at = now()
       if (state?.track === false) return
-      // Replays of an adjacent label cannot change an earlier first-event
-      // timestamp. A retry always flushes first and starts a new window.
-      const prev=batch.at(-1)
-      if (prev && prev[1]===type && prev[2]===itemType) return
-      batch.push([at,label(type),label(itemType)])
+      // The clock and event count include every notification. The first
+      // occurrence of a label wins within a batch, so repeated or alternating
+      // deltas can reuse their earlier timestamps. A retry always flushes.
+      const kind = label(type), item = label(itemType)
+      const last = batch.length - 1
+      if (last >= 0 && batch[last][1] === kind && batch[last][2] === item) return
+      if (last >= 1 && batch[last - 1][1] === kind && batch[last - 1][2] === item) return
+      batch.push([at, kind, item])
       if (batch.length >= 64) flush('batch')
     },
-    retry({ status, waitMs }) { flush('retry',{at:now(),status,waitMs}) },
+    retry({ status, waitMs }) { flush('retry', now(), status, waitMs) },
     finish(outcome, events, reconnects, usage) {
-      const row = codex('timer', { op: 'finish', start, state, batch, at: now(), outcome, events, reconnects, usage })
-      return { firstEventMs: undefined, firstModelItemMs: undefined, ...row }
+      // Rust returns a compact tuple. Keep the public result a fresh named
+      // object, with optional fields present only for validated token counts.
+      const [
+        result, elapsedMs, count, reconnectNotices, observed429Retries, observed503Retries,
+        announcedRetryMs, observedRetryWindowMs, first, model, tokens,
+      ] = codex('timer', ['finish', start, state, batch, now(), outcome, events, reconnects, usage])
+      const row = {
+        firstEventMs: first ?? undefined, firstModelItemMs: model ?? undefined,
+        outcome: result, elapsedMs, events: count, reconnectNotices,
+        observed429Retries, observed503Retries, announcedRetryMs, observedRetryWindowMs,
+      }
+      if (tokens) {
+        const [input, output, cached] = tokens
+        row.totalInputTokens = input
+        row.outputTokens = output
+        if (cached !== null) row.cachedInputTokens = cached
+      }
+      return row
     },
   }
 }

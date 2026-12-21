@@ -153,12 +153,25 @@ pub(super) fn dispatch(op: &str, a: &V) -> Answer {
                         && a["now"]
                             .as_i64()
                             .zip(a["checked"]["result"]["checkedAt"].as_i64())
-                            .is_some_and(|(now, then)| now.saturating_sub(then) <= 120000)),
+                            .is_some_and(|(now, then)| {
+                                (0..=120000).contains(&now.saturating_sub(then))
+                            })),
                 "请先登录并刷新，确认账户已连接。",
             )?;
             let mut next = data.clone();
             next["active"][strval(agent)] = a["profile"].clone();
             validate(&next)
+        }
+        "probeFailed" => Ok(json!({"state":"error","detail":"未能核实登录状态，请稍后重新检测。"})),
+        "cacheProbe" => Ok(json!(
+            a["current"] == true && a["cancelled"] != true && a["closed"] != true
+        )),
+        "loginReady" => {
+            require(
+                truth(&a["installed"]) && truth(&a["chat"]),
+                "请先安装可用的 CLI。",
+            )?;
+            Ok(V::Null)
         }
         "reuse" => {
             let matches = |v: &V| {
@@ -170,7 +183,7 @@ pub(super) fn dispatch(op: &str, a: &V) -> Answer {
                 && a["now"]
                     .as_i64()
                     .zip(a["cached"]["result"]["checkedAt"].as_i64())
-                    .is_some_and(|(now, then)| now.saturating_sub(then) < 60000)
+                    .is_some_and(|(now, then)| (0..60000).contains(&now.saturating_sub(then)))
             {
                 "cached"
             } else if matches(&a["previous"]) {

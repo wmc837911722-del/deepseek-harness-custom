@@ -1,0 +1,161 @@
+--- a/lib/projects.mjs
++++ b/lib/projects.mjs
+@@ -1,3 +1,4 @@
++import { rustCall } from './rust-core.mjs';
+ /**
+  * Projects (Bots 0.12): what a piece of work belongs to. A request (need) may be filed under one
+  * project, and gets the project's next number there, so the board names it `OPC-12`. A project
+@@ -15,8 +16,8 @@
+  */
+ 
+ import { randomInt } from 'node:crypto';
+-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+-import { isAbsolute, join, normalize } from 'node:path';
++import { existsSync, mkdirSync, readFileSync, renameSync, realpathSync, statSync, writeFileSync } from 'node:fs';
++import { isAbsolute, join, normalize, parse } from 'node:path';
+ 
+ import { cleanRepo } from './channels/github.mjs';
+ import { pinyinInitial } from './store.mjs';
+@@ -47,11 +48,8 @@
+ 
+ /** A key as typed (`opc`, ` Web-2 `) in its stored form (`OPC`, `WEB2`), or '' when nothing is left. */
+ export function cleanKey(text) {
+-  return String(text ?? '')
+-    .toUpperCase()
+-    .replace(/[^A-Z0-9]/g, '')
+-    .replace(/^[0-9]+/, '')
+-    .slice(0, 6);
++  const raw = String(text ?? '');
++  return raw.isWellFormed() ? rustCall('bots.project.clean', raw) : '';
+ }
+ 
+ /**
+@@ -63,23 +61,9 @@
+  * @param {Iterable<string>} [taken]
+  */
+ export function suggestKey(name, taken = []) {
+-  const used = new Set([...taken].map((k) => String(k).toUpperCase()));
+-  const text = String(name ?? '').trim();
+-  let base = '';
+-  const han = [...text].filter((c) => /[一-鿿]/.test(c));
+-  if (han.length) base = han.map((c) => pinyinInitial(c)).join('');
+-  if (!base) {
+-    const words = text.split(/[^A-Za-z0-9]+/).filter(Boolean);
+-    base = words.length > 1 ? words.map((w) => w[0]).join('') : (words[0] ?? '').slice(0, 3);
+-  }
+-  base = cleanKey(base).slice(0, 5);
+-  if (base.length < 2) base = `${base}PRJ`.slice(0, 3);
+-  if (!used.has(base)) return base;
+-  for (let n = 2; n < 1000; n += 1) {
+-    const k = `${base.slice(0, 6 - String(n).length)}${n}`;
+-    if (!used.has(k)) return k;
+-  }
+-  return base;
++  const text = String(name ?? '').trim().toWellFormed();
++  const initials = [...text].filter(c => /[一-鿿]/.test(c)).map(c => pinyinInitial(c)).join('');
++  return rustCall('bots.project.suggest', { name: text, initials, taken: [...taken].map(k => String(k).toUpperCase()) });
+ }
+ 
+ /**
+@@ -92,17 +76,25 @@
+   const raw = String(text ?? '').trim();
+   if (!raw) return '';
+   const expanded = raw === '~' ? home : raw.startsWith('~/') ? join(home, raw.slice(2)) : raw;
+-  if (!isAbsolute(expanded)) throw new Error(`the folder must be a full path (like ~/code/app or /Users/me/app), not "${raw}"`);
++  if (!expanded || !expanded.isWellFormed() || expanded.includes('\0')) throw new Error('invalid project directory');
++  const absolute = isAbsolute(expanded);
+   const dir = normalize(expanded).replace(/(.)\/+$/, '$1');
+-  if (dir === '/') throw new Error('a project folder cannot be the whole disk (/): pick the folder its work is in');
+-  let st = null;
+-  try {
+-    st = statSync(dir);
+-  } catch {
+-    throw new Error(`there is no folder ${dir}`);
++  const root = parse(dir).root === dir;
++  // Resolve links before allowing the directory. Keep the user's chosen
++  // absolute path when it is valid. Both drive and UNC roots use node:path.
++  let stat, resolvedRoot = false;
++  if (absolute && !root) {
++    try {
++      const real = realpathSync(dir);
++      resolvedRoot = parse(real).root === real;
++      stat = statSync(real);
++    } catch {
++      // Rust reports an inaccessible destination.
++    }
+   }
+-  if (!st.isDirectory()) throw new Error(`${dir} is a file, not a folder`);
+-  return dir;
++  return rustCall('bots.project.dir', {
++    raw, dir, absolute, root, resolvedRoot, exists: !!stat, directory: !!stat?.isDirectory(),
++  });
+ }
+ 
+ /**
+@@ -113,23 +105,17 @@
+ 
+ /** A stored project in its known shape, unknown fields kept; null when it is not one. */
+ export function normalizeProject(raw) {
+-  if (!raw || typeof raw !== 'object' || !PROJECT_ID_RE.test(String(raw.id ?? ''))) return null;
+-  const key = cleanKey(raw.key);
++  if (!raw || typeof raw !== 'object') return null;
++  if (!String(raw.id ?? '').isWellFormed() || !String(raw.key ?? '').isWellFormed()) return null;
+   const name = oneLine(raw.name, MAX_PROJECT_NAME);
+-  if (!PROJECT_KEY_RE.test(key) || !name) return null;
+-  const createdAt = time(raw.createdAt) || Date.now();
+-  const last = Number.isInteger(raw.last) && raw.last > 0 ? raw.last : 0;
+-  return {
+-    ...raw,
+-    id: raw.id,
+-    key,
+-    name,
+-    brief: str(raw.brief, MAX_BRIEF).trim(),
+-    dir: typeof raw.dir === 'string' && isAbsolute(raw.dir) ? raw.dir : '',
+-    repo: cleanRepo(raw.repo),
+-    last,
+-    createdAt,
+-    updatedAt: time(raw.updatedAt) || createdAt,
++  const plan = rustCall('bots.project.normalize', {
++    id: String(raw.id ?? ''), key: String(raw.key ?? '').toWellFormed(), name: !!name,
++    createdAt: time(raw.createdAt), updatedAt: time(raw.updatedAt), last: raw.last, now: Date.now(),
++  });
++  return plan && {
++    ...raw, ...plan, name, brief: str(raw.brief, MAX_BRIEF).trim(),
++    dir: typeof raw.dir === 'string' && raw.dir.isWellFormed() && isAbsolute(raw.dir) &&
++      normalize(raw.dir) !== parse(normalize(raw.dir)).root ? raw.dir : '', repo: cleanRepo(raw.repo),
+   };
+ }
+ 
+@@ -222,15 +208,12 @@
+     const out = {};
+     if (input.name !== undefined || !prev) {
+       const name = oneLine(input.name, MAX_PROJECT_NAME);
+-      if (!name) throw new Error('a project needs a name');
+       out.name = name;
+     }
+     if (input.key !== undefined || !prev) {
+       const typed = String(input.key ?? '').trim();
+       const others = data.projects.filter((p) => p.id !== prev?.id).map((p) => p.key);
+       const key = typed ? cleanKey(typed) : prev?.key ?? suggestKey(out.name ?? prev?.name, others);
+-      if (!PROJECT_KEY_RE.test(key)) throw new Error(`a project key is 2–6 capital letters or digits and starts with a letter (like OPC), not "${typed}"`);
+-      if (others.includes(key)) throw new Error(`the key ${key} is taken by another project`);
+       out.key = key;
+     }
+     if (input.brief !== undefined) out.brief = str(input.brief, MAX_BRIEF).trim();
+@@ -238,11 +221,13 @@
+     if (input.repo !== undefined) {
+       const typed = String(input.repo ?? '').trim();
+       const repo = cleanRepo(typed);
+-      if (typed && !repo) throw new Error(`a repository is owner/repo, or its address (https://github.com/owner/repo, or on GitHub Enterprise https://github.example.com/owner/repo), not "${typed}"`);
+-      const other = repo ? data.projects.find((p) => p.id !== prev?.id && p.repo.toLowerCase() === repo.toLowerCase()) : null;
+-      if (other) throw new Error(`${repo} belongs to project ${other.key} already`);
++      if (typed && !repo) throw new Error('a repository needs a valid owner/repo or GitHub URL');
+       out.repo = repo;
+     }
++    rustCall('bots.project.validate', {
++      name: out.name?.toWellFormed(), key: out.key, typed: String(input.key ?? '').trim().toWellFormed(), repo: out.repo,
++      others: data.projects.filter(p => p.id !== prev?.id).map(p => ({ key: p.key, repo: p.repo })),
++    });
+     return out;
+   };
+ 

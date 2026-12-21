@@ -60,21 +60,23 @@ export function createTerminal({ agent, cwd, command, env:profileEnv, args = [],
   })
   function push(pipe, data) {
     if (closed || closing || !pipe.writable) throw new Error('终端已关闭')
-    if (pipe.writableLength + Buffer.byteLength(data) > limits.terminalBytes) throw new Error('终端输入过快，请稍后再试')
+    const available = limits.terminalBytes - pipe.writableLength
+    if (windows && typeof data === 'string') data = terminalData(data, available)
+    if (data === undefined || Buffer.byteLength(data) > available) throw new Error('终端输入过快，请稍后再试')
     pipe.write(data)
   }
   return {
     write(data) {
       if (typeof data !== 'string') throw new Error('终端输入无效')
-      push(child.stdin, windows ? terminalData(data) : data)
+      push(child.stdin, data)
     },
     resize(cols, rows) {
       sizes(cols, rows)
+      if (windows) return push(child.stdin, terminalSize(cols, rows))
       const frame = Buffer.alloc(4)
       frame.writeUInt16BE(cols)
       frame.writeUInt16BE(rows, 2)
-      if (windows) push(child.stdin, terminalSize(frame))
-      else push(control, frame)
+      push(control, frame)
     },
     dispose() {
       if (!closing && !closed) {

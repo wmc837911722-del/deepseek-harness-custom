@@ -346,6 +346,16 @@ pub(super) fn dispatch(op: &str, mut a: V) -> Answer {
         "root" => json!(valid(&a, 4096)),
         "note" => note(&a),
         "receive" => receive(&a),
+        "release" => json!({"disconnect":true,"clear":true,"patch":{
+            "status":if a=="terminal"{"stopped"}else{"idle"}, "verified":false,"releasing":true
+        }}),
+        "failed" => {
+            let mut result = json!({"patch":{"status":"error"}});
+            if a["mode"] == "chat" {
+                result["note"] = json!(["error", a["message"]]);
+            }
+            result
+        }
         "command" => return command(&a),
         "open" => return open(&a),
         "draft" => return draft(&a),
@@ -392,7 +402,11 @@ pub(super) fn dispatch(op: &str, mut a: V) -> Answer {
                     json!(28)
                 };
             }
-            opts
+            let mut patch = json!({"verified":false});
+            if s["mode"] == "terminal" {
+                extend(&mut patch, &json!({"tail":"","end":0,"status":"running"}));
+            }
+            json!({"patch":patch,"options":opts,"mode":s["mode"]})
         }
         "interrupted" => json!(live(&a)),
         "modelList" => {

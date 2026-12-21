@@ -1,3 +1,4 @@
+import policy from './renderer-policy.js'
 import React, { useMemo, useSyncExternalStore } from 'react'
 import fields from './model-fields.json'
 
@@ -7,9 +8,9 @@ const effortField = new RegExp(fields.effort)
 const validModel = id => typeof id === 'string' && modelField.test(id)
 const validEffort = id => typeof id === 'string' && effortField.test(id)
 
-const deepSeek = id => id==='deepseek-account'||id==='deepseek-official'
+const deepSeek = id => policy.models.native.includes(id)
 const denied = message => ({ok:false,error:{code:'model',message}})
-const automatic='@cli-default'
+const automatic=policy.models.automatic
 // null preserves a configured third speed tier. undefined means no switch.
 const hasFast=value=>typeof value==='boolean'||value===null
 
@@ -70,7 +71,7 @@ export function cliDirectory({agent,workspace,key,rpc,available,selections}){
       status:'ready',error:invalid?'之前的模型、推理等级或速度已不可用，请重新选择。':null})
   }
   async function load(){
-    if(loading||disposed||!available()||Date.now()-updated<60000)return
+    if(loading||disposed||!available()||Date.now()-updated<policy.models.refreshMs)return
     loading=true
     publish({status:'loading',error:null})
     try{
@@ -146,6 +147,8 @@ export function bindNativeModels(slots,subscribe,read){
   // slider here so its :has() rules cannot hide the native effort row.
   // Keep other registered options in host order and honor hot reloads.
   const watch=fn=>slots.subscribe?.(options,fn)??(()=>{})
+  const ignore=()=>()=>{}
+  const empty=()=>'[]'
   const optionIds=()=>JSON.stringify(slots.entriesOfSlot(options)
     .map(e=>e.options).sort((a,b)=>(a.order??0)-(b.order??0))
     .map(o=>o.id).filter(id=>id&&id!=='codex-cli-effort'))
@@ -155,9 +158,10 @@ export function bindNativeModels(slots,subscribe,read){
     const Native=entry.component
     function Scoped(props){
       const route=useSyncExternalStore(subscribe,()=>read(props.sessionId))
-      const local=useMemo(()=>props.directory&&deepSeekOnly(props.directory),[props.directory])
-      const ids=useSyncExternalStore(watch,optionIds)
-      if(!route||!local)return <Native {...props}/>
+      const directorySource=route&&props.directory
+      const local=useMemo(()=>directorySource&&deepSeekOnly(directorySource),[directorySource])
+      const ids=useSyncExternalStore(local?watch:ignore,local?optionIds:empty)
+      if(!local)return <Native {...props}/>
       function renderSlot(name,owner,opts){
         if(name!==options)return props.renderSlot(name,owner,opts)
         return JSON.parse(ids).map(id=><React.Fragment key={id}>

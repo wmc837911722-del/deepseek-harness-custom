@@ -174,6 +174,59 @@ fn valid_model(row: &Value) -> bool {
                 .as_array()
                 .is_some_and(|tiers| tiers.iter().all(|t| t["id"].is_string())))
 }
+pub(super) fn catalog() -> Value {
+    json!({
+        "raw":["debug","models","-c",CONFIG[0]],"picker":["app-server","--stdio"],
+        "initialize":{"id":1,"method":"initialize","params":{"clientInfo":{"name":"dsh_codex_cli","version":"0.3.0"}}}
+    })
+}
+
+fn catalog_exit(a: &Value) -> Output {
+    let picker = a["picker"] == true;
+    if a["timedOut"] == true {
+        return Err(fault(
+            "TIMEOUT",
+            if picker {
+                "Timed out reading the Codex model picker."
+            } else {
+                "Timed out reading the Codex CLI model catalog."
+            },
+        ));
+    }
+    if a["oversized"] == true {
+        return Err(catalog_error(if picker {
+            "Codex model picker response exceeds 16 MiB."
+        } else {
+            "Codex CLI model catalog exceeds 16 MiB."
+        }));
+    }
+    if !picker && a["code"] == 0 {
+        return Ok(Value::Null);
+    }
+    let status = a["code"]
+        .as_i64()
+        .filter(|n| n.unsigned_abs() <= MAX_SAFE)
+        .map(|n| format!(" (exit {n})"))
+        .unwrap_or_default();
+    let reason = if picker {
+        "Codex closed its model picker before returning a model list"
+    } else {
+        "Could not read the Codex CLI model catalog"
+    };
+    Err(catalog_error(format!("{reason}{status}.")))
+}
+
+fn request_page(a: &Value, cursor: &Value) -> Output {
+    let id = count(&a["id"])
+        .filter(|n| *n < MAX_SAFE)
+        .ok_or_else(|| catalog_error("Codex model picker request limit exceeded."))?
+        + 1;
+    let mut params = json!({"modelProvider":"openai","includeHidden":false,"limit":100});
+    if !cursor.is_null() {
+        params["cursor"] = cursor.clone();
+    }
+    Ok(json!({"id":id,"method":"model/list","params":params}))
+}
 fn page(a: &Value) -> Output {
     let msg: Value = serde_json::from_str(text(&a["line"]))
         .map_err(|_| catalog_error("Codex model picker returned an invalid JSON frame."))?;
@@ -196,7 +249,9 @@ fn page(a: &Value) -> Output {
         )));
     }
     if a["id"] == 1 {
-        return Ok(json!({"initialized":true}));
+        return Ok(
+            json!({"initialized":{"method":"initialized"},"request": request_page(a,&Value::Null)?,"models":[]}),
+        );
     }
     let page = &msg["result"];
     let rows = page["data"]
@@ -214,7 +269,11 @@ fn page(a: &Value) -> Output {
             "Codex returned an invalid pagination cursor.",
         ));
     }
-    Ok(json!({"models":visible,"next":cursor}))
+    let mut result = json!({"models":visible});
+    if !cursor.is_null() {
+        result["request"] = request_page(a, cursor)?;
+    }
+    Ok(result)
 }
 fn has_fast(tiers: &Value) -> bool {
     array(tiers).iter().any(|tier| tier["id"] == FAST_TIER)
@@ -261,16 +320,15 @@ fn unknown(id: &Value) -> Value {
 fn effort(a: &Value) -> Output {
     let row = &a["row"];
     let slug = text(&row["slug"]);
-    let level = a
-        .get("requested")
-        .unwrap_or(&row["default_reasoning_level"]);
+    let requested = a.get("requested").or_else(|| a.get("pickerDefault"));
+    let level = requested.unwrap_or(&row["default_reasoning_level"]);
     let presets = array(&row["supported_reasoning_levels"]);
     let offered = if presets.is_empty() {
         level == &row["default_reasoning_level"]
     } else {
         presets.iter().any(|item| &item["effort"] == level)
     };
-    if (a.get("requested").is_some() || !level.is_null()) && (!level.is_string() || !offered) {
+    if (requested.is_some() || !level.is_null()) && (!level.is_string() || !offered) {
         let name = level
             .as_str()
             .map(str::to_owned)
@@ -354,6 +412,10 @@ fn info(route: &Value, row: &Value, entry: &Value, id: &Value, resolve: bool) ->
 pub(super) fn dispatch(a: &Value) -> Output {
     let rows = array(&a["rows"]);
     let route = &a["route"];
+    let offered = || {
+        rows.iter()
+            .filter(|r| route != "codex-cli-fast" || has_fast(&r["serviceTiers"]))
+    };
     let entry = |row: &Value| {
         array(&a["entries"])
             .iter()
@@ -362,6 +424,7 @@ pub(super) fn dispatch(a: &Value) -> Output {
     };
     match text(&a["op"]) {
         "page" => page(a),
+        "catalogExit" => catalog_exit(a),
         "raw" => {
             let mut raw: Value = serde_json::from_str(text(&a["raw"]))
                 .map_err(|_| catalog_error("Codex CLI did not return a JSON model catalog."))?;
@@ -376,7 +439,6 @@ pub(super) fn dispatch(a: &Value) -> Output {
             Ok(raw["models"].take())
         }
         "choose" => choose(a),
-        "effort" => effort(a),
         "canIsolate" => Ok(json!(can_isolate(&a["row"]))),
         "isolate" => isolated(&a["row"]),
         "serverCatalog" => {
@@ -397,18 +459,23 @@ pub(super) fn dispatch(a: &Value) -> Output {
             Ok(Value::Array(entries))
         }
         "args" => Ok(cli_args(a)),
-        "route" => Ok(json!(rows
-            .iter()
-            .filter(|r| route != "codex-cli-fast" || has_fast(&r["serviceTiers"]))
-            .collect::<Vec<_>>())),
+        "invocation" => {
+            let mut plan =
+                json!({"serviceTier": if truthy(&a["fast"]) { FAST_TIER } else { "default" }});
+            let level = effort(a)?;
+            if !level.is_null() {
+                plan["effort"] = level;
+            }
+            Ok(plan)
+        }
         "lookup" => {
             let id = &a["id"];
             let row = if id == "default" {
-                rows.iter()
+                offered()
                     .find(|r| truthy(&r["isDefault"]))
-                    .or_else(|| rows.first())
+                    .or_else(|| offered().next())
             } else {
-                rows.iter().find(|r| &r["model"] == id)
+                offered().find(|r| &r["model"] == id)
             };
             row.cloned().ok_or_else(|| {
                 fault(
@@ -426,12 +493,24 @@ pub(super) fn dispatch(a: &Value) -> Output {
                 }
                 require_isolated(raw)?;
             }
-            Ok(json!({"row":row,"modelEntry":raw,"info":info(route,row,raw,&a["id"],true)}))
+            let mut plan = json!({"info":info(route,row,raw,&a["id"],true)});
+            if a["prepare"] == true {
+                plan["model"] = row["model"].clone();
+                plan["modelEntry"] = raw.clone();
+            }
+            Ok(plan)
         }
-        "needsRaw" => Ok(json!(rows.iter().any(|r| !r["inputModalities"].is_array()
-            || array(&r["inputModalities"]).iter().any(|i| i == "image")))),
+        "list"
+            if a.get("entries").is_none()
+                && offered().any(|r| {
+                    !r["inputModalities"].is_array()
+                        || array(&r["inputModalities"]).iter().any(|i| i == "image")
+                }) =>
+        {
+            Ok(Value::Null)
+        }
         "list" => Ok(Value::Array(
-            rows.iter()
+            offered()
                 .filter_map(|row| {
                     let raw = entry(row);
                     (raw.is_null() || can_isolate(raw))

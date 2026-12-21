@@ -16,12 +16,13 @@ Open **Bots → Team templates → Engineering** to hire the five-person team. T
 
 ## Two independent projects
 
-- **DeepSeek Harness customizations** are the nine modules listed below. Install the vendor's Desktop application separately.
+- **DeepSeek Harness customizations** are the ten modules listed below. Install the vendor's Desktop application separately.
 - **Claude Code + Codex verification workflow** is a standalone Git workflow. It separates implementation from test and diff review and includes a bounded repair loop, shell scripts, JSON schemas, and offline tests. [Workflow guide](claude-codex-workflow/README.md)
 
 ## DeepSeek Harness components
 
 - [Bots extensions](dsh-bot-skill-catalog) patch upstream `@kadaliao/dsh-bots` 0.21.0. They also cover the app directory, the requirements board, role defaults, and chat scrolling.
+- [Codingns4DSH](dsh-codingns) uses a Rust core for routing, session ownership, permissions, quotas and background delivery. Some upstream JavaScript business rules remain. This checkout builds a local candidate with this additional plugin. Check the archive manifest for the version included in a published release.
 - [Agent workbench](dsh-plugin-agent-workbench) integrates multiple assistants, terminals and projects.
 - [Codex CLI provider](dsh-plugin-codex-cli) discovers models and reasoning levels from a signed-in local Codex CLI.
 - [Git environment integration](dsh-plugin-git-env) preserves inherited Git settings in Harness subprocesses.

@@ -7,7 +7,8 @@ const CODEX: &str = "dsh-plugin-codex-cli";
 const GIT: &str = "dsh-plugin-git-env";
 const RAIL: &str = "dsh-plugin-macos-sidebar-rail";
 const BENCH: &str = "dsh-plugin-agent-workbench";
-const COMMON: [&str; 5] = [CODEX, IM, BOTS, GIT, BENCH];
+const CODINGNS: &str = "@jingyi0605/codingns4dsh";
+const COMMON: [&str; 6] = [CODEX, IM, BOTS, GIT, BENCH, CODINGNS];
 
 fn supported(name: &str, version: &str) -> bool {
     let range = |prefix: &str, from: u16, to: u16| {
@@ -17,10 +18,15 @@ fn supported(name: &str, version: &str) -> bool {
             .is_some_and(|n| (from..=to).contains(&n))
     };
     match name {
-        BOTS => range("1.0.", 0, 21),
-        IM => range("5.11.0+local.weixintickets.", 4, 9),
-        CODEX => range("0.3.", 3, 6) || range("0.4.", 0, 6),
-        GIT => matches!(version, "0.1.0" | "0.1.1"),
+        CODINGNS => version == "0.3.0-rc.3" || range("0.3.0-rc.3+local.harness.", 1, 3),
+        BOTS => matches!(version, "1.1.0" | "1.1.1" | "1.1.2") || range("1.0.", 0, 21),
+        IM => range("5.11.0+local.weixintickets.", 4, 12),
+        CODEX => {
+            matches!(version, "0.5.0" | "0.5.1" | "0.5.2" | "0.5.3")
+                || range("0.3.", 3, 6)
+                || range("0.4.", 0, 6)
+        }
+        GIT => matches!(version, "0.1.0" | "0.1.1" | "0.2.0" | "0.2.1"),
         RAIL => range("0.1.", 1, 3),
         BENCH => serde_json::from_str::<Vec<&str>>(include_str!(
             "../../dsh-plugin-agent-workbench/windows/setup/versions.json"
@@ -190,8 +196,68 @@ mod tests {
         assert_eq!(plan(&data).unwrap()["changes"], json!([IM]));
     }
     #[test]
+    fn upgrade_from_v1_1_0() {
+        let mut data = sample();
+        for (name, version) in [
+            (BOTS, "1.1.0"),
+            (IM, "5.11.0+local.weixintickets.10"),
+            (CODEX, "0.5.0"),
+            (GIT, "0.2.0"),
+            (BENCH, "1.10.0"),
+            (CODINGNS, "0.3.0-rc.3+local.harness.3"),
+        ] {
+            data["installed"][name]["version"] = json!(version);
+        }
+        let result = plan(&data).unwrap();
+        assert_eq!(result["changes"], json!(COMMON));
+        assert_eq!(result["blocked"], json!([]));
+        assert!(result["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["state"] == "upgrade"));
+        data["installed"][CODEX]["version"] = json!("0.5.0-custom");
+        assert_eq!(plan(&data).unwrap()["blocked"], json!([CODEX]));
+    }
+
+    #[test]
+    fn existing_bots_and_im_upgrades_are_detected_with_both_desktop_builds() {
+        for (codex, workbench) in [("0.5.1", "1.10.1"), ("0.5.2", "1.10.2")] {
+            let mut data = sample();
+            data["installed"][CODEX]["version"] = json!(codex);
+            data["installed"][BENCH]["version"] = json!(workbench);
+            data["installed"][IM]["version"] = json!("5.11.0+local.weixintickets.11");
+            data["installed"][BOTS]["version"] = json!("1.1.1");
+            let result = plan(&data).unwrap();
+            assert_eq!(result["blocked"], json!([]));
+            assert_eq!(result["changes"], json!([CODEX, IM, BOTS, BENCH]));
+        }
+    }
+
+    #[test]
+    fn codingns_install_and_known_upgrades_only() {
+        let mut data = sample();
+        data["installed"].as_object_mut().unwrap().remove(CODINGNS);
+        assert_eq!(plan(&data).unwrap()["changes"], json!([CODINGNS]));
+        for v in [
+            "0.3.0-rc.3",
+            "0.3.0-rc.3+local.harness.3",
+            "0.3.0-rc.3+local.harness.99",
+            "0.3.0",
+        ] {
+            data["installed"][CODINGNS] = json!({"name":CODINGNS,"version":v});
+            let result = plan(&data).unwrap();
+            if v == "0.3.0-rc.3" || v.ends_with("harness.3") {
+                assert_eq!(result["changes"], json!([CODINGNS]));
+            } else {
+                assert_eq!(result["blocked"], json!([CODINGNS]));
+            }
+        }
+    }
+
+    #[test]
     fn supports_previously_published_workbenches() {
-        for version in ["1.0.0", "1.6.1", "1.9.2"] {
+        for version in ["1.0.0", "1.6.1", "1.9.2", "1.10.0", "1.10.1", "1.10.3"] {
             assert!(supported(BENCH, version));
         }
         for version in ["1.9.3", "1.6.1-modified", "2.0.0"] {

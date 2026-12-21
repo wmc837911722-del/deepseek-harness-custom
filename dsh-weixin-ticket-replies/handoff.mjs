@@ -72,13 +72,13 @@ export function channelHandoff(ctx, ledger, directory, warn) {
       const bound = ledger.getBinding(ticket.id);
       if (!matches(ticket, route, 'verify', bound)) return false;
       const rows = committedTickets(new Set([ticket.id]));
-      return rows.length === 1 && matches(rows[0], route, 'publication');
+      return rustCall('im.handoff', { tickets: rows, route, mode: 'publication' });
     },
     allowed(ticketId) {
       const route = ledger.getPreparation(ticketId);
       if (!route) return true;
       const rows = committedTickets(new Set([ticketId]));
-      return rows.length === 1 && matches(rows[0], route);
+      return rustCall('im.handoff', { tickets: rows, route });
     },
     approvalChain(sessionId) {
       const service = provider();

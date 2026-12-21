@@ -20,7 +20,13 @@ test('Codex Windows accepts only fixed installation locations and the declared n
   const io = {user,env,resources,isExe:path=>candidates.has(path),
     isFile:path=>path===script,manifest:path=>path===win32.join(root,'package.json') ? info : undefined}
   assert.deepEqual(await windowsCli(undefined,io),{command:node,args:[script]})
-  for (const data of [undefined,{name:'other',bin:'bin/codex.js'},{name:'@openai/codex',bin:'../test.js'}]) {
+  info = { name: '@openai/codex', bin: { codex: 'bin/codex.js', other: 'x'.repeat(131072) },
+    get readme() { throw new Error('unrelated metadata should not be serialized') } }
+  assert.deepEqual(await windowsCli(undefined,io),{command:node,args:[script]})
+  info = {name:'@openai/codex',bin:'./bin/codex.js'}
+  assert.deepEqual(await windowsCli(undefined,io),{command:node,args:[script]})
+  for (const data of [undefined,{name:'@openai/codex',bin:{other:'bin/codex.js'}},
+      {name:'@openai/codex',bin:{codex:['bin/codex.js']}},{name:'other',bin:'bin/codex.js'},{name:'@openai/codex',bin:'../test.js'}]) {
     info = data
     await assert.rejects(windowsCli(undefined,io),{code:'INVALID_CONFIG'})
   }

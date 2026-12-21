@@ -107,13 +107,6 @@ pub(crate) mod windows;
 pub fn dispatch(op: &str, args: V) -> Answer {
     let (group, action) = op.split_once('.').unwrap_or((op, ""));
     match group {
-        "gitEnv" => Ok(json!(list(&args)
-            .iter()
-            .filter(
-                |name| re!(r"(?i-u)^GIT_CONFIG_(?:COUNT|(?:KEY|VALUE)_[0-9]+)$")
-                    .is_match(strval(name))
-            )
-            .collect::<Vec<_>>())),
         "model" => Ok(json!(model(&args))),
         "effort" => Ok(json!(effort(&args))),
         "project" => project::dispatch(action, &args),
@@ -131,6 +124,111 @@ pub fn dispatch(op: &str, args: V) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn probe_preserves_login_and_withholds_quota_near_deadline() {
+        let mut a = json!({"agent":"codex","auth":{"account":{"type":"chatgpt","email":"private@example.org"}},
+            "usage":true,"remaining":1949});
+        let short = dispatch("accounts.auth", a.clone()).unwrap();
+        assert_eq!(short["result"]["state"], "connected");
+        assert!(short.get("quota").is_none());
+        assert!(!short.to_string().contains("private"));
+        a["remaining"] = json!(1950);
+        assert_eq!(
+            dispatch("accounts.auth", a.clone()).unwrap()["quota"]["timeout"].as_f64(),
+            Some(250.0)
+        );
+        a["remaining"] = json!(12000);
+        assert_eq!(
+            dispatch("accounts.auth", a.clone()).unwrap()["quota"]["timeout"].as_f64(),
+            Some(4300.0)
+        );
+        a["auth"]["account"]["type"] = json!("apiKey");
+        assert!(dispatch("accounts.auth", a).unwrap().get("quota").is_none());
+        let probe = dispatch("accounts.probe", V::Null).unwrap();
+        assert_eq!(
+            probe["codex"]["auth"]["params"],
+            json!({"refreshToken":false})
+        );
+    }
+
+    #[test]
+    fn stale_account_messages_do_not_finish_the_current_probe() {
+        let mut a = json!({"agent":"claude","seq":2,"kind":"control_response","requestId":"1",
+            "subtype":"success","controlResult":true});
+        assert!(dispatch("accounts.probeReply", a.clone())
+            .unwrap()
+            .is_null());
+        a["requestId"] = json!("2");
+        assert_eq!(dispatch("accounts.probeReply", a).unwrap(), "control");
+        let a = json!({"agent":"codex","seq":1,"id":1,"method":"notification","result":true});
+        assert!(dispatch("accounts.probeReply", a).unwrap().is_null());
+    }
+
+    #[test]
+    fn cancellation_and_release_are_terminal_once() {
+        let events = dispatch(
+            "runtime.finish",
+            json!({"cancelled":true,"error":"late error"}),
+        )
+        .unwrap();
+        assert_eq!(
+            events,
+            json!([{"type":"status","text":"已停止"},{"type":"done"}])
+        );
+        let release = dispatch("session.release", json!("terminal")).unwrap();
+        assert_eq!(release["patch"]["status"], "stopped");
+        assert_eq!(release["clear"], true);
+        assert_eq!(release["disconnect"], true);
+        assert_eq!(
+            dispatch("runtime.expired", V::Null).unwrap()["allow"],
+            false
+        );
+    }
+
+    #[test]
+    fn explorer_caps_visible_entries_and_keeps_targeted_diff_after_cap() {
+        let batch = |names: V| {
+            dispatch(
+                "project.entries",
+                json!({"count":999,"windows":true,"names":names}),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            batch(json!(["safe", "con.txt", ".env"])),
+            json!({"indices":[0],"limited":false})
+        );
+        assert_eq!(
+            batch(json!([".env", "safe", "another"])),
+            json!({"indices":[1],"limited":true})
+        );
+        let mut rows = String::from("## main\0");
+        for n in 0..1002 {
+            rows.push_str(&format!("?? dir/f{n}\0"));
+        }
+        let mut a = json!({"windows":true,"result":rows});
+        let overview = dispatch("project.status", a.clone()).unwrap();
+        assert_eq!(overview["count"], 1002);
+        assert_eq!(list(&overview["changes"]).len(), 1000);
+        assert_eq!(list(&overview["parents"]["dir"]).len(), 1000);
+        a["rel"] = json!("dir/F1001");
+        a["canonical"] = json!("dir/f1001");
+        assert_eq!(dispatch("project.status", a).unwrap()["path"], "dir/f1001");
+    }
+
+    #[test]
+    fn workbuddy_desktop_identity_and_terminal_modes_are_distinct() {
+        let mut a = json!({"product":"WorkBuddy AI","folder":".workbuddy","headless":true});
+        assert!(dispatch("terminal.workBuddy", a.clone()).unwrap().is_null());
+        a["folder"] = json!(".workbuddy-ai");
+        assert_eq!(
+            dispatch("terminal.workBuddy", a.clone()).unwrap()["terminal"],
+            false
+        );
+        a["tui"] = json!(true);
+        assert_eq!(dispatch("terminal.workBuddy", a).unwrap()["terminal"], true);
+    }
+
     #[test]
     fn board_excludes_launcher_credentials_and_runtime_ids() {
         let data=dispatch("board.members",json!({

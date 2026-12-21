@@ -13,12 +13,14 @@ name = "dsh-tools"
 path = "rust/src/main.rs"
 
 [features]
-default = ["bots", "codex", "im", "workbench", "tools", "installer"]
+default = ["bots", "codex", "im", "workbench", "tools", "installer", "codingns"]
 installer = []
+codingns = []
 bots = []
 codex = []
 im = []
-workbench = []
+workbench = ["git-env"]
+git-env = []
 tools = []
 
 [dependencies]

@@ -1,9 +1,19 @@
+import {rustCall} from '../rust-core.mjs'
+import policy from '../ui/renderer-policy.js'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 import {build} from 'esbuild'
 import {JSDOM} from 'jsdom'
 import React, {act} from 'react'
+
+test('the browser embeds the current Rust policy for external and local catalog state',()=>{
+  assert.deepEqual(policy,rustCall('workbench.runtime.renderer'))
+  assert.equal(policy.catalog.states['01:pending:installed'],'disabled')
+  assert.equal(policy.catalog.states['10:running:missing'],'pending')
+  assert.equal(policy.catalog.states['11::installed'],'offline')
+  assert.equal(policy.catalog.states['11::'],'')
+})
 
 const el=React.createElement
 const section='agent-workbench.accounts'

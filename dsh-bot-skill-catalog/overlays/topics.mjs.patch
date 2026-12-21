@@ -1,0 +1,29 @@
+--- a/lib/topics.mjs
++++ b/lib/topics.mjs
+@@ -10,6 +10,7 @@
+ 
+ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+ import { join } from 'node:path';
++import { rustCall } from './rust-core.mjs';
+ 
+ const KEEP_HISTORY = 50;
+ /** A big conversation is only cut once it has been quiet this long (a teammate's answer may still be on its way). */
+@@ -22,14 +23,10 @@
+  * @param {{now?: number, trigger?: 'user'|'dm'|'sweep'}} [at] - `dm`: a teammate's message (never cut for size: it may answer this bot's own question).
+  */
+ export function rotationReason(topic, rules, { now = Date.now(), trigger = 'sweep' } = {}) {
+-  if (!topic || !(topic.tasks > 0)) return '';
+-  const quiet = now - (topic.lastActiveAt || now);
+-  if (rules.idleHours > 0 && quiet >= rules.idleHours * 3_600_000) return 'idle';
+-  if (rules.maxContextK > 0 && topic.lastPrompt >= rules.maxContextK * 1000) {
+-    if (trigger === 'user') return 'context';
+-    if (trigger === 'sweep' && quiet >= PRESSURE_QUIET_MS) return 'context';
+-  }
+-  return '';
++  return rustCall('bots.routing.rotate', {
++    tasks: Number(topic?.tasks), quiet: now - (topic?.lastActiveAt || now), hours: Number(rules?.idleHours),
++    prompt: Number(topic?.lastPrompt), max: Number(rules?.maxContextK), trigger, wait: PRESSURE_QUIET_MS,
++  });
+ }
+ 
+ /** The topics file under `dir`. */

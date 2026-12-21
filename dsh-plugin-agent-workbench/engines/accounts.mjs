@@ -11,7 +11,7 @@ const policy=(op,args)=>rustCall('workbench.accounts.'+op,args)
 const rootFor=agent=>policy('root',agent)
 const fingerprint=entry=>JSON.stringify([entry.command,entry.args,!!entry.chat,entry.env?.[rootFor(entry.id)]])
 const invalid=()=>{throw new Error('账户配置无效，请检查本机账户目录。')}
-const failure=()=>({state:'error',detail:'未能核实登录状态，请稍后重新检测。'})
+const failure=()=>policy('probeFailed')
 
 function privateDir(path){
   try{
@@ -152,11 +152,13 @@ export class Accounts{
     const controller=new AbortController()
     const {signal}=controller
     const record={controller,usage,signature}
+    // The same budget covers queueing, the probe and process shutdown.
+    const deadline=performance.now()+limits.probeMs
     const run=async()=>{
       if(signal.aborted)return failure()
       const unavailable=policy('unavailable',{agent,installed:!!entry.command,chat:entry.chat,reason:entry.reason})
       if(unavailable)return unavailable
-      return this.query(entry,{cwd:this.dir,signal,usage})
+      return this.query(entry,{cwd:this.dir,signal,usage,deadline})
     }
     const timer=setTimeout(()=>controller.abort(),limits.probeMs)
     const cancelled=new Promise(resolve=>signal.addEventListener('abort',()=>resolve(failure()),{once:true}))
@@ -164,7 +166,7 @@ export class Accounts{
     const drain=this.serialize(key,run)
     record.task=Promise.race([drain,cancelled]).then(value=>{
       const result={...(value||failure()),checkedAt:Date.now()}
-      if(this.pending.get(key)===record&&!signal.aborted){
+      if(policy('cacheProbe',{current:this.pending.get(key)===record,cancelled:signal.aborted,closed:this.closed})){
         this.cache.set(key,{result,usage,signature})
       }
       return result
@@ -183,7 +185,7 @@ export class Accounts{
     this.profile(agent,profile)
     const entry=this.bind(original,profile)
     if(method==='accountLogin'){
-      if(!entry.command||!entry.chat)throw new Error('请先安装可用的 CLI。')
+      policy('loginReady',{installed:!!entry.command,chat:entry.chat})
       return loginInstruction(entry)
     }
     if(method==='accountProbe')return this.probe(entry,profile,{force:p.force===true,usage:p.usage===true})

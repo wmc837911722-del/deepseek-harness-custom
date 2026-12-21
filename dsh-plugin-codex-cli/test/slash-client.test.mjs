@@ -328,3 +328,45 @@ test('the native model menu hides only the Fast provider group and keyboard sear
   dispose()
   assert.equal(listeners.has('keydown'), false)
 })
+
+test('only slash rows watch text edits and translated rows are restored at teardown', () => {
+  let entry
+  const subscriptions = new Map()
+  class MutationObserver {
+    constructor(callback) { this.callback = callback }
+    observe(target, options) { subscriptions.set(target, { observer: this, options }) }
+    disconnect() {
+      for (const [target, sub] of subscriptions) if (sub.observer === this) subscriptions.delete(target)
+    }
+  }
+  const label = { textContent: 'goal' }
+  const row = {
+    matches: () => true, setAttribute() {}, removeAttribute() {},
+    querySelector: selector => selector.includes('itemName') ? label : null,
+  }
+  const rows = []
+  const doc = {
+    defaultView: { MutationObserver }, head: { append() {} }, body: {},
+    createElement: () => ({ remove() {} }), querySelectorAll: () => rows,
+    addEventListener() {}, removeEventListener() {},
+  }
+  runInNewContext(source, { document: doc, window: { __ModuleLoader__: { load(value) { entry = value } } } })
+  const plugin = entry.factory(() => ({ createElement() {} }))
+  const disposers = []
+  plugin.apply({
+    slots: { inject() {} }, effect(start) { disposers.push(start()) },
+    locale: { resolveText: value => value.zh },
+  })
+  const { observer, options } = subscriptions.get(doc.body)
+  assert.ok(options.childList && !options.characterData)
+  rows.push(row)
+  observer.callback([{ target: { nodeType: 1, closest: () => null }, addedNodes: [row] }])
+  assert.equal(label.textContent, '目标')
+  assert.equal(subscriptions.get(row).options.characterData, true)
+  label.textContent = 'compact'
+  observer.callback([{ target: { nodeType: 3, parentElement: { closest: () => row } }, addedNodes: [] }])
+  assert.equal(label.textContent, '压缩')
+  disposers.forEach(dispose => dispose())
+  assert.equal(subscriptions.size, 0)
+  assert.equal(label.textContent, 'compact')
+})

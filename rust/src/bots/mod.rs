@@ -1,11 +1,21 @@
 mod authority;
+mod board;
 mod delivery;
 mod desktop;
 mod events;
+mod github;
+mod governance;
 mod handoff;
 mod investigation;
+mod memory;
+mod meter;
+mod project;
+mod routing;
+mod scheduling;
 mod skills;
 mod teams;
+mod ticket;
+mod watchdog;
 use serde_json::{json, Value};
 
 mod media;
@@ -41,6 +51,16 @@ fn ticket_id(v: &Value) -> bool {
 
 pub fn dispatch(op: &str, a: Value) -> Result<Value, String> {
     match op.split_once('.') {
+        Some(("github", name)) => github::call(name, &a),
+        Some(("project", name)) => project::call(name, &a),
+        Some(("memory", name)) => memory::call(name, &a),
+        Some(("meter", name)) => meter::call(name, &a),
+        Some(("scheduling", name)) => scheduling::call(name, &a),
+        Some(("routing", name)) => routing::call(name, &a),
+        Some(("governance", name)) => governance::call(name, &a),
+        Some(("board", name)) => board::call(name, &a),
+        Some(("watchdog", name)) => watchdog::call(name, &a),
+        Some(("ticket", name)) => ticket::call(name, &a),
         Some(("media", name)) => media::call(name, &a),
         Some(("queue", name)) => queue::call(name, &a),
         Some(("handoff", name)) => handoff::call(name, &a),

@@ -26,6 +26,16 @@ BUNDLE_PATCH = """- insert:
 # One independent delta per upstream file. Each applies to a pristine 0.21.0
 # source, never to the output of another delta.
 BASE_FILES = (
+    "lib/channels/github.mjs",
+    "lib/projects.mjs",
+    "lib/memory.mjs",
+    "lib/usage.mjs",
+    "lib/prices.mjs",
+    "lib/topics.mjs",
+    "lib/discussions.mjs",
+    "lib/threads.mjs",
+    "lib/needs.mjs",
+    "lib/watchdog.mjs",
     "index.js", "client.js", "lib/teams.mjs", "lib/team-migration.mjs", "lib/settings.mjs", "lib/files.mjs", "lib/tickets.mjs",
     "lib/prompt.mjs", "lib/store.mjs", "lib/activity.mjs", "lib/cards.mjs",
 )

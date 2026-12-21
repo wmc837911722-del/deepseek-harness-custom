@@ -8,8 +8,8 @@ export const ticketApprovalCommand = text => rustCall('im.approvalCommand', { te
 export const ticketApprovalText = (payload, toolCall) => rustCall('im.approvalText', { payload, toolCall });
 export const ticketApprovalSource = (tickets, sessionId) => rustCall('im.approvalSource', { tickets, sessionId });
 
-function matchesBinding(binding, { ticketId, sessionId, boundAt, scope }) {
-  return rustCall('im.approvalBinding', { binding, request: { ticketId, sessionId, boundAt, scope } });
+function bindingRequest({ ticketId, sessionId, boundAt, scope }) {
+  return { ticketId, sessionId, boundAt, scope };
 }
 
 export function createTicketApprovals({
@@ -30,7 +30,7 @@ export function createTicketApprovals({
     do {
       lifetime.throwIfAborted();
       const binding = getBinding(request.ticketId);
-      if (binding) return matchesBinding(binding, request) ? binding : null;
+      if (binding) return rustCall('im.approvalBinding', { binding, request: bindingRequest(request) }) ? binding : null;
       if (performance.now() >= deadline) return null;
       await delay(100, undefined, { signal: lifetime });
     } while (true);
@@ -78,17 +78,20 @@ export function createTicketApprovals({
     const decision = ticketApprovalCommand(text);
     if (!decision) return null;
     const entry = pending.get(decision.code);
-    const live = () => entry && pending.get(entry.code) === entry && rustCall('im.approvalLive', {
-      botId, sender, binding: entry.binding, presented: entry.presented,
+    if (!entry) return unavailable;
+    const snapshot = binding => ({
+      botId, sender, binding, presented: entry.presented,
       aborted: entry.signal.aborted, now: now(), expiresAt: entry.expiresAt,
     });
-    if (!live()) return unavailable;
+    if (!rustCall('im.approvalLive', snapshot(entry.binding))) return unavailable;
     try {
       const owner = currentOwner(botId);
       if (!rustCall('im.owner', { owner: typeof owner?.then === 'function' ? await owner : owner, expected: sender })) return unavailable;
       const currentTask = entry.request.validate ? entry.request.validate() : true;
-      if (!(typeof currentTask?.then === 'function' ? await currentTask : currentTask) || !live()
-          || !matchesBinding(getBinding(entry.request.ticketId), entry.request)) return unavailable;
+      const valid = typeof currentTask?.then === 'function' ? await currentTask : currentTask;
+      if (pending.get(entry.code) !== entry || !rustCall('im.approvalCommit', {
+        ...snapshot(getBinding(entry.request.ticketId)), valid: Boolean(valid), request: bindingRequest(entry.request),
+      })) return unavailable;
       // Reserve the one decision before invoking the native approval owner.
       retire(entry);
       if (!await entry.request.settle(decision.outcome)) return unavailable;

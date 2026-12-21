@@ -1,12 +1,16 @@
 //! Portable decision engine. The host owns I/O, UI, credentials and scheduling.
 #![deny(unsafe_code)]
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[cfg(feature = "bots")]
 mod bots;
 #[cfg(feature = "codex")]
 mod codex;
+#[cfg(feature = "codingns")]
+mod codingns;
+#[cfg(feature = "git-env")]
+mod git_env;
 #[cfg(feature = "im")]
 mod im;
 #[cfg(feature = "installer")]
@@ -39,10 +43,14 @@ pub fn dispatch(operation: &str, args: Value) -> Result<Value, String> {
         "bots" => bots::dispatch(op, args),
         #[cfg(feature = "codex")]
         "codex" => codex::dispatch(op, args),
+        #[cfg(feature = "codingns")]
+        "codingns" => codingns::dispatch(op, args),
         #[cfg(feature = "im")]
         "im" => im::dispatch(op, args),
         #[cfg(feature = "tools")]
         "tools" => tools::dispatch(op, args),
+        #[cfg(feature = "git-env")]
+        "workbench" if op == "gitEnv" => Ok(git_env::select(args)),
         #[cfg(feature = "workbench")]
         "workbench" => workbench::dispatch(op, args),
         #[cfg(feature = "installer")]
@@ -51,15 +59,27 @@ pub fn dispatch(operation: &str, args: Value) -> Result<Value, String> {
     }
 }
 
-pub fn process(bytes: &[u8]) -> Vec<u8> {
-    let result = serde_json::from_slice::<Request>(bytes)
+// Keep the public JSON envelope, but serialize the owned result directly.
+// Building another serde_json::Value here would copy the entire payload.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Response {
+    Success { ok: bool, value: Value },
+    Failure { ok: bool, error: String },
+}
+
+fn evaluate(bytes: &[u8]) -> Response {
+    match serde_json::from_slice::<Request>(bytes)
         .map_err(|err| format!("Invalid request: {err}"))
-        .and_then(|req| dispatch(&req.op, req.args));
-    let result = match result {
-        Ok(value) => json!({"ok":true, "value":value}),
-        Err(error) => json!({"ok":false, "error":error}),
-    };
-    serde_json::to_vec(&result).expect("JSON value")
+        .and_then(|req| dispatch(&req.op, req.args))
+    {
+        Ok(value) => Response::Success { ok: true, value },
+        Err(error) => Response::Failure { ok: false, error },
+    }
+}
+
+pub fn process(bytes: &[u8]) -> Vec<u8> {
+    serde_json::to_vec(&evaluate(bytes)).expect("JSON response")
 }
 
 // An isolated synchronous instance per JS realm. The caller can only write
@@ -81,7 +101,11 @@ mod wasm {
     #[unsafe(no_mangle)]
     pub extern "C" fn execute() -> *const u8 {
         BUFFER.with_borrow_mut(|buf| {
-            *buf = super::process(buf);
+            // Decoding and dispatch own their data. Reuse the input allocation
+            // only after evaluate has finished reading the request.
+            let response = super::evaluate(buf);
+            buf.clear();
+            serde_json::to_writer(&mut *buf, &response).expect("JSON response");
             buf.as_ptr()
         })
     }

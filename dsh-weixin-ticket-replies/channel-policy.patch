@@ -1,0 +1,2326 @@
+--- a/src/channels/shared/batch-input.mjs
++++ b/src/channels/shared/batch-input.mjs
+@@ -1,13 +1,19 @@
++import { rustCall } from '../../../lib/rust-core.mjs';
+ import { t } from './i18n.mjs';
+ 
+ export const BATCH_INPUT_LIMIT = 10;
+ 
+-const BATCH_COMMAND = /^\/(batch|send|cancel)(?=$|\s)/iu;
+-const EXACT_BATCH_COMMAND = /^\/(batch|send|cancel)$/iu;
+-
+-function commandName(text) {
+-  if (typeof text !== 'string') return null;
+-  return BATCH_COMMAND.exec(text.trim())?.[1]?.toLowerCase() ?? null;
++function decide(batch, text, plain = true) {
++  // Include the first argument marker even when preceded by long whitespace.
++  // Keep user content local and never truncate through a surrogate pair.
++  const input = typeof text === 'string' ? text.trim() : null;
++  const prefix = input?.startsWith('/')
++    ? input.slice(0, 9).toWellFormed() + (input.length > 9 ? '.' : '')
++    : input === null ? null : '';
++  return rustCall('im.batch', {
++    phase: batch?.phase ?? 'idle', count: batch?.messages.length ?? 0,
++    limit: BATCH_INPUT_LIMIT, prefix, plain: Boolean(plain),
++  });
+ }
+ 
+ function result(kind, message, extra = {}) {
+@@ -46,7 +52,7 @@
+ }
+ 
+ export function isBatchInputCommand(text) {
+-  return commandName(text) !== null;
++  return typeof text === 'string' && text.trimStart().startsWith('/') && decide(null, text).name !== null;
+ }
+ 
+ export function batchInputGroupUnsupportedMessage() {
+@@ -76,27 +82,22 @@
+ 
+   handle(key, text, { plainText = true } = {}) {
+     const batch = this.#batches.get(key);
+-    const name = commandName(text);
+-    const exact = typeof text === 'string' ? EXACT_BATCH_COMMAND.exec(text.trim()) : null;
+-
+-    if (name && !exact) {
++    const { name, action, fills } = decide(batch, text, plainText);
++    if (action === 'ignore') return { handled: false };
++    if (action === 'invalid') {
+       return result('invalid-command', t('用法：/{command}（不带参数）', { command: name }));
+     }
+ 
+-    if (!batch) {
+-      if (!name) return { handled: false };
+-      // Only starting a batch requires the plain-text command itself; /send and
+-      // /cancel carry no content, so they must answer with their own state
+-      // message instead of being refused as uncollectable content.
+-      if (!plainText && name === 'batch') {
+-        return result('unsupported-content', t('批量输入命令仅支持纯文字，请移除图片、文件或引用消息后重试。'));
+-      }
+-      if (name === 'send') {
+-        return result('no-batch', t('当前没有待提交的批量内容，请先发送 /batch。'));
+-      }
+-      if (name === 'cancel') {
+-        return result('no-batch', t('当前没有正在进行的批量输入。'));
+-      }
++    if (action === 'startUnsupported') {
++      return result('unsupported-content', t('批量输入命令仅支持纯文字，请移除图片、文件或引用消息后重试。'));
++    }
++    if (action === 'nothingToSend') {
++      return result('no-batch', t('当前没有待提交的批量内容，请先发送 /batch。'));
++    }
++    if (action === 'nothingToCancel') {
++      return result('no-batch', t('当前没有正在进行的批量输入。'));
++    }
++    if (action === 'start') {
+       this.#batches.set(key, { phase: 'collecting', messages: [], token: null });
+       return result('started', t(`已进入批量输入模式，最多可发送 {limit} 条文字。
+ 完成后发送 /send，取消请发送 /cancel。`, { limit: BATCH_INPUT_LIMIT }), {
+@@ -105,11 +106,7 @@
+       });
+     }
+ 
+-    // A command is never collected content: /send, /cancel and a repeated
+-    // /batch must keep working even when the message that carries them is a
+-    // quoted reply, an image caption or a file. Only the collected text itself
+-    // has to be plain.
+-    if (!plainText && batch.phase === 'collecting' && !name) {
++    if (action === 'unsupported') {
+       return result('unsupported-content', t(`批量输入模式目前仅支持文字，不支持图片、文件或引用消息，这条消息未收录。
+ 请继续发送文字，或使用 /send、/cancel。`), {
+         count: batch.messages.length,
+@@ -117,28 +114,24 @@
+       });
+     }
+ 
+-    if (batch.phase === 'submitting') {
+-      if (name === 'send') {
+-        return result('submitting', t('当前批次正在提交，请勿重复发送 /send。'));
+-      }
+-      if (name === 'cancel') {
+-        return result('submitting', t(`批量内容已经提交，无法取消。
++    if (action === 'duplicate') {
++      return result('submitting', t('当前批次正在提交，请勿重复发送 /send。'));
++    }
++    if (action === 'tooLate') {
++      return result('submitting', t(`批量内容已经提交，无法取消。
+ 如需停止当前任务，请发送 /stop。`));
+-      }
+-      if (name === 'batch') {
+-        return result('submitting', t('当前批次正在提交，请等待处理完成后再开启新批次。'));
+-      }
+-      return { handled: false };
+-    }
+-
+-    if (name === 'batch') {
++    }
++    if (action === 'wait') {
++      return result('submitting', t('当前批次正在提交，请等待处理完成后再开启新批次。'));
++    }
++    if (action === 'status') {
+       return result('status', progressMessage(batch.messages.length), {
+         count: batch.messages.length,
+         limit: BATCH_INPUT_LIMIT,
+       });
+     }
+ 
+-    if (name === 'cancel') {
++    if (action === 'cancel') {
+       const count = batch.messages.length;
+       this.#batches.delete(key);
+       return result('cancelled', count === 0
+@@ -146,12 +139,12 @@
+         : t('已取消批量输入，共丢弃 {count} 条消息。', { count }), { count });
+     }
+ 
+-    if (name === 'send') {
+-      if (batch.messages.length === 0) {
+-        return result('empty', t('当前批次还没有内容，请先发送文字，或使用 /cancel 取消。'), {
+-          count: 0,
+-        });
+-      }
++    if (action === 'empty') {
++      return result('empty', t('当前批次还没有内容，请先发送文字，或使用 /cancel 取消。'), {
++        count: 0,
++      });
++    }
++    if (action === 'submit') {
+       const messages = Object.freeze([...batch.messages]);
+       const token = Object.freeze({});
+       batch.phase = 'submitting';
+@@ -165,22 +158,14 @@
+       });
+     }
+ 
+-    if (typeof text !== 'string') {
+-      return result('unsupported-content', t(`批量输入模式目前仅支持文字，不支持图片、文件或引用消息，这条消息未收录。
+-请继续发送文字，或使用 /send、/cancel。`), {
+-        count: batch.messages.length,
+-        limit: BATCH_INPUT_LIMIT,
+-      });
+-    }
+-
+-    if (text.trim().startsWith('/')) {
++    if (action === 'blocked') {
+       return result('blocked-command', t('当前正在批量输入，请先发送 /send 提交或 /cancel 取消。'), {
+         count: batch.messages.length,
+         limit: BATCH_INPUT_LIMIT,
+       });
+     }
+ 
+-    if (batch.messages.length === BATCH_INPUT_LIMIT) {
++    if (action === 'full') {
+       return result('full', t(`当前批次已满，这条消息未收录。
+ 请先发送 /send 提交或 /cancel 取消，然后重新发送这条消息。`), {
+         count: BATCH_INPUT_LIMIT,
+@@ -190,7 +175,7 @@
+ 
+     batch.messages.push(text);
+     const count = batch.messages.length;
+-    return result('collected', count === BATCH_INPUT_LIMIT
++    return result('collected', fills
+       ? t('已收集 {count}/{limit} 条，当前批次已满，请发送 /send 提交或 /cancel 取消。', {
+         count,
+         limit: BATCH_INPUT_LIMIT,
+--- a/plugin-src/host/modern-harness-api.mjs
++++ b/plugin-src/host/modern-harness-api.mjs
+@@ -1,3 +1,16 @@
++import { rustCall } from '../../lib/rust-core.mjs';
++
++function pendingApproval(events, request, pending) {
++  const metadata = [];
++  for (const event of events) {
++    if (event.type === 'approval/asked' || event.type === 'approval/decided') {
++      metadata.push({ type: event.type, id: event.data?.id, callId: event.data?.callId });
++    }
++  }
++  return rustCall('im.pendingApproval', { events: metadata, callId: request.callId,
++    claimed: Array.from(pending.values(), entry => entry.approvalId) });
++}
++
+ import { randomUUID } from 'node:crypto';
+ 
+ import { activeHarnessInteractionOwner, clearModelCatalogCache, hasActiveHarnessInteractionOwner, harnessToolCallFromEvent, HarnessInteractionError } from '../../src/channels/shared/harness-client.mjs';
+@@ -747,19 +760,7 @@
+     if (!owner && typeof this.#deliveryService?.presentSessionSyncApproval !== 'function') return next();
+     const turnSignal = request.signal;
+     if (turnSignal?.aborted) return Promise.resolve('cancelled');
+-    const claimed = new Set([...this.#pendingApprovals.values()].map((entry) => entry.approvalId));
+-    const decided = new Set();
+-    let approvalId;
+-    for (let index = events.length - 1; index >= 0; index -= 1) {
+-      const event = events[index];
+-      if (event.type === 'approval/decided') decided.add(event.data?.id);
+-      if (event.type !== 'approval/asked') continue;
+-      const id = event.data?.id;
+-      if (!id || decided.has(id) || claimed.has(id)
+-        || (request.callId ?? null) !== (event.data?.callId ?? null)) continue;
+-      approvalId = id;
+-      break;
+-    }
++    const approvalId = pendingApproval(events, request, this.#pendingApprovals);
+     if (!approvalId) return next();
+     let toolCall = owner?.toolCalls.get(request.callId);
+     if (!toolCall) {
+@@ -860,22 +861,8 @@
+     const owner = this.#claimableAgent(request?.agent);
+     if (!owner) return next();
+     if (request.signal?.aborted) return Promise.resolve('cancelled');
+-    const claimed = new Set([...this.#pendingApprovals.values()].map((entry) => entry.approvalId));
+-    const decided = new Set();
+-    let approvalId;
+-    for (let index = owner.events.length - 1; index >= 0; index -= 1) {
+-      const event = owner.events[index];
+-      if (event.type === 'approval/decided') {
+-        decided.add(event.data?.id);
+-      } else if (event.type === 'approval/asked') {
+-        const id = event.data?.id;
+-        if (!id || decided.has(id) || claimed.has(id)) continue;
+-        if ((request.callId ?? null) !== (event.data?.callId ?? null)) continue;
+-        approvalId = id;
+-        break;
+-      }
+-    }
+-    if (approvalId === undefined) return next();
++    const approvalId = pendingApproval(owner.events, request, this.#pendingApprovals);
++    if (!approvalId) return next();
+     return new Promise((resolve) => {
+       const pending = {
+         rpcId: randomUUID(),
+@@ -907,19 +894,18 @@
+     const approval = this.#pendingApprovals.get(message?.rpcId);
+     if (approval) {
+       if (approval.imAvailable === false) return { accepted: false, reason: 'not-pending' };
+-      if (approval.competitive && message?.result?.ok === false
+-        && message?.result?.error?.code === 'unavailable') {
++      const result = message?.result;
++      const value = result?.value;
++      const action = rustCall('im.approvalResponse', {
++        competitive: Boolean(approval.competitive), ok: result?.ok, error: result?.error?.code,
++        sessionId: approval.sessionId, approvalId: approval.approvalId,
++        value: { sessionId: value?.sessionId, approvalId: value?.approvalId, outcome: value?.outcome },
++      });
++      if (action === 'withdraw') {
+         return approval.withdraw()
+           ? { accepted: true } : { accepted: false, reason: 'not-pending' };
+       }
+-      const value = message?.result?.value;
+-      if (message?.result?.ok !== true
+-        || !value || typeof value !== 'object'
+-        || value.sessionId !== approval.sessionId
+-        || value.approvalId !== approval.approvalId
+-        || (value.outcome !== 'allowed-once' && value.outcome !== 'rejected')) {
+-        return { accepted: false, reason: 'bad-response' };
+-      }
++      if (action !== 'settle') return { accepted: false, reason: 'bad-response' };
+       approval.settle(value.outcome);
+       return { accepted: true };
+     }
+--- a/plugin-src/host/weixin-ticket-replies/install.mjs
++++ b/plugin-src/host/weixin-ticket-replies/install.mjs
+@@ -40,9 +40,9 @@
+           ...source, text, signal, withdraw: interaction.withdraw,
+           validate: () => {
+             if (!handoff.allowed(source.ticketId)) return false;
+-            const current = ticketApprovalSource(handoff.approvalChain(sessionId), sessionId);
+-            return current?.ticketId === source.ticketId && current.sessionId === source.sessionId
+-              && current.boundAt === source.boundAt && current.scope === source.scope;
++            return rustCall('im.approvalCurrent', {
++              source, sessionId, tickets: handoff.approvalChain(sessionId),
++            });
+           },
+           settle: async outcome => {
+             await interaction.respond({ ok: true, value: { sessionId, approvalId: payload.approvalId, outcome } });
+@@ -89,8 +89,9 @@
+       if (stopped) return;
+       try {
+         const bound = capture(session, event);
+-        const ticketSession = session?.id?.startsWith('ticket-');
+-        if (bound || (ticketSession && (event?.type === 'turn/end' || (event?.type === 'tool/result' && event.data?.meta?.ticket)))) schedule();
++        if (!bound && event?.type !== 'turn/end' && event?.type !== 'tool/result') return;
++        if (rustCall('im.reconcile', { bound: Boolean(bound), sessionId: session?.id,
++          type: event?.type, ticket: Boolean(event?.data?.meta?.ticket) })) schedule();
+       } catch {
+         logger.warn?.('Weixin ticket replies: could not process a session event');
+       }
+--- a/src/channels/weixin/weixin-api.mjs
++++ b/src/channels/weixin/weixin-api.mjs
+@@ -23,12 +23,8 @@
+ const DEFAULT_TIMEOUT_MS = 15_000;
+ const DEFAULT_LONG_POLL_TIMEOUT_MS = 35_000;
+ const WEIXIN_CDN_UPLOAD_RETRIES = 3;
+-const WEIXIN_TEXT_SEND_RETRY_DELAYS_MS = [400, 1_200];
+ const WEIXIN_CDN_UPLOAD_IDLE_TIMEOUT_MS = 60_000;
+ const WEIXIN_CDN_UPLOAD_CHUNK_BYTES = 64 * 1024;
+-const WEIXIN_MESSAGE_ID_TIMESTAMP_SHIFT = 22n;
+-const WEIXIN_MESSAGE_ID_MIN_TIMESTAMP_MS = Date.UTC(2020, 0, 1);
+-const WEIXIN_MESSAGE_ID_MAX_FUTURE_MS = 24 * 60 * 60 * 1_000;
+ const LOGIN_STATUSES = new Set([
+   'wait',
+   'scaned',
+@@ -65,31 +61,22 @@
+   return target;
+ }
+ 
+-function weixinArtifactError(cause, { fallback = 'artifact-provider-rejected' } = {}) {
++const artifactMessages = {
++  'artifact-provider-rejected': 'Weixin rejected the file message.',
++  'artifact-permission-required': 'Weixin denied permission to send the file.',
++  'artifact-too-large': 'The file exceeds Weixin\'s size limit.',
++  'artifact-rate-limited': 'Weixin rate-limited file delivery.',
++  'artifact-upload-timeout': 'Weixin file upload stalled; the file message was not sent.',
++};
++
++function weixinArtifactError(cause, { fallback = 'artifact-provider-rejected', final = false } = {}) {
+   if (cause?.code?.startsWith?.('artifact-')) return cause;
+-  const status = Number(cause?.status);
+-  const providerCode = safeProviderCode(cause?.providerCode);
+-  const providerText = providerCode ?? '';
+-  let code = fallback;
+-  let message = 'Weixin could not prepare the file for delivery.';
+-  if (status === 401 || status === 403 || providerCode === '401' || providerCode === '403'
+-    || /(?:permission|forbidden|unauthor|access.?denied)/i.test(providerText)) {
+-    code = 'artifact-permission-required';
+-    message = 'Weixin denied permission to send the file.';
+-  } else if (status === 413 || providerCode === '413'
+-    || /(?:too.?large|size.?limit)/i.test(providerText)) {
+-    code = 'artifact-too-large';
+-    message = 'The file exceeds Weixin\'s size limit.';
+-  } else if (status === 429 || providerCode === '429'
+-    || /(?:rate.?limit|too.?many)/i.test(providerText)) {
+-    code = 'artifact-rate-limited';
+-    message = 'Weixin rate-limited file delivery.';
+-  } else if (cause?.code === 'upload-timeout') {
+-    code = 'artifact-upload-timeout';
+-    message = 'Weixin file upload stalled; the file message was not sent.';
+-  } else if (fallback === 'artifact-provider-rejected') {
+-    message = 'Weixin rejected the file message.';
+-  }
++  const code = rustCall('im.artifactError', {
++    status: Number(cause?.status), provider: safeProviderCode(cause?.providerCode),
++    code: cause?.code, fallback, final,
++  });
++  if (code === 'artifact-delivery-uncertain') return uncertainWeixinDelivery(cause);
++  const message = artifactMessages[code] ?? 'Weixin could not prepare the file for delivery.';
+   const error = new Error(message, { cause });
+   error.code = code;
+   return preserveArtifactMetadata(error, cause);
+@@ -113,12 +100,7 @@
+ 
+ function classifyWeixinFinalDeliveryError(error, signal) {
+   if (signal?.aborted) throw abortError(signal);
+-  const status = Number(error?.status);
+-  if (error?.code === 'network-error' || error?.code === 'timeout'
+-    || error?.code === 'invalid-response' || (status >= 500 && status < 600)) {
+-    return uncertainWeixinDelivery(error);
+-  }
+-  return weixinArtifactError(error);
++  return weixinArtifactError(error, { final: true });
+ }
+ 
+ function strictBase64(value) {
+@@ -200,10 +182,13 @@
+   };
+ }
+ 
+-function sources(message) {
++export function weixinMediaPlan(message) {
+   const items = Array.isArray(message?.item_list) ? message.item_list : [];
+-  return rustCall('im.media', { items: items.map(item => ({
+-    ...describe(item),
++  return rustCall('im.mobilePlan', { items: items.map(item => ({
++    ...describe(item), kind: item?.type,
++    hasText: typeof item?.text_item?.text === 'string',
++    text: !!nonEmptyString(item?.text_item?.text),
++    transcript: !!nonEmptyString(item?.voice_item?.text),
+     quote: item?.ref_msg && typeof item.ref_msg === 'object' ? describe(item.ref_msg.message_item) : undefined,
+   })) });
+ }
+@@ -218,17 +203,17 @@
+ }
+ 
+ export function hasWeixinImageItems(message) {
+-  return sources(message).images.length > 0;
++  return weixinMediaPlan(message).images.length > 0;
+ }
+ 
+ export function hasWeixinFileItems(message) {
+-  return sources(message).hasFiles;
++  return weixinMediaPlan(message).hasFiles;
+ }
+ 
+ /** Convert iLink image items into lazily downloaded, decrypted image references. */
+-export function extractWeixinImages(message, { fetchImpl = fetch } = {}) {
++export function extractWeixinImages(message, { fetchImpl = fetch, plan = weixinMediaPlan(message) } = {}) {
+   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+-  return sources(message).images.map(source => {
++  return plan.images.map(source => {
+     const imageItem = assetFor(message, source);
+     return {
+       name: source.name,
+@@ -278,9 +263,9 @@
+ }
+ 
+ /** Convert iLink attachments into re-readable file sources, without retaining downloaded data. */
+-export function extractWeixinFiles(message, { fetchImpl = fetch } = {}) {
++export function extractWeixinFiles(message, { fetchImpl = fetch, plan = weixinMediaPlan(message) } = {}) {
+   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+-  return sources(message).files.map(source => ({
++  return plan.files.map(source => ({
+     name: source.name,
+     ...(source.size === null ? {} : { size: source.size }),
+     load: inboundStream(assetFor(message, source), fetchImpl, source.size ?? undefined),
+@@ -548,9 +533,10 @@
+     try {
+       return await requestJson(fetchImpl, createRequest());
+     } catch (error) {
+-      const retryDelayMs = WEIXIN_TEXT_SEND_RETRY_DELAYS_MS[attempt];
+-      if (singleAttempt === true || retryDelayMs === undefined
+-        || error?.code !== 'network-error' || signal?.aborted) throw error;
++      const retryDelayMs = rustCall('im.mobileRetry', {
++        operation: 'send', code: error?.code, attempt, singleAttempt: singleAttempt === true, aborted: signal?.aborted,
++      });
++      if (retryDelayMs === null) throw error;
+       await new Promise((resolve) => { setTimeout(resolve, retryDelayMs); });
+       signal?.throwIfAborted?.();
+     }
+@@ -686,12 +672,12 @@
+   }
+ 
+   return Object.freeze({
+-    inboundImages(message) {
+-      return extractWeixinImages(message, { fetchImpl });
+-    },
+-
+-    inboundFiles(message) {
+-      return extractWeixinFiles(message, { fetchImpl });
++    inboundImages(message, plan) {
++      return extractWeixinImages(message, { fetchImpl, plan });
++    },
++
++    inboundFiles(message, plan) {
++      return extractWeixinFiles(message, { fetchImpl, plan });
+     },
+ 
+     async beginLogin({ localTokens = [], botType = DEFAULT_BOT_TYPE, signal } = {}) {
+@@ -979,17 +965,7 @@
+ 
+ /** Decode the millisecond timestamp carried by current 64-bit iLink message IDs. */
+ export function weixinMessageTimestampMs(messageId, { now = Date.now() } = {}) {
+-  const value = messageId === undefined || messageId === null ? '' : String(messageId).trim();
+-  if (!/^\d{16,20}$/u.test(value)) return null;
+-  try {
+-    const timestampMs = Number(BigInt(value) >> WEIXIN_MESSAGE_ID_TIMESTAMP_SHIFT);
+-    if (!Number.isSafeInteger(timestampMs)
+-      || timestampMs < WEIXIN_MESSAGE_ID_MIN_TIMESTAMP_MS
+-      || timestampMs > now + WEIXIN_MESSAGE_ID_MAX_FUTURE_MS) return null;
+-    return timestampMs;
+-  } catch {
+-    return null;
+-  }
++  return rustCall('im.messageTime', { id: String(messageId ?? ''), now });
+ }
+ 
+ export function weixinMessageId(message) {
+@@ -1001,14 +977,6 @@
+ 
+ export function splitWeixinText(text, maxChars = DEFAULT_WEIXIN_MAX_MESSAGE_CHARS) {
+   if (text.length <= maxChars) return [text];
+-  const chunks = [];
+-  let remaining = text;
+-  while (remaining.length > maxChars) {
+-    let splitAt = remaining.lastIndexOf('\n', maxChars);
+-    if (splitAt < Math.floor(maxChars * 0.6)) splitAt = maxChars;
+-    chunks.push(remaining.slice(0, splitAt));
+-    remaining = remaining.slice(splitAt).replace(/^\n+/, '');
+-  }
+-  if (remaining) chunks.push(remaining);
+-  return chunks;
+-}
++  if (!Number.isSafeInteger(maxChars) || maxChars < 1) throw new RangeError('Invalid Weixin text chunk size');
++  return rustCall('im.mobileSplit', { text: text.toWellFormed(), max: maxChars });
++}
+--- a/src/channels/weixin/weixin-runtime.mjs
++++ b/src/channels/weixin/weixin-runtime.mjs
+@@ -1,3 +1,4 @@
++import { rustCall } from './rust-core.mjs';
+ import { createWeixinDiagnostics } from './connection-error.mjs';
+ import { DEFAULT_WEIXIN_MAX_MESSAGE_CHARS, WeixinApiError, rejectedProviderResponse, splitWeixinText } from './weixin-api.mjs';
+ import { chunkMarkdownText } from '../shared/markdown-chunks.mjs';
+@@ -41,10 +42,8 @@
+ }
+ 
+ function retryableStartError(error) {
+-  if (!(error instanceof WeixinApiError)) return false;
+-  if (error.code === 'network-error' || error.code === 'timeout') return true;
+-  return error.code === 'http-error'
+-    && (error.status === 408 || error.status === 425 || error.status === 429 || error.status >= 500);
++  return error instanceof WeixinApiError &&
++    rustCall('im.mobileRetry', { operation: 'start', code: error.code, status: error.status });
+ }
+ 
+ function runtimeStartError(code, cause) {
+@@ -83,19 +82,11 @@
+ 
+ export function orderWeixinMessages(messages) {
+   if (!Array.isArray(messages) || messages.length < 2) return Array.isArray(messages) ? messages : [];
+-  const orderField = ['seq', 'create_time_ms'].find((field) => messages.every((message) => (
+-    (typeof message?.[field] === 'number' && Number.isFinite(message[field]))
+-      || (typeof message?.[field] === 'string'
+-        && message[field].trim()
+-        && Number.isFinite(Number(message[field])))
+-  )));
+-  if (!orderField) return messages;
+-  return messages
+-    .map((message, index) => ({ message, index, order: Number(message[orderField]) }))
+-    .sort((left, right) => (
+-      left.order - right.order || left.index - right.index
+-    ))
+-    .map(({ message }) => message);
++  const value = v => typeof v === 'number' || typeof v === 'string' ? String(v) : null;
++  const order = rustCall('im.mobileOrder', { entries: messages.map(message => ({
++    seq: value(message?.seq), time: value(message?.create_time_ms),
++  })) });
++  return order === null ? messages : order.map(index => messages[index]);
+ }
+ 
+ export function createWeixinRuntimeStatus() {
+@@ -296,9 +287,12 @@
+           operation: 'connection.monitor', stage: 'connection.poll', botId: this.#config.botId, automatic: true, warning: true,
+         });
+         this.#status.lastError = failure.publicError.message;
+-        if (error instanceof WeixinApiError && error.code === 'stale-token') throw failure;
+-        if (consecutiveFailures >= 3) throw failure;
+-        await delay(Math.min(2_000 * (2 ** (consecutiveFailures - 1)), 10_000), signal);
++        const wait = rustCall('im.mobileRetry', {
++          operation: 'poll', failures: consecutiveFailures,
++          code: error instanceof WeixinApiError ? error.code : undefined,
++        });
++        if (wait === null) throw failure;
++        await delay(wait, signal);
+       }
+     }
+   }
+--- a/src/channels/weixin/state-store.mjs
++++ b/src/channels/weixin/state-store.mjs
+@@ -6,7 +6,7 @@
+ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+ import { dirname } from 'node:path';
+ 
+-import { weixinMessageTimestampMs } from './weixin-api.mjs';
++import { rustCall } from './rust-core.mjs';
+ 
+ const EMPTY_STATE = Object.freeze({
+   version: 1,
+@@ -60,7 +60,10 @@
+ 
+ function truncateText(value) {
+   const text = nonEmptyString(value);
+-  return text ? [...text].slice(0, WEIXIN_RECENT_OUTBOUND_TEXT_LIMIT).join('') : null;
++  if (!text || text.length <= WEIXIN_RECENT_OUTBOUND_TEXT_LIMIT) return text;
++  // Bound temporary memory even for one oversized message.
++  return [...text.slice(0, WEIXIN_RECENT_OUTBOUND_TEXT_LIMIT * 2)]
++    .slice(0, WEIXIN_RECENT_OUTBOUND_TEXT_LIMIT).join('');
+ }
+ 
+ function normalizeRecentOutboundMessage(value) {
+@@ -79,13 +82,21 @@
+   };
+ }
+ 
+-function recentOutboundMessages(value, now = Date.now()) {
+-  if (!Array.isArray(value)) return [];
+-  const cutoff = now - WEIXIN_RECENT_OUTBOUND_TTL_MS;
+-  return value
+-    .map(normalizeRecentOutboundMessage)
+-    .filter((entry) => entry && entry.completedAt >= cutoff)
+-    .slice(-WEIXIN_RECENT_OUTBOUND_LIMIT);
++function historyPlan(entries, request) {
++  return rustCall('im.mobileHistory', {
++    ...request, entries, ttl: WEIXIN_RECENT_OUTBOUND_TTL_MS, limit: WEIXIN_RECENT_OUTBOUND_LIMIT,
++    tolerance: WEIXIN_RECENT_OUTBOUND_MATCH_TOLERANCE_MS,
++  });
++}
++
++function retainOutbound(entries) {
++  if (!entries.length) return [];
++  const indices = historyPlan(entries.map(({ completedAt }) => ({ completedAt })), { retain: true, now: Date.now() });
++  return indices.map(index => entries[index]);
++}
++
++function recentOutboundMessages(value) {
++  return Array.isArray(value) ? retainOutbound(value.map(normalizeRecentOutboundMessage).filter(Boolean)) : [];
+ }
+ 
+ function normalizeState(value) {
+@@ -174,11 +185,9 @@
+     const previous = users[userId];
+     const next = { token: contextToken, seq: sequence(seq), messageTimeMs: timestamp(messageTimeMs), receivedAt: Date.now() };
+     // Late/duplicate batches must not replace a newer conversation capability.
+-    if (previous) {
+-      if (previous.seq !== null && next.seq !== null && BigInt(next.seq) <= BigInt(previous.seq)) return;
+-      if (previous.messageTimeMs !== null && next.messageTimeMs !== null
+-        && next.messageTimeMs < previous.messageTimeMs) return;
+-    }
++    if (previous && !rustCall('im.newerContext', {
++      previous: previous.seq, next: next.seq, previousTime: previous.messageTimeMs, time: next.messageTimeMs,
++    })) return;
+     delete users[userId];
+     users[userId] = next;
+     const keys = Object.keys(users);
+@@ -196,15 +205,18 @@
+   }
+ 
+   async setSession(key, sessionId, { expectedSessionId, atlasBotId, title } = {}) {
+-    if (expectedSessionId !== undefined && this.sessionFor(key) !== expectedSessionId) return false;
+-    if (atlasBotId) {
++    const stored = this.#state.rings?.[key];
++    const currentEntry = stored && sessionRingEntryBySessionId(stored, sessionId);
++    const action = rustCall('im.mobileSession', {
++      current: this.sessionFor(key), expected: expectedSessionId, sessionId, botId: atlasBotId,
++      home: this.atlasHomeFor(key), entry: currentEntry?.n, visit: stored?.visits[stored.visitIndex],
++      dirty: this.#unpersistedAtlasHomes.has(key),
++    });
++    if (action === 'stale') return false;
++    if (action === 'keep') return true;
++    if (action === 'bind') {
+       const rings = this.#state.rings ??= {};
+       const ring = rings[key] ??= createEmptySessionRing();
+-      const currentEntry = sessionRingEntryBySessionId(ring, sessionId);
+-      if (this.atlasHomeFor(key) === atlasBotId && this.sessionFor(key) === sessionId
+-        && currentEntry && ring.visits[ring.visitIndex] === currentEntry.n && !this.#unpersistedAtlasHomes.has(key)) {
+-        return true;
+-      }
+       const { entry } = ensureSessionRingEntry(ring, sessionId, { title });
+       appendSessionRing(ring, entry.n);
+       (this.#state.atlasHomes ??= {})[key] = { botId: atlasBotId, sessionId };
+@@ -269,7 +281,7 @@
+       providerMessageIds: messageIds,
+     });
+     if (!entry) throw new TypeError('Invalid Weixin outbound message');
+-    this.#state.recentOutboundMessages = recentOutboundMessages([
++    this.#state.recentOutboundMessages = retainOutbound([
+       ...this.#state.recentOutboundMessages,
+       entry,
+     ]);
+@@ -285,28 +297,16 @@
+   } = {}) {
+     const recipient = nonEmptyString(toUserId);
+     if (!recipient) return null;
+-    const active = recentOutboundMessages(this.#state.recentOutboundMessages, now)
+-      .filter((entry) => entry.toUserId === recipient);
+-    const quotedMessageId = messageId === undefined || messageId === null
+-      ? null
+-      : nonEmptyString(String(messageId));
+-    if (quotedMessageId) {
+-      const exact = active.filter((entry) => entry.providerMessageIds.includes(quotedMessageId));
+-      if (exact.length === 1) return exact[0].text;
+-      if (exact.length > 1) return null;
+-    }
+-    const quotedTimes = [
+-      timestamp(createTimeMs),
+-      timestamp(updateTimeMs),
+-      weixinMessageTimestampMs(quotedMessageId, { now }),
+-    ]
+-      .filter((value) => value !== null);
+-    if (quotedTimes.length === 0) return null;
+-    const candidates = active.filter((entry) => quotedTimes.some((quotedAt) => (
+-      quotedAt >= entry.sentAt - WEIXIN_RECENT_OUTBOUND_MATCH_TOLERANCE_MS
+-        && quotedAt <= entry.completedAt + WEIXIN_RECENT_OUTBOUND_MATCH_TOLERANCE_MS
+-    )));
+-    return candidates.length === 1 ? candidates[0].text : null;
++    const messages = this.#state.recentOutboundMessages;
++    const entries = messages.map(entry => ({
++      recipient: entry.toUserId === recipient,
++      ids: entry.providerMessageIds, sentAt: entry.sentAt, completedAt: entry.completedAt,
++    }));
++    const index = historyPlan(entries, {
++      messageId: nonEmptyString(String(messageId ?? '')), now,
++      createTime: timestamp(createTimeMs), updateTime: timestamp(updateTimeMs),
++    });
++    return index === null ? null : messages[index].text;
+   }
+ 
+   snapshot() {
+--- a/src/channels/shared/access-policy.mjs
++++ b/src/channels/shared/access-policy.mjs
+@@ -193,71 +193,3 @@
+ } = {}) {
+   return validateAccessPolicy({ direct, group });
+ }
+-
+-const ALLOWED = Object.freeze({ allowed: true, reason: 'allowed' });
+-const POLICY_UNAVAILABLE = Object.freeze({ allowed: false, reason: 'policy-unavailable' });
+-const INVALID_CONTEXT = Object.freeze({ allowed: false, reason: 'invalid-context' });
+-const SENDER_UNAVAILABLE = Object.freeze({ allowed: false, reason: 'sender-unavailable' });
+-const SENDER_NOT_ALLOWED = Object.freeze({ allowed: false, reason: 'sender-not-allowed' });
+-const COMMAND_NOT_ALLOWED = Object.freeze({ allowed: false, reason: 'command-not-allowed' });
+-
+-/**
+- * Decide access for one ordinary message or one already-recognized command.
+- * `senderIds` accepts multiple identities so WhatsApp can reuse its JID aliases.
+- * Privileged/owner bypass is intentionally handled by the inbound adapter.
+- */
+-export function evaluateAccessPolicy(policy, {
+-  conversationType,
+-  senderIds,
+-  isCommand = false,
+-  command = null,
+-  equals = (left, right) => left === right,
+-} = {}) {
+-  const normalizedPolicy = normalizeAccessPolicy(policy);
+-  if (!normalizedPolicy) return POLICY_UNAVAILABLE;
+-  if (!ACCESS_POLICY_CONVERSATION_TYPES.includes(conversationType)
+-    || typeof isCommand !== 'boolean' || typeof equals !== 'function') {
+-    return INVALID_CONTEXT;
+-  }
+-  const normalizedCommand = normalizeCommandName(command);
+-  const candidates = (Array.isArray(senderIds) ? senderIds : [senderIds])
+-    .flatMap((candidate) => {
+-      try {
+-        return [normalizeAccessPolicyUserId(candidate)];
+-      } catch {
+-        return [];
+-      }
+-    });
+-  if (candidates.length === 0) return SENDER_UNAVAILABLE;
+-
+-  const scope = normalizedPolicy[conversationType];
+-  const users = scope.mode === 'open'
+-    ? scope.open.commandPermissionOverrides
+-    : scope.allowlist.users;
+-  let matchedUsers;
+-  try {
+-    matchedUsers = users.filter((user) => (
+-      candidates.some((candidate) => equals(candidate, user.id) === true)
+-    ));
+-  } catch {
+-    return INVALID_CONTEXT;
+-  }
+-  if (scope.mode === 'allowlist' && matchedUsers.length === 0) return SENDER_NOT_ALLOWED;
+-  if (isCommand) {
+-    const canExecuteCommands = scope.mode === 'open'
+-      ? (matchedUsers.length > 0
+-        ? matchedUsers.every((user) => user.canExecuteCommands)
+-        : scope.open.defaultCanExecuteCommands)
+-      : matchedUsers.every((user) => user.canExecuteCommands);
+-    if (!canExecuteCommands) {
+-      const scopeAllowsCommand = scope.mode === 'open'
+-        && normalizedCommand !== null
+-        && (scope.open.commandAllowlist ?? []).includes(normalizedCommand);
+-      const usersAllowCommand = matchedUsers.length > 0
+-        && normalizedCommand !== null
+-        && matchedUsers.every((user) => user.commandAllowlist?.includes(normalizedCommand) === true);
+-      if (!scopeAllowsCommand && !usersAllowCommand) return COMMAND_NOT_ALLOWED;
+-    }
+-  }
+-  return ALLOWED;
+-}
+--- a/src/channels/shared/inbound-access.mjs
++++ b/src/channels/shared/inbound-access.mjs
+@@ -1,16 +1,10 @@
+-import { evaluateAccessPolicy } from './access-policy.mjs';
++import { rustCall } from '../../../lib/rust-core.mjs';
++import {
++  normalizeAccessPolicy, normalizeAccessPolicyUserId, normalizeCommandName, ACCESS_POLICY_CONVERSATION_TYPES,
++} from './access-policy.mjs';
+ import { isSharedLocalCommand } from './command-permission.mjs';
+ 
+ export const COMMAND_PERMISSION_DENIED_MESSAGE = '你可以发送普通消息，但没有执行命令的权限。请联系管理员在 DSH 设置 → IM机器人 → 对应机器人 → 访问设置中，为你开启当前私聊或群聊场景的命令权限后重试。';
+-
+-/** First command token from message text, or null for a non-command/number menu reply. */
+-function commandNameFromText(text) {
+-  if (typeof text !== 'string') return null;
+-  const first = text.trim().split(/\s+/u)[0];
+-  if (!first) return null;
+-  const name = (first.startsWith('/') ? first.slice(1) : first).toLowerCase();
+-  return /^[a-z0-9][a-z0-9:_-]{0,63}$/u.test(name) ? name : null;
+-}
+ 
+ const POLICY_NOT_CONFIGURED = Object.freeze({ allowed: true, reason: 'policy-not-configured' });
+ const PRIVILEGED_SENDER = Object.freeze({ allowed: true, reason: 'privileged-sender' });
+@@ -47,7 +41,60 @@
+     conversationType,
+     senderIds,
+     isCommand,
+-    command: commandNameFromText(text),
++    command: text,
+     ...(typeof accessPolicy.equals === 'function' ? { equals: accessPolicy.equals } : {}),
+   });
+ }
++
++const POLICY_UNAVAILABLE = Object.freeze({ allowed: false, reason: 'policy-unavailable' });
++const INVALID_CONTEXT = Object.freeze({ allowed: false, reason: 'invalid-context' });
++const SENDER_UNAVAILABLE = Object.freeze({ allowed: false, reason: 'sender-unavailable' });
++
++/**
++ * Decide access for one ordinary message or one already-recognized command.
++ * `senderIds` accepts multiple identities so WhatsApp can reuse its JID aliases.
++ * Privileged/owner bypass is intentionally handled by the inbound adapter.
++ */
++export function evaluateAccessPolicy(policy, {
++  conversationType,
++  senderIds,
++  isCommand = false,
++  command = null,
++  equals = (left, right) => left === right,
++} = {}) {
++  const normalizedPolicy = normalizeAccessPolicy(policy);
++  if (!normalizedPolicy) return POLICY_UNAVAILABLE;
++  if (!ACCESS_POLICY_CONVERSATION_TYPES.includes(conversationType)
++    || typeof isCommand !== 'boolean' || typeof equals !== 'function') {
++    return INVALID_CONTEXT;
++  }
++  const normalizedCommand = normalizeCommandName(command);
++  const candidates = (Array.isArray(senderIds) ? senderIds : [senderIds])
++    .flatMap((candidate) => {
++      try {
++        return [normalizeAccessPolicyUserId(candidate)];
++      } catch {
++        return [];
++      }
++    });
++  if (candidates.length === 0) return SENDER_UNAVAILABLE;
++
++  const scope = normalizedPolicy[conversationType];
++  const users = scope.mode === 'open'
++    ? scope.open.commandPermissionOverrides
++    : scope.allowlist.users;
++  let matchedUsers;
++  try {
++    matchedUsers = users.filter((user) => (
++      candidates.some((candidate) => equals(candidate, user.id) === true)
++    ));
++  } catch {
++    return INVALID_CONTEXT;
++  }
++  const reason = rustCall('im.access', {
++    mode: scope.mode, isCommand, command: normalizedCommand,
++    defaultAllowed: scope.open.defaultCanExecuteCommands, scopeAllow: scope.open.commandAllowlist,
++    users: matchedUsers.map(user => ({ enabled: user.canExecuteCommands, names: user.commandAllowlist })),
++  });
++  return Object.freeze({ allowed: reason === 'allowed', reason });
++}
+--- a/src/channels/weixin/weixin-controller.mjs
++++ b/src/channels/weixin/weixin-controller.mjs
+@@ -1,3 +1,4 @@
++import { rustCall } from './rust-core.mjs';
+ import { randomUUID } from 'node:crypto';
+ import { createWeixinDiagnostics, knownWeixinErrorCode, weixinStageError } from './connection-error.mjs';
+ 
+@@ -290,12 +291,15 @@
+     });
+   }
+ 
+-  #ticketRoute(botId) {
++  #ticketRoute(botId, recipient, deliver = false) {
+     if (this.#closed) return null;
+     const owner = cleanString(this.#configStore.get(botId)?.ownerUserId);
+     const runtime = this.#runtimes.get(botId);
+-    return owner && runtime?.status?.ready && this.#runtimeOwners.get(runtime) === owner
+-      && typeof runtime.sendProactiveText === 'function' ? { owner, runtime } : null;
++    const allowed = rustCall('im.ticketRoute', {
++      owner, runtimeOwner: this.#runtimeOwners.get(runtime), recipient, deliver,
++      ready: Boolean(runtime?.status?.ready), canSend: typeof runtime?.sendProactiveText === 'function',
++    });
++    return allowed ? { owner, runtime } : null;
+   }
+ 
+   readyTicketOwner(botId) {
+@@ -305,8 +309,8 @@
+ 
+   sendTicketResult(botId, toUserId, text) {
+     return this.#withBotTransition(botId, async () => {
+-      const route = this.#ticketRoute(botId);
+-      if (!route || route.owner !== toUserId) {
++      const route = this.#ticketRoute(botId, toUserId, true);
++      if (!route) {
+         throw Object.assign(new Error('The original Weixin owner is unavailable'), { code: 'ticket-route-unavailable' });
+       }
+       return route.runtime.sendProactiveText(
+--- a/src/channels/shared/harness-question.mjs
++++ b/src/channels/shared/harness-question.mjs
+@@ -1,3 +1,4 @@
++import { rustCall } from '../../../lib/rust-core.mjs';
+ import { t } from './i18n.mjs';
+ 
+ function nonEmptyString(value) {
+@@ -50,46 +51,10 @@
+   return lines.join('\n');
+ }
+ 
+-function optionLabel(token, options) {
+-  const normalized = token.trim();
+-  if (!normalized) return null;
+-  if (/^\d+$/.test(normalized)) {
+-    const option = options[Number(normalized) - 1];
+-    return typeof option?.label === 'string' ? option.label : null;
+-  }
+-  const exact = options.find((option) => option?.label === normalized);
+-  return typeof exact?.label === 'string' ? exact.label : null;
++export function harnessAnswerForQuestion(question, text) {
++  const labels = Array.isArray(question.options) ? question.options.map(option => option?.label) : [];
++  const answer = rustCall('im.questionAnswer', {
++    text, labels, multiple: question.multiSelect === true,
++  });
++  return { id: question.id, ...answer };
+ }
+-
+-export function harnessAnswerForQuestion(question, text) {
+-  const options = Array.isArray(question.options) ? question.options : [];
+-  if (options.length === 0) {
+-    return { id: question.id, selected: [], custom: text };
+-  }
+-
+-  const wholeLabel = optionLabel(text, options);
+-  if (question.multiSelect !== true) {
+-    return wholeLabel
+-      ? { id: question.id, selected: [wholeLabel] }
+-      : { id: question.id, selected: [], custom: text };
+-  }
+-  if (wholeLabel) return { id: question.id, selected: [wholeLabel] };
+-
+-  const selected = [];
+-  const custom = [];
+-  for (const token of text.split(/[,，、;；\n]+/)) {
+-    const value = token.trim();
+-    if (!value) continue;
+-    const label = optionLabel(value, options);
+-    if (label) {
+-      if (!selected.includes(label)) selected.push(label);
+-    } else {
+-      custom.push(value);
+-    }
+-  }
+-  return {
+-    id: question.id,
+-    selected,
+-    ...(custom.length > 0 ? { custom: custom.join('、') } : {}),
+-  };
+-}
+--- a/src/channels/shared/command-permission.mjs
++++ b/src/channels/shared/command-permission.mjs
+@@ -1,3 +1,4 @@
++import { rustCall } from '../../../lib/rust-core.mjs';
+ import { isBatchInputCommand } from './batch-input.mjs';
+ import { isCompactCommand } from './compact-command.mjs';
+ import { isClearCommand } from './clear-command.mjs';
+@@ -9,8 +10,6 @@
+ import { isResetCommand } from './reset-command.mjs';
+ import { isWorkspaceCommand } from './workspace-command.mjs';
+ 
+-const SIMPLE_TEXT_COMMANDS = new Set(['/help', '/status', '/new']);
+-
+ /**
+  * Match only commands that the shared bridges already execute locally.
+  * Unknown slash-prefixed text remains an ordinary prompt.
+@@ -21,18 +20,16 @@
+ } = {}) {
+   if (typeof text !== 'string') return false;
+   const command = text.trim();
+-  if (!command) return false;
+-  if (isBatchInputCommand(command) || isHistoryCommand(command)) return true;
+-  if (isClearCommand(command) || isResetCommand(command)) return true;
+-  if (!hasFiles && (
+-    isControlCommand(command)
+-    || isModelCommand(command)
+-    || isPresetCommand(command)
+-  )) return true;
+-  if (hasImages || hasFiles) return false;
+-  return SIMPLE_TEXT_COMMANDS.has(command.toLowerCase())
+-    || isWorkspaceCommand(command)
+-    || isCompactCommand(command)
+-    || isPlanCommand(command)
+-    || isGoalCommand(command);
++  if (!command.startsWith('/')) return false;
++  // Reuse the channel parsers to avoid granting a command under a different
++  // spelling than its executor. Only the category and media flags cross over.
++  return rustCall('im.localCommand', {
++    images: Boolean(hasImages), files: Boolean(hasFiles),
++    always: isBatchInputCommand(command) || isHistoryCommand(command)
++      || isClearCommand(command) || isResetCommand(command),
++    control: isControlCommand(command) || isModelCommand(command) || isPresetCommand(command),
++    navigation: isWorkspaceCommand(command) || isCompactCommand(command)
++      || isPlanCommand(command) || isGoalCommand(command),
++    simple: command.length <= 7 ? command.toLowerCase().toWellFormed() : '',
++  });
+ }
+--- a/src/channels/shared/session-ring.mjs
++++ b/src/channels/shared/session-ring.mjs
+@@ -1,3 +1,5 @@
++import { rustCall } from '../../../lib/rust-core.mjs';
++
+ /**
+  * Per-conversation session navigation ring.
+  *
+@@ -35,31 +37,29 @@
+  * malformed or foreign document can never break navigation.
+  */
+ export function normalizeSessionRing(value) {
+-  const ring = createEmptySessionRing();
+-  if (!value || typeof value !== 'object' || Array.isArray(value)) return ring;
+-  if (Number.isSafeInteger(value.next) && value.next >= 1) ring.next = value.next;
+-  if (Array.isArray(value.entries)) {
+-    for (const item of value.entries) {
+-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+-      if (!Number.isSafeInteger(item.n) || item.n < 1) continue;
+-      if (typeof item.sessionId !== 'string' || !item.sessionId) continue;
+-      const entry = { n: item.n, sessionId: item.sessionId };
+-      if (typeof item.title === 'string' && item.title) entry.title = item.title;
+-      if (item.userTitled === true) entry.userTitled = true;
+-      const lastSeenAt = finiteTimestamp(item.lastSeenAt);
+-      if (lastSeenAt !== null) entry.lastSeenAt = lastSeenAt;
+-      ring.entries.push(entry);
+-    }
+-  }
+-  ring.entries.sort((left, right) => left.n - right.n);
+-  if (Array.isArray(value.visits)) {
+-    ring.visits = value.visits.filter((n) => Number.isSafeInteger(n) && n >= 1);
+-  }
+-  if (Number.isSafeInteger(value.visitIndex)) {
+-    ring.visitIndex = value.visitIndex;
+-  }
+-  if (ring.visitIndex < -1 || ring.visitIndex >= ring.visits.length) ring.visitIndex = -1;
++  if (!value || typeof value !== 'object' || Array.isArray(value)) return createEmptySessionRing();
++  const entries = Array.isArray(value.entries) ? value.entries : [];
++  const { indices, ...ring } = rustCall('im.restoreRing', {
++    next: value.next, visits: value.visits, cursor: value.visitIndex,
++    entries: entries.map(item => ({
++      n: item?.n, valid: typeof item?.sessionId === 'string' && item.sessionId.length > 0,
++    })),
++  });
++  ring.entries = indices.map(index => {
++    const item = entries[index];
++    const entry = { n: item.n, sessionId: item.sessionId };
++    if (typeof item.title === 'string' && item.title) entry.title = item.title;
++    if (item.userTitled === true) entry.userTitled = true;
++    const lastSeenAt = finiteTimestamp(item.lastSeenAt);
++    if (lastSeenAt !== null) entry.lastSeenAt = lastSeenAt;
++    return entry;
++  });
+   return ring;
++}
++
++function visit(ring, operation, n) {
++  const change = rustCall('im.navigate', { operation, n, visits: ring.visits, cursor: ring.visitIndex });
++  if (change) Object.assign(ring, change);
+ }
+ 
+ export function sessionRingEntryByNumber(ring, n) {
+@@ -114,14 +114,7 @@
+   const index = ring.entries.findIndex((entry) => entry.n === n);
+   if (index < 0) return false;
+   ring.entries.splice(index, 1);
+-  const visitIndex = ring.visits.indexOf(n);
+-  if (visitIndex >= 0) {
+-    ring.visits.splice(visitIndex, 1);
+-    if (visitIndex < ring.visitIndex) ring.visitIndex -= 1;
+-    else if (visitIndex === ring.visitIndex) ring.visitIndex = Math.min(ring.visitIndex, ring.visits.length - 1);
+-  }
+-  if (ring.visitIndex < -1) ring.visitIndex = -1;
+-  if (ring.visitIndex >= ring.visits.length) ring.visitIndex = ring.visits.length - 1;
++  visit(ring, 'drop', n);
+   return true;
+ }
+ 
+@@ -135,8 +128,7 @@
+   if (!keepEntry) return 0;
+   const before = ring.entries.length;
+   ring.entries = ring.entries.filter((entry) => entry.n === keepN);
+-  ring.visits = [keepN];
+-  ring.visitIndex = 0;
++  visit(ring, 'keep', keepN);
+   return before - ring.entries.length;
+ }
+ 
+@@ -149,15 +141,7 @@
+ 
+ /** /go: navigate to entry n. Truncates forward entries, then pushes/jumps. */
+ export function navigateSessionRing(ring, n) {
+-  const index = ring.visits.indexOf(n);
+-  if (index >= 0) {
+-    ring.visits.splice(index + 1);
+-    ring.visitIndex = index;
+-  } else {
+-    if (ring.visitIndex >= 0) ring.visits.splice(ring.visitIndex + 1);
+-    ring.visits.push(n);
+-    ring.visitIndex = ring.visits.length - 1;
+-  }
++  visit(ring, 'go', n);
+   return n;
+ }
+ 
+@@ -167,10 +151,7 @@
+  * is moved to the end rather than pushed twice.
+  */
+ export function appendSessionRing(ring, n) {
+-  const index = ring.visits.indexOf(n);
+-  if (index >= 0) ring.visits.splice(index, 1);
+-  ring.visits.push(n);
+-  ring.visitIndex = ring.visits.length - 1;
++  visit(ring, 'append', n);
+   return n;
+ }
+ 
+--- a/src/channels/shared/harness-approval.mjs
++++ b/src/channels/shared/harness-approval.mjs
+@@ -1,14 +1,6 @@
++import { rustCall } from '../../../lib/rust-core.mjs';
+ import { t } from './i18n.mjs';
+ import { evaluateInboundAccess } from './inbound-access.mjs';
+-
+-const APPROVAL_REPLIES = new Map([
+-  ['批准', 'allowed-once'],
+-  ['同意', 'allowed-once'],
+-  ['yes', 'allowed-once'],
+-  ['拒绝', 'rejected'],
+-  ['不同意', 'rejected'],
+-  ['no', 'rejected'],
+-]);
+ 
+ export const COMPETITIVE_APPROVAL_CHANNELS = Object.freeze([
+   'feishu', 'weixin', 'dingtalk', 'wecom', 'wecom-app', 'qq',
+@@ -22,8 +14,6 @@
+ const APPROVAL_TIMEOUT_TEXT = '审批已超时，已自动拒绝此次操作。';
+ const APPROVAL_TIMEOUT_UNCONFIRMED_TEXT = '审批已超时，正在自动拒绝，但暂未得到确认，稍后会自动重试。';
+ const DEFAULT_APPROVAL_TIMEOUT_MS = 60 * 60_000;
+-const EXPIRY_RETRY_BASE_MS = 30_000;
+-const EXPIRY_RETRY_MAX_MS = 5 * 60_000;
+ const RESOLVED_ROUTE_TTL_MS = 5 * 60_000;
+ const MAX_RESOLVED_ROUTES = 2_048;
+ 
+@@ -54,17 +44,22 @@
+   return cleanText(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+ }
+ 
++function approvalText(text) {
++  const input = cleanText(text);
++  // No recognized decision exceeds three UTF-16 units.
++  return input.length <= 3 ? input.toWellFormed() : '';
++}
++
+ export function harnessApprovalDecision(text) {
+-  return APPROVAL_REPLIES.get(cleanText(text).toLowerCase()) ?? null;
++  return rustCall('im.harnessDecision', { text: approvalText(text) });
+ }
+ 
+ export function validHarnessApproval(payload) {
+-  return payload?.type === 'approval/requested'
+-    && Boolean(cleanText(payload.sessionId))
+-    && Boolean(cleanText(payload.approvalId))
+-    && Boolean(cleanText(payload.toolName))
+-    && (payload.callId === undefined || Boolean(cleanText(payload.callId)))
+-    && (payload.reason === undefined || typeof payload.reason === 'string');
++  return rustCall('im.validApproval', {
++    type: payload?.type, sessionId: payload?.sessionId, approvalId: payload?.approvalId,
++    toolName: payload?.toolName, callId: payload?.callId,
++    validReason: payload?.reason === undefined || typeof payload.reason === 'string',
++  });
+ }
+ 
+ function toolArguments(toolCall) {
+@@ -190,7 +185,14 @@
+   }) {
+     const route = this.#routes.get(key);
+     const pending = route?.items[0];
+-    const decision = harnessApprovalDecision(text);
++    if (!pending && !this.#resolvedRoutes.has(key)) return null;
++    const { action, decision, deferredByQuestion } = rustCall('im.claimApproval', {
++      text: approvalText(text), question: Boolean(hasPendingQuestion), pending: Boolean(pending),
++      completion: typeof questionCompletion?.then === 'function',
++      inactive: Boolean(pending?.inactive), until: this.#resolvedRoutes.get(key), now: Date.now(),
++      sameActor: pending?.actor === actor, requiresMention: Boolean(pending?.requiresMention),
++      addressed: addressed === true,
++    });
+     const notice = (value, resolved = false) => ({
+       ...(resolved ? { resolved: true } : {}),
+       process: async (before) => {
+@@ -198,27 +200,10 @@
+         await send(value);
+       },
+     });
+-    // Match Harness' own interaction precedence: a live ask_user_question
+-    // outranks sibling approvals. Otherwise a question answer such as "yes"
+-    // could accidentally authorize a tool call.
+-    const deferredByQuestion = hasPendingQuestion
+-      && pending
+-      && questionCompletion
+-      && typeof questionCompletion.then === 'function';
+-    if (hasPendingQuestion && !deferredByQuestion) return null;
+-    if (!pending || pending.inactive) {
+-      const resolvedUntil = this.#resolvedRoutes.get(key) ?? 0;
+-      if (resolvedUntil <= Date.now()) {
+-        this.#resolvedRoutes.delete(key);
+-        return null;
+-      }
+-      if (!decision) return null;
+-      return notice(t(APPROVAL_RESOLVED_TEXT), true);
+-    }
+-    if (pending.actor !== actor || (pending.requiresMention && addressed !== true)) {
+-      if (!decision) return null;
+-      return notice(t('只有发起当前任务的用户可以处理这条审批。'));
+-    }
++    if (action === 'expire') this.#resolvedRoutes.delete(key);
++    if (action === 'resolved') return notice(t(APPROVAL_RESOLVED_TEXT), true);
++    if (action === 'denied') return notice(t('只有发起当前任务的用户可以处理这条审批。'));
++    if (action !== 'process') return null;
+ 
+     return {
+       process: async (before) => {
+@@ -238,34 +223,23 @@
+             }
+             await pending.activationTask?.catch(() => undefined);
+             await pending.presentationTask?.catch(() => undefined);
+-            if (!pending.inactive && pending.expiring) {
+-              await send(t(APPROVAL_TIMEOUT_UNCONFIRMED_TEXT));
+-              return;
+-            }
+-            if (pending.inactive || pending.resolving) {
+-              await send(t(APPROVAL_RESOLVED_TEXT));
+-              return;
+-            }
++            const submit = rustCall('im.submitApproval', {
++              inactive: Boolean(pending.inactive), resolving: Boolean(pending.resolving),
++              expiring: Boolean(pending.expiring), submitting: Boolean(pending.submitting),
++              presented: Boolean(pending.presented), presentedWhenClaimed: Boolean(presentedWhenClaimed),
++              card: Boolean(pending.interactiveCard), decision,
++            });
++            if (submit === 'expiring') return send(t(APPROVAL_TIMEOUT_UNCONFIRMED_TEXT));
++            if (submit === 'resolved') return send(t(APPROVAL_RESOLVED_TEXT));
+             pending.send = send;
+-            // Never turn a decision sent before the operation was visibly
+-            // presented into an approval. This also covers a failed presentation
+-            // and the small FIFO promotion window before the next item is shown.
+-            if (!presentedWhenClaimed || !pending.presented) {
++            if (submit === 'prompt') {
+               if (!pending.presented) await this.#present(pending);
+               if (pending.inactive || pending.resolving) return;
+-              await send(t(APPROVAL_PROMPT));
+-              return;
++              return send(t(APPROVAL_PROMPT));
+             }
+-            if (pending.submitting) {
+-              await send(t('审批决定正在提交，请稍候。'));
+-              return;
+-            }
+-            if (!decision) {
+-              // A button card already tells the user how to decide; repeating
+-              // the type-the-decision prompt would contradict its buttons.
+-              if (!pending.interactiveCard) await send(t(APPROVAL_PROMPT));
+-              return;
+-            }
++            if (submit === 'busy') return send(t('审批决定正在提交，请稍候。'));
++            if (submit === 'repeat') return send(t(APPROVAL_PROMPT));
++            if (submit !== 'submit') return;
+             await this.#submit(pending, decision);
+           });
+         pending.replyTail = task;
+@@ -563,11 +537,15 @@
+         { signal: AbortSignal.timeout(5_000) },
+       );
+     } catch (error) {
+-      if (error?.code !== 'interaction-not-pending') {
+-        if (pending.inactive) return;
++      const failure = rustCall('im.approvalFailure', {
++        expiry: true, code: error?.code, attempt: pending.expiryAttempts, inactive: Boolean(pending.inactive),
++        presented: Boolean(pending.presented), notified: Boolean(pending.expiryNoticeSent),
++      });
++      if (failure.kind === 'gone') return;
++      if (failure.kind === 'retry') {
+         this.#logger.warn?.(`[dsh-im:${this.#label}] failed to release an expired approval:`, error);
+-        this.#retryExpiry(pending);
+-        if (!pending.expiryNoticeSent && pending.presented) {
++        this.#retryExpiry(pending, failure.wait);
++        if (failure.notify) {
+           pending.expiryNoticeSent = true;
+           await pending.send(t(APPROVAL_TIMEOUT_UNCONFIRMED_TEXT)).catch(() => undefined);
+         }
+@@ -590,8 +568,7 @@
+     });
+   }
+ 
+-  #retryExpiry(pending) {
+-    const delay = Math.min(EXPIRY_RETRY_BASE_MS * 2 ** pending.expiryAttempts, EXPIRY_RETRY_MAX_MS);
++  #retryExpiry(pending, delay) {
+     pending.expiryAttempts += 1;
+     pending.timeoutTimer = setTimeout(() => {
+       void this.#releaseExpired(pending).catch((error) => {
+@@ -615,7 +592,10 @@
+       }
+       await pending.interaction.respond(approvalResult(pending, outcome));
+     } catch (error) {
+-      if (error?.code === 'interaction-not-pending') {
++      const failure = rustCall('im.approvalFailure', {
++        code: error?.code, inactive: Boolean(pending.inactive), expired: Boolean(pending.expired),
++      });
++      if (failure.kind === 'resolved') {
+         const send = pending.send;
+         const next = this.#remove(pending);
+         await this.#transition(next, async () => {
+@@ -623,11 +603,11 @@
+         });
+         return APPROVAL_SUBMIT_RESULT.GONE;
+       }
+-      if (pending.inactive) return APPROVAL_SUBMIT_RESULT.GONE;
++      if (failure.kind === 'gone') return APPROVAL_SUBMIT_RESULT.GONE;
+       pending.submitting = false;
+       this.#logger.error?.(`[dsh-im:${this.#label}] failed to submit an approval:`, error);
+       // The deadline passed while this decision was in flight.
+-      if (pending.expired) {
++      if (failure.kind === 'expire') {
+         await this.#expire(pending);
+         return APPROVAL_SUBMIT_RESULT.GONE;
+       }
+--- a/src/channels/weixin/weixin-bridge.mjs
++++ b/src/channels/weixin/weixin-bridge.mjs
+@@ -7,7 +7,7 @@
+   DEFAULT_WEIXIN_MAX_MESSAGE_CHARS,
+   extractWeixinFiles,
+   hasWeixinImageItems,
+-  hasWeixinFileItems,
++  weixinMediaPlan,
+   extractWeixinImages,
+   extractWeixinReplyReference,
+   extractWeixinText,
+@@ -90,7 +90,6 @@
+   evaluateInboundAccess,
+ } from '../shared/inbound-access.mjs';
+ import { t } from '../shared/i18n.mjs';
+-import { dispatchReceiptOnly, weixinAnswerText } from './reply-text.mjs';
+ 
+ const INTERACTION_RESOLVED_TEXT = () => t('这个问题已在其他客户端处理，无需再次回答。');
+ const DEFAULT_TYPING_KEEPALIVE_MS = 5_000;
+@@ -241,37 +240,19 @@
+       }, options),
+     } : {}),
+   });
+-  // Keep caption order without changing command and approval parsing for plain text.
+-  const content = hasWeixinImageItems(message) || hasWeixinFileItems(message)
+-    ? message.item_list.map(item => extractWeixinText({ item_list: [item] })).filter(Boolean).join('\n')
+-    : extractWeixinText(message) ?? '';
++  const plan = weixinMediaPlan(message);
++  const content = plan.captions.map(({ index, key }) =>
++    message.item_list[index][key].text.trim()).join('\n');
+   return {
+     content,
+     images: typeof api?.inboundImages === 'function'
+-      ? api.inboundImages(message)
+-      : extractWeixinImages(message),
++      ? api.inboundImages(message, plan)
++      : extractWeixinImages(message, { plan }),
+     files: typeof api?.inboundFiles === 'function'
+-      ? api.inboundFiles(message)
+-      : extractWeixinFiles(message),
++      ? api.inboundFiles(message, plan)
++      : extractWeixinFiles(message, { plan }),
+     ...(replyTo ? { replyTo } : {}),
+   };
+-}
+-
+-function isNativeWeixinText(message) {
+-  return Array.isArray(message?.item_list)
+-    && message.item_list.length > 0
+-    && message.item_list.every((item) => (
+-      item?.type === 1 && typeof item.text_item?.text === 'string'
+-    ))
+-    && Boolean(nonEmptyString(extractWeixinText(message)));
+-}
+-
+-function canClaimInteractionReply(message, pending) {
+-  return pending.questions[pending.index]
+-    && nonEmptyString(message?.from_user_id) === pending.actor
+-    && !hasWeixinImageItems(message)
+-    && !hasWeixinFileItems(message)
+-    && nonEmptyString(extractWeixinText(message));
+ }
+ 
+ function artifactFailureText(fileName, error) {
+@@ -411,13 +392,15 @@
+     if (!messageId || !sender || this.#state.hasSeen(messageId)
+       || this.#acceptedMessageIds.has(messageId)) return Promise.resolve();
+     const commandText = nonEmptyString(extractWeixinText(message)) ?? '';
++    const plan = weixinMediaPlan(message);
++    const { media, native, hasFiles } = plan;
++    const hasImages = plan.images.length > 0;
+     const access = this.#accessPolicy
+       ? evaluateInboundAccess(this.#accessPolicy, {
+           conversationType: 'direct',
+           senderIds: sender,
+           text: commandText,
+-          hasImages: hasWeixinImageItems(message),
+-          hasFiles: hasWeixinFileItems(message),
++          hasImages, hasFiles,
+         })
+       : sender === this.#ownerUserId
+         ? { allowed: true, reason: 'legacy-owner' }
+@@ -455,12 +438,11 @@
+     const runId = nonEmptyString(message?.run_id) ?? undefined;
+     const pending = this.#pendingInteractions.get(key);
+     const ticketDecision = ticketApprovalCommand(commandText);
+-    const media = hasWeixinImageItems(message) || hasWeixinFileItems(message);
+     const policy = rustCall('im.inbound', {
+       media, awaiting: !!pending && !pending.submitting && !pending.claimedReplyMessageId,
+       decision: !!ticketDecision, approval: media && this.#approvals.hasPending(key),
+       owner: sender === this.#ownerUserId, type: message.message_type, count: message.item_list?.length,
+-      native: !!ticketDecision && isNativeWeixinText(message), group: !!(message.group_id || message.chatroom_id),
++      native, group: !!(message.group_id || message.chatroom_id),
+       reply: !!ticketDecision && !!extractWeixinReplyReference(message),
+     });
+     if (policy === 'question' || policy === 'approval') {
+@@ -499,7 +481,7 @@
+         && (this.#queues.has(key) || pending || this.#approvals.hasPending(key))
+         ? { handled: true, kind: 'busy', message: batchInputBusyMessage() }
+         : this.#batchInputs.handle(key, commandText, {
+-            plainText: isNativeWeixinText(message)
++            plainText: native
+               && !extractWeixinReplyReference(message),
+           });
+       if (result.handled) {
+@@ -522,7 +504,7 @@
+     const commandRunner = isClearCommand(commandText) ? runClearCommand
+       : isResetCommand(commandText) ? runResetCommand
+       : isHistoryCommand(commandText) ? runHistoryCommand
+-      : hasWeixinFileItems(message) ? null : isControlCommand(commandText)
++      : hasFiles ? null : isControlCommand(commandText)
+       ? runControlCommand
+       : (isModelCommand(commandText)
+           ? runModelCommand
+@@ -538,6 +520,7 @@
+         runId,
+         commandText,
+         commandRunner,
++        { hasImages, hasFiles },
+       ).catch((error) => {
+         if (error?.code === 'turn-stopped' || this.#signal?.aborted) return;
+         this.#status.lastError = error?.message ?? String(error);
+@@ -559,7 +542,7 @@
+       key,
+       actor: sender,
+       messageId,
+-      text: hasWeixinImageItems(message) || hasWeixinFileItems(message)
++      text: media
+         ? ''
+         : extractWeixinText(message),
+       addressed: true,
+@@ -590,7 +573,7 @@
+       return this.#enqueueMessage(message, messageId, key);
+     }
+     if (pending) {
+-      if (canClaimInteractionReply(message, pending)) {
++      if (pending.questions[pending.index] && sender === pending.actor && !media && commandText) {
+         pending.claimedReplyMessageId = messageId;
+       }
+       const previous = pending.queue ?? Promise.resolve();
+@@ -608,7 +591,7 @@
+     }
+     return this.#busyMessages.dispatch({
+       key, messageId, text: commandText,
+-      eligible: () => isNativeWeixinText(message) && !extractWeixinReplyReference(message)
++      eligible: () => native && !extractWeixinReplyReference(message)
+         && canAutomaticallySteer(this.#accessPolicy, 'direct', sender),
+       harness: this.#harness, state: this.#state, status: this.#status,
+       signal: this.#signal, control: { owner: this, key }, logger: this.#logger,
+@@ -768,12 +751,12 @@
+   }
+ 
+   #visibleAnswer(answer, sender, sessionId, rpcId, hasArtifacts = false) {
+-    const text = weixinAnswerText(answer);
+     const recipients = this.#dispatchRecipients(sender, sessionId, rpcId);
+-    if (text && !dispatchReceiptOnly(text, recipients)) return text;
+-    if (text && !recipients.length && !hasArtifacts) return t('我还没有查到这条微信对应的派单记录。你可以回复“查进度”，让我核对这条请求。');
+-    if (hasArtifacts) return t('结果文件已生成。');
+-    if (recipients.length) return null;
++    const result = rustCall('im.visibleAnswer', { answer, recipients, hasArtifacts });
++    if (result.kind === 'answer') return result.text;
++    if (result.kind === 'missing') return t('我还没有查到这条微信对应的派单记录。你可以回复“查进度”，让我核对这条请求。');
++    if (result.kind === 'artifact') return t('结果文件已生成。');
++    if (result.kind === 'deferred') return null;
+     return t('这次没有收到可回复的结果。你可以回复“查进度”，让我核对这条请求。');
+   }
+ 
+@@ -815,6 +798,7 @@
+     runId,
+     text,
+     runner,
++    { hasImages, hasFiles },
+   ) {
+     this.#signal?.throwIfAborted();
+     if (this.#state.hasSeen(messageId)) return;
+@@ -824,8 +808,7 @@
+     const result = await runner(text, this.#harness, this.#state, key, {
+       signal: this.#signal,
+       isDirect: true,
+-      hasImages: hasWeixinImageItems(message),
+-      hasFiles: hasWeixinFileItems(message),
++      hasImages, hasFiles,
+       pendingInteraction: this.#pendingInteractions.has(key)
+         || this.#approvals.hasPending(key),
+       busy: this.#queues.has(key) || this.#batchInputs.status(key).phase !== 'idle',
+@@ -1153,8 +1136,12 @@
+     this.#signal?.throwIfAborted();
+     const current = this.#pendingInteractions.get(key);
+     const claimed = expected.claimedReplyMessageId === messageId;
+-    if (!current || current !== expected || current.submitting) {
+-      if (claimed && (!current || current !== expected)) {
++    const route = candidate => rustCall('im.replyTransition', {
++      current: candidate === expected, submitting: Boolean(candidate?.submitting), claimed,
++    });
++    const initial = route(current);
++    if (initial !== 'answer') {
++      if (initial === 'discard') {
+         return this.#discardResolvedInteractionReply(message, messageId);
+       }
+       return this.#enqueueMessage(message, messageId, key, { releaseMessageId: false });
+@@ -1178,8 +1165,9 @@
+     }
+ 
+     const pending = this.#pendingInteractions.get(key);
+-    if (!pending || pending !== expected || pending.submitting) {
+-      if (claimed && (!pending || pending !== expected)) {
++    const recorded = route(pending);
++    if (recorded !== 'answer') {
++      if (recorded === 'discard') {
+         await this.#send(
+           expected.actor,
+           INTERACTION_RESOLVED_TEXT(),
+@@ -1205,8 +1193,9 @@
+         return;
+       }
+       const presentedPending = this.#pendingInteractions.get(key);
+-      if (!presentedPending || presentedPending !== expected || presentedPending.submitting) {
+-        if (claimed && (!presentedPending || presentedPending !== expected)) {
++      const presented = route(presentedPending);
++      if (presented !== 'answer') {
++        if (presented === 'discard') {
+           await this.#send(
+             expected.actor,
+             INTERACTION_RESOLVED_TEXT(),
+@@ -1225,8 +1214,11 @@
+     const question = pending.questions[pending.index];
+     if (!question) return;
+     pending.answers.push(harnessAnswerForQuestion(question, text));
+-    pending.index += 1;
+-    if (pending.index < pending.questions.length) {
++    const transition = rustCall('im.replyTransition', {
++      stage: 'advance', index: pending.index, count: pending.questions.length,
++    });
++    pending.index = transition.next;
++    if (transition.present) {
+       if (pending.claimedReplyMessageId === messageId) {
+         pending.claimedReplyMessageId = null;
+       }
+@@ -1254,7 +1246,10 @@
+       this.#status.lastError = null;
+     } catch (error) {
+       if (this.#signal?.aborted) return;
+-      if (error?.code === 'interaction-not-pending') {
++      const recovery = rustCall('im.replyTransition', {
++        stage: 'submitError', code: error?.code, current: this.#pendingInteractions.get(key) === pending,
++      });
++      if (recovery === 'resolved') {
+         this.#clearPendingInteraction(key, pending.interactionId);
+         await this.#send(
+           pending.actor,
+@@ -1264,7 +1259,7 @@
+         ).catch(() => undefined);
+         return;
+       }
+-      if (this.#pendingInteractions.get(key) !== pending) return;
++      if (recovery !== 'retry') return;
+       pending.submitting = false;
+       pending.answers.pop();
+       pending.index -= 1;
+--- a/src/channels/shared/bot-workspace-store.mjs
++++ b/src/channels/shared/bot-workspace-store.mjs
+@@ -1,3 +1,4 @@
++import { rustCall } from '../../../lib/rust-core.mjs';
+ import { setTimeout as delay } from 'node:timers/promises';
+ import { ensurePresetWorkspace } from './preset-workspaces.mjs';
+ import { t } from './i18n.mjs';
+@@ -34,10 +35,8 @@
+   validateContextEnhancementConfig,
+ } from './context-enhancement.mjs';
+ import {
+-  confirmsModelSelection,
+   modelCatalogEntry,
+   normalizeModelCatalog,
+-  sameModelSelection,
+   validateModelSelection,
+ } from './model-setting.mjs';
+ import { WORKSPACE_SESSION_STALE } from './workspace-session.mjs';
+@@ -629,8 +628,7 @@
+     const id = botId === null ? null : botIdOf(botId);
+     const normalized = config === null ? null : validateConversationDirectory(config);
+     return this.#enqueue(id ?? '__channel__', async () => {
+-      if (id !== null && (!this.has(id)
+-        || (incarnation !== undefined && incarnation !== this.incarnationFor(id)))) {
++      if (id !== null && !this.#canWrite(id, incarnation)) {
+         const error = new Error('找不到要修改的机器人。');
+         error.code = 'workspace-bot-not-found';
+         throw error;
+@@ -658,7 +656,7 @@
+     explicitNew = false, incarnation, clearSession, onConversationGeneration,
+   } = {}) {
+     const id = botIdOf(botId);
+-    if (!this.has(id) || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++    if (!this.#canWrite(id, incarnation)) {
+       const error = new Error('找不到要修改的机器人。');
+       error.code = 'workspace-bot-not-found';
+       throw error;
+@@ -945,7 +943,9 @@
+     return this.#enqueue(id, async () => {
+       if (!this.has(id)) throw deliveryTargetError('unknown-bot', 'Unknown bot');
+       const conversations = { ...this.#dsBotBindings[id] };
+-      if (selected !== null && (conversations[key] || Object.values(conversations).includes(selected))) {
++      if (!rustCall('im.workspaceMutation', {
++        operation: 'bindBot', selected, current: conversations[key], assigned: Object.values(conversations),
++      })) {
+         throw deliveryTargetError('ds-bot-binding-conflict', 'DS Bot or private chat is already bound');
+       }
+       // Keep a confirmed private-chat key after unbinding so it can be selected
+@@ -960,6 +960,14 @@
+       this.#dsBotBindings = next;
+       this.#version = CURRENT_DOCUMENT_VERSION;
+       return this.dsBotBindingFor(id, key);
++    });
++  }
++
++  #canWrite(id, incarnation) {
++    // Incarnations are opaque host handles. Pass identity equality only.
++    return rustCall('im.workspaceMutation', {
++      operation: 'write', exists: this.has(id), fenced: incarnation !== undefined,
++      sameIncarnation: incarnation === this.incarnationFor(id),
+     });
+   }
+ 
+@@ -1045,16 +1053,14 @@
+   async setWorkspace(botId, value, { clearSessions, incarnation } = {}) {
+     const id = botIdOf(botId);
+     if (this.conversationDirectoryFor(id).enabled) throw workspaceManualEditDisabled();
+-    if (!this.has(id)
+-      || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++    if (!this.#canWrite(id, incarnation)) {
+       const error = new Error('找不到要修改的机器人。');
+       error.code = 'workspace-bot-not-found';
+       throw error;
+     }
+     const workspace = await validateWorkspacePath(value, { ungroupedWorkspace: this.#ungroupedWorkspace });
+     return this.#enqueue(id, async () => {
+-      if (!this.has(id)
+-        || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++      if (!this.#canWrite(id, incarnation)) {
+         const error = new Error('找不到要修改的机器人。');
+         error.code = 'workspace-bot-not-found';
+         throw error;
+@@ -1090,8 +1096,7 @@
+       || /[\u0000-\u001f\u007f]/u.test(conversationKey)) {
+       throw new TypeError('conversationKey is required');
+     }
+-    if (!this.has(id)
+-      || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++    if (!this.#canWrite(id, incarnation)) {
+       const error = new Error('找不到要修改的机器人。');
+       error.code = 'workspace-bot-not-found';
+       throw error;
+@@ -1106,16 +1111,14 @@
+ 
+   async setAgentPreset(botId, value, { incarnation } = {}) {
+     const id = botIdOf(botId);
+-    if (!this.has(id)
+-      || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++    if (!this.#canWrite(id, incarnation)) {
+       const error = new Error('找不到要修改的机器人。');
+       error.code = 'workspace-bot-not-found';
+       throw error;
+     }
+     const agentPreset = validateAgentPresetId(value);
+     return this.#enqueue(id, async () => {
+-      if (!this.has(id)
+-        || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++      if (!this.#canWrite(id, incarnation)) {
+         const error = new Error('找不到要修改的机器人。');
+         error.code = 'workspace-bot-not-found';
+         throw error;
+@@ -1137,22 +1140,20 @@
+ 
+   async setModel(botId, value, { incarnation } = {}) {
+     const id = botIdOf(botId);
+-    if (!this.has(id)
+-      || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++    if (!this.#canWrite(id, incarnation)) {
+       const error = new Error('找不到要修改的机器人。');
+       error.code = 'workspace-bot-not-found';
+       throw error;
+     }
+     const model = validateModelSelection(value);
+     return this.#enqueue(id, async () => {
+-      if (!this.has(id)
+-        || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++      if (!this.#canWrite(id, incarnation)) {
+         const error = new Error('找不到要修改的机器人。');
+         error.code = 'workspace-bot-not-found';
+         throw error;
+       }
+       const previous = this.#models[id] ?? null;
+-      if (sameModelSelection(previous, model)) return model ? { ...model } : null;
++      if (rustCall('im.modelMatches', { actual: previous, requested: model })) return model ? { ...model } : null;
+       if (model) this.#models[id] = model;
+       else delete this.#models[id];
+       try {
+@@ -1171,7 +1172,7 @@
+     const expectedIncarnation = incarnation === undefined ? this.incarnationFor(id) : incarnation;
+     const alias = validateBotAlias(value);
+     return this.#enqueue(id, async () => {
+-      if (!this.has(id) || expectedIncarnation !== this.incarnationFor(id)) {
++      if (!this.#canWrite(id, expectedIncarnation)) {
+         const error = new Error('找不到要修改的机器人。');
+         error.code = 'workspace-bot-not-found';
+         throw error;
+@@ -1191,7 +1192,7 @@
+     const expectedIncarnation = incarnation === undefined ? this.incarnationFor(id) : incarnation;
+     const mode = validateBusyMessageMode(value);
+     return this.#enqueue(id, async () => {
+-      if (!this.has(id) || expectedIncarnation !== this.incarnationFor(id)) {
++      if (!this.#canWrite(id, expectedIncarnation)) {
+         const error = new Error('找不到要修改的机器人。');
+         error.code = 'workspace-bot-not-found';
+         throw error;
+@@ -1212,7 +1213,7 @@
+     const expectedIncarnation = incarnation === undefined ? this.incarnationFor(id) : incarnation;
+     const content = validateReplyContent(value);
+     return this.#enqueue(id, async () => {
+-      if (!this.has(id) || expectedIncarnation !== this.incarnationFor(id)) {
++      if (!this.#canWrite(id, expectedIncarnation)) {
+         const error = new Error('找不到要修改的机器人。');
+         error.code = 'workspace-bot-not-found';
+         throw error;
+@@ -1236,7 +1237,7 @@
+     const expectedIncarnation = incarnation === undefined ? this.incarnationFor(id) : incarnation;
+     const config = validateContextEnhancementConfig(value);
+     return this.#enqueue(id, async () => {
+-      if (!this.has(id) || expectedIncarnation !== this.incarnationFor(id)) {
++      if (!this.#canWrite(id, expectedIncarnation)) {
+         const error = new Error('找不到要修改的机器人。');
+         error.code = 'workspace-bot-not-found';
+         throw error;
+@@ -1254,7 +1255,7 @@
+     const expectedIncarnation = incarnation === undefined ? this.incarnationFor(id) : incarnation;
+     const policy = validateAccessPolicy(value);
+     return this.#enqueue(id, async () => {
+-      if (!this.has(id) || expectedIncarnation !== this.incarnationFor(id)) {
++      if (!this.#canWrite(id, expectedIncarnation)) {
+         const error = new Error('找不到要修改的机器人。');
+         error.code = 'workspace-bot-not-found';
+         throw error;
+@@ -1310,8 +1311,7 @@
+     const id = botIdOf(botId);
+     const key = conversationKeyOf(conversationKey);
+     if (typeof token !== 'number') throw new TypeError('token is required');
+-    if (!this.has(id)
+-      || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++    if (!this.#canWrite(id, incarnation)) {
+       const error = new Error('找不到要修改的机器人。');
+       error.code = 'workspace-bot-not-found';
+       throw error;
+@@ -1323,8 +1323,7 @@
+     });
+     return this.#enqueue(id, async () => {
+       const assertCurrentSwitch = () => {
+-        if (!this.has(id)
+-          || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++        if (!this.#canWrite(id, incarnation)) {
+           const error = new Error('找不到要修改的机器人。');
+           error.code = 'workspace-bot-not-found';
+           throw error;
+@@ -1407,8 +1406,7 @@
+     if (typeof clearSessions !== 'function' || typeof setSession !== 'function') {
+       throw new TypeError('session state callbacks are required');
+     }
+-    if (!this.has(id)
+-      || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++    if (!this.#canWrite(id, incarnation)) {
+       const error = new Error('找不到要修改的机器人。');
+       error.code = 'workspace-bot-not-found';
+       throw error;
+@@ -1433,8 +1431,7 @@
+       throw workspaceManualEditDisabled();
+     }
+     return this.#enqueue(id, async () => {
+-      if (!this.has(id)
+-        || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
++      if (!this.#canWrite(id, incarnation)) {
+         const error = new Error('找不到要修改的机器人。');
+         error.code = 'workspace-bot-not-found';
+         throw error;
+@@ -1449,8 +1446,12 @@
+       // workspace switch queued while the session was being adopted must not be
+       // silently overwritten by the binding that started before it.
+       assertConversationCurrent();
+-      if (this.conversationDirectoryFor(id).enabled || preserveBotWorkspace) {
+-        if (!preserveBotWorkspace
++      const mode = rustCall('im.workspaceMutation', {
++        operation: 'mode', managed: Boolean(this.conversationDirectoryFor(id).enabled),
++        preserve: Boolean(preserveBotWorkspace),
++      });
++      if (mode !== 'editable') {
++        if (mode === 'managed'
+           && !(await sameWorkspacePath(workspace, this.conversationWorkspaceFor(id, conversationKey)))) {
+           throw workspaceManualEditDisabled();
+         }
+@@ -1466,10 +1467,13 @@
+       const sameWorkspace = await sameWorkspacePath(workspace, this.workspaceFor(id));
+       const previousOverrides = this.#conversationWorkspaces[id];
+       const override = previousOverrides?.[conversationKey];
+-      const clearsOverride = override !== undefined && !(await sameWorkspacePath(workspace, override));
++      const { clearOverride: clearsOverride, reset } = rustCall('im.workspaceMutation', {
++        operation: 'bindSession', sameWorkspace, override: override !== undefined,
++        matchesOverride: override !== undefined && await sameWorkspacePath(workspace, override),
++      });
+       assertConversationCurrent();
+-      if (!sameWorkspace || clearsOverride) {
+-        if (sameWorkspace && typeof clearSession !== 'function') {
++      if (reset !== 'none') {
++        if (reset === 'conversation' && typeof clearSession !== 'function') {
+           throw new TypeError('clearSession is required to reconcile a conversation workspace');
+         }
+         const previous = this.#workspaces[id];
+@@ -1480,14 +1484,14 @@
+           conversationGeneration = this.publishConversationWorkspaceSwitch(id, conversationKey);
+           onConversationGeneration?.(conversationGeneration);
+         }
+-        if (!sameWorkspace) {
++        if (reset === 'bot') {
+           this.#generations.set(id, this.#freshGeneration());
+           await clearSessions();
+         } else {
+           await clearSession(conversationKey);
+         }
+         assertConversationCurrent();
+-        if (!sameWorkspace) this.#workspaces[id] = workspace;
++        if (reset === 'bot') this.#workspaces[id] = workspace;
+         if (clearsOverride) {
+           const next = { ...previousOverrides };
+           delete next[conversationKey];
+@@ -2552,7 +2556,9 @@
+               model,
+               options.signal ? { signal: options.signal } : {},
+             );
+-            if (!confirmsModelSelection(selected?.selected, model)) {
++            if (!rustCall('im.modelMatches', {
++              actual: selected?.selected, requested: model, allowDefault: true,
++            })) {
+               const error = new Error('Harness did not confirm the selected model');
+               error.code = 'model-selection-mismatch';
+               throw error;
+--- a/src/channels/shared/model-command.mjs
++++ b/src/channels/shared/model-command.mjs
+@@ -1,14 +1,10 @@
++import { rustCall } from '../../../lib/rust-core.mjs';
+ import { isSessionNotFound } from './session-error.mjs';
+ import { splitWorkspaceCommandMessage } from './workspace-command.mjs';
+ import { t } from './i18n.mjs';
+ import { WORKSPACE_SESSION_STALE } from './workspace-session.mjs';
+ import { withSessionBindingLock } from './session-binding-lock.mjs';
+ 
+-const MODEL_COMMAND = /^\/model(?=$|\s)/i;
+-const MODELS_COMMAND = /^\/models(?=$|\s)/i;
+-const REASONING_COMMAND = /^\/reasoning(?=$|\s)/i;
+-const REASONINGS_COMMAND = /^\/reasonings(?=$|\s)/i;
+-const REASONING_LIST_COMMAND = /^\/reasoninglist(?=$|\s)/i;
+ const MODEL_USAGE = '用法：/model <序号或 provider/model> [推理等级ID]';
+ const MODELS_USAGE = '用法：/models（不带参数）';
+ const REASONING_USAGE = '用法：/reasoning [序号、等级ID或 --default]';
+@@ -131,18 +127,12 @@
+   return `${provider}/${model}`;
+ }
+ 
+-function sameModel(left, right) {
+-  return left?.provider === right?.provider && left?.model === right?.model;
+-}
+-
+-function sameSelection(left, right) {
+-  return sameModel(left, right) && left?.reasoningEffort === right?.reasoningEffort;
++function sameSelection(actual, requested) {
++  return rustCall('im.modelMatches', { actual, requested });
+ }
+ 
+ function confirmsSelection(actual, requested) {
+-  return sameModel(actual, requested)
+-    && (requested.reasoningEffort === undefined
+-      || actual?.reasoningEffort === requested.reasoningEffort);
++  return rustCall('im.modelMatches', { actual, requested, allowDefault: true });
+ }
+ 
+ function selectionText(selection) {
+@@ -175,44 +165,10 @@
+   if (currentSessionId !== expectedSessionId) throw sessionBindingChanged();
+ }
+ 
+-function matchingModel(catalog, requested) {
+-  for (const group of catalog.groups) {
+-    for (const model of group.models) {
+-      if (modelId(group.id, model.id) === requested) {
+-        return { provider: group.id, model: model.id };
+-      }
+-    }
+-  }
+-  return null;
+-}
+-
+-function modelAt(catalog, requestedIndex) {
+-  let index = 0;
+-  for (const group of catalog.groups) {
+-    for (const model of group.models) {
+-      index += 1;
+-      if (index === requestedIndex) {
+-        return { provider: group.id, model: model.id };
+-      }
+-    }
+-  }
+-  return null;
+-}
+-
+-function positiveNumberRequest(requested) {
+-  if (!/^\d+$/u.test(requested)) return null;
+-  const index = Number(requested);
+-  return { index: Number.isSafeInteger(index) && index > 0 ? index : null };
+-}
+-
+ function modelForSelection(catalog, selection) {
+   if (!selection) return null;
+   const group = catalog.groups.find(({ id }) => id === selection.provider);
+   return group?.models.find(({ id }) => id === selection.model) ?? null;
+-}
+-
+-function reasoningEffortAt(model, requestedIndex) {
+-  return model?.reasoning?.efforts?.[requestedIndex - 1] ?? null;
+ }
+ 
+ function reasoningEffortById(model, requestedId) {
+@@ -498,250 +454,137 @@
+   return current;
+ }
+ 
+-function isModelsCommand(command) {
+-  return MODELS_COMMAND.test(command);
+-}
+-
+-function isReasoningListCommand(command) {
+-  return REASONING_LIST_COMMAND.test(command) || REASONINGS_COMMAND.test(command);
+-}
+-
+-function isReasoningCommand(command) {
+-  return REASONING_COMMAND.test(command);
++function planFor(text, options) {
++  if (typeof text !== 'string' || !text.trimStart().startsWith('/')) return null;
++  return rustCall('im.modelCommand', {
++    text: text.trim().toWellFormed(), images: Boolean(options?.hasImages),
++    pending: Boolean(options?.pendingInteraction),
++  });
+ }
+ 
+ export function isModelCommand(text) {
+   if (typeof text !== 'string') return false;
+-  const command = text.trim();
+-  return MODELS_COMMAND.test(command)
+-    || MODEL_COMMAND.test(command)
+-    || REASONING_LIST_COMMAND.test(command)
+-    || REASONINGS_COMMAND.test(command)
+-    || REASONING_COMMAND.test(command);
+-}
+-
+-export async function runModelCommand(text, harness, state, key, options = {}) {
+-  if (!isModelCommand(text)) return null;
+-  const command = text.trim();
+-  if (options.hasImages) {
+-    return commandResult(t('模型和推理等级命令仅支持纯文字，请移除图片后重试。'));
+-  }
+-  const requestOptions = rpcOptions(options.signal);
+-
+-  if (isModelsCommand(command)) {
+-    if (!/^\/models[ \t]*$/iu.test(command)) return commandResult(t(MODELS_USAGE));
+-    try {
+-      const bound = await boundSession(harness, state, key, requestOptions);
+-      const catalog = bound
+-        ? await sessionCatalog(bound.session, requestOptions)
+-        : await listCatalog(harness, requestOptions);
+-      return commandResult(formatCatalog(catalog));
+-    } catch (error) {
+-      return commandResult(modelErrorMessage(error, 'list'));
+-    }
+-  }
+-
+-  if (isReasoningListCommand(command)) {
+-    if (!/^\/(?:reasoninglist|reasonings)[ \t]*$/iu.test(command)) {
+-      return commandResult(t(REASONING_LIST_USAGE));
+-    }
+-    try {
+-      const bound = await boundSession(harness, state, key, requestOptions);
+-      if (!bound) return commandResult(noReasoningSessionMessage());
+-      return commandResult(formatReasoningCatalog(
+-        await sessionCatalog(bound.session, requestOptions),
+-      ));
+-    } catch (error) {
+-      return commandResult(modelErrorMessage(error, 'reasoning-list'));
+-    }
+-  }
+-
+-  if (isReasoningCommand(command)) {
+-    const match = /^\/reasoning(?:[ \t]+([^\s]+))?[ \t]*$/iu.exec(command);
+-    if (!match) return commandResult(t(REASONING_USAGE));
+-    const requested = match[1];
+-    if (!requested) {
+-      try {
+-        const bound = await boundSession(harness, state, key, requestOptions);
+-        if (!bound) return commandResult(noReasoningSessionMessage());
+-        return commandResult(currentReasoningMessage(
+-          await sessionCatalog(bound.session, requestOptions),
+-        ));
+-      } catch (error) {
+-        return commandResult(modelErrorMessage(error, 'reasoning-list'));
+-      }
+-    }
+-    if (options.pendingInteraction) {
+-      return commandResult([
+-        t('当前任务正在等待你的回答或审批。'),
+-        '',
+-        t('请先处理当前请求，或者发送 /stop 停止任务。'),
+-      ].join('\n'));
+-    }
+-    try {
+-      return await withSessionBindingLock(state, key, async () => {
+-        const bound = await boundSession(harness, state, key, requestOptions);
+-        if (!bound) return commandResult(noReasoningSessionMessage());
+-        if (await sessionIsBusy(bound.session, options.control, requestOptions)) {
+-          return commandResult(t('当前任务正在运行，请等待完成或先发送 /stop。'));
+-        }
+-        const catalog = await sessionCatalog(bound.session, requestOptions);
+-        const current = catalog.current;
+-        const model = modelForSelection(catalog, current);
+-
+-        let effort;
+-        if (requested.toLowerCase() === '--default') {
+-          effort = undefined;
+-        } else {
+-          if (!model?.reasoning) {
+-            return commandResult(unsupportedReasoningMessage(current, requested, model));
+-          }
+-          effort = reasoningEffortById(model, requested);
+-          if (!effort) {
+-            const numberRequest = positiveNumberRequest(requested);
+-            if (numberRequest?.index === null) {
+-              return commandResult(invalidReasoningNumberMessage(requested));
+-            }
+-            if (!numberRequest) {
+-              return commandResult(unsupportedReasoningMessage(current, requested, model));
+-            }
+-            effort = reasoningEffortAt(model, numberRequest.index);
+-            if (!effort) return commandResult(invalidReasoningNumberMessage(requested));
+-          }
+-          effort = effort.id;
+-        }
+-
+-        const selection = {
+-          provider: current.provider,
+-          model: current.model,
+-          ...(effort === undefined ? {} : { reasoningEffort: effort }),
+-        };
+-        const applied = await selectAndVerifyModel(bound.session, selection, requestOptions);
+-        assertSessionBinding(state, key, bound.sessionId);
+-        return commandResult(t(`推理等级已切换为：
+-{effort}
+-
+-当前模型：{model}
+-后续消息将使用该推理等级。`, {
+-          model: modelId(applied.provider, applied.model),
+-          effort: reasoningEffortText(
+-            model,
+-            effectiveReasoningEffort(applied, model),
+-          ),
+-        }));
+-      });
+-    } catch (error) {
+-      return commandResult(modelErrorMessage(error, 'reasoning-select'));
+-    }
+-  }
+-
+-  const match = /^\/model(?:[ \t]+([^\s]+)(?:[ \t]+([^\s]+))?)?[ \t]*$/iu.exec(command);
+-  if (!match) return commandResult(t(MODEL_USAGE));
+-  const requested = match[1];
+-  const requestedEffort = match[2];
+-  if (!requested) {
+-    try {
+-      const bound = await boundSession(harness, state, key, requestOptions);
+-      if (!bound) return commandResult(noSessionMessage());
+-      const catalog = await sessionCatalog(bound.session, requestOptions);
+-      return commandResult(currentModelMessage(catalog));
+-    } catch (error) {
+-      return commandResult(modelErrorMessage(error, 'select'));
+-    }
+-  }
+-  const numberRequest = positiveNumberRequest(requested);
+-  if (numberRequest?.index === null) {
+-    return commandResult(invalidModelNumberMessage(requested));
+-  }
+-  if (!numberRequest
+-    && (!requested.includes('/') || requested.startsWith('/') || requested.endsWith('/'))) {
+-    return commandResult(t(MODEL_USAGE));
+-  }
+-  if (options.pendingInteraction) {
+-    return commandResult([
++  // Only classify the command prefix for permission checks.
++  return planFor(text.trimStart().slice(0, 17)) !== null;
++}
++
++function refusal(reason, plan, selection, model) {
++  switch (reason) {
++    case 'images': return t('模型和推理等级命令仅支持纯文字，请移除图片后重试。');
++    case 'modelsUsage': return t(MODELS_USAGE);
++    case 'reasoningUsage': return t(REASONING_USAGE);
++    case 'reasoningsUsage': return t(REASONING_LIST_USAGE);
++    case 'pending': return [
+       t('当前任务正在等待你的回答或审批。'),
+       '',
+       t('请先处理当前请求，或者发送 /stop 停止任务。'),
+-    ].join('\n'));
+-  }
+-
+-  try {
+-    return await withSessionBindingLock(state, key, async () => {
+-      const bound = await boundSession(harness, state, key, requestOptions);
+-      if (bound && await sessionIsBusy(bound.session, options.control, requestOptions)) {
+-        return commandResult(t('当前任务正在运行，请等待完成或先发送 /stop。'));
++    ].join('\n');
++    case 'busy': return t('当前任务正在运行，请等待完成或先发送 /stop。');
++    case 'noSession': return noSessionMessage();
++    case 'noReasoningSession': return noReasoningSessionMessage();
++    case 'effortIndex': return invalidReasoningNumberMessage(plan.requested);
++    case 'modelIndex': return invalidModelNumberMessage(plan.requested);
++    case 'unsupported': return unsupportedReasoningMessage(selection, plan.effort ?? plan.requested, model);
++    case 'missing': return [
++      t('没有找到模型：{model}', { model: safeDisplayText(plan.requested) }),
++      '',
++      t('请发送 /models 查看可用模型。'),
++    ].join('\n');
++    default: return t(MODEL_USAGE);
++  }
++}
++
++export async function runModelCommand(text, harness, state, key, options = {}) {
++  const plan = planFor(text, options);
++  if (!plan) return null;
++  if (plan.error) return commandResult(refusal(plan.error, plan));
++  const requestOptions = rpcOptions(options.signal);
++
++  async function execute() {
++    const bound = await boundSession(harness, state, key, requestOptions);
++    const busy = plan.write && bound
++      ? await sessionIsBusy(bound.session, options.control, requestOptions)
++      : false;
++    const route = rustCall('im.modelRoute', { plan, bound: Boolean(bound), busy });
++    if (!['bound', 'create', 'catalog'].includes(route)) return commandResult(refusal(route, plan));
++    const catalog = route === 'bound'
++      ? await sessionCatalog(bound.session, requestOptions)
++      : await listCatalog(harness, requestOptions);
++    if (!plan.write) {
++      const render = {
++        models: formatCatalog, model: currentModelMessage,
++        reasonings: formatReasoningCatalog, reasoning: currentReasoningMessage,
++      };
++      return commandResult(render[plan.kind](catalog));
++    }
++    const { selection, error } = rustCall('im.modelTarget', {
++      plan, current: catalog.current,
++      choices: catalog.groups.flatMap(group => group.models.map(model => ({
++        provider: group.id, model: model.id, efforts: model.reasoning?.efforts.map(item => item.id),
++      }))),
++    });
++    const targetModel = modelForSelection(catalog, selection);
++    if (error || !selection) return commandResult(refusal(error, plan,
++      plan.kind === 'reasoning' ? catalog.current : selection, targetModel));
++    let applied;
++    if (route === 'bound') {
++      applied = await selectAndVerifyModel(bound.session, selection, requestOptions);
++      assertSessionBinding(state, key, bound.sessionId);
++    } else {
++      if (typeof harness?.createSession !== 'function'
++        || typeof harness?.workspaceSession !== 'function'
++        || typeof state?.sessionFor !== 'function'
++        || typeof state?.setSession !== 'function') {
++        throw new TypeError('Harness cannot create a conversation session');
+       }
+-
+-      const catalog = bound
+-        ? await sessionCatalog(bound.session, requestOptions)
+-        : await listCatalog(harness, requestOptions);
+-      const selection = numberRequest
+-        ? modelAt(catalog, numberRequest.index)
+-        : matchingModel(catalog, requested);
+-      if (!selection) {
+-        if (numberRequest) return commandResult(invalidModelNumberMessage(requested));
+-        return commandResult([
+-          t('没有找到模型：{model}', { model: safeDisplayText(requested) }),
+-          '',
+-          t('请发送 /models 查看可用模型。'),
+-        ].join('\n'));
++      // An explicit choice must remain usable even when the saved bot model expires.
++      const sessionId = await harness.createSession({
++        ...requestOptions, inheritBotModel: false, conversationKey: key,
++      });
++      if (typeof sessionId !== 'string' || !sessionId) {
++        throw new TypeError('Harness returned an invalid session id');
+       }
+-      const targetModel = modelForSelection(catalog, selection);
+-      if (requestedEffort !== undefined) {
+-        const effort = reasoningEffortById(targetModel, requestedEffort);
+-        if (!effort) {
+-          return commandResult(unsupportedReasoningMessage(
+-            selection,
+-            requestedEffort,
+-            targetModel,
+-          ));
+-        }
+-        selection.reasoningEffort = effort.id;
++      const session = harness.workspaceSession(sessionId, key);
++      applied = await selectAndVerifyModel(session, selection, requestOptions);
++      const currentSessionId = state.sessionFor(key);
++      if (typeof currentSessionId === 'string' && currentSessionId) {
++        throw sessionBindingChanged();
+       }
+-
+-      let applied;
+-      if (bound) {
+-        applied = await selectAndVerifyModel(bound.session, selection, requestOptions);
+-        assertSessionBinding(state, key, bound.sessionId);
+-      } else {
+-        if (typeof harness?.createSession !== 'function'
+-          || typeof harness?.workspaceSession !== 'function'
+-          || typeof state?.sessionFor !== 'function'
+-          || typeof state?.setSession !== 'function') {
+-          throw new TypeError('Harness cannot create a conversation session');
+-        }
+-        // An explicit choice must remain usable even when the saved bot model expires.
+-        const sessionId = await harness.createSession({
+-          ...requestOptions, inheritBotModel: false, conversationKey: key,
+-        });
+-        if (typeof sessionId !== 'string' || !sessionId) {
+-          throw new TypeError('Harness returned an invalid session id');
+-        }
+-        const session = harness.workspaceSession(sessionId, key);
+-        applied = await selectAndVerifyModel(session, selection, requestOptions);
+-        const currentSessionId = state.sessionFor(key);
+-        if (typeof currentSessionId === 'string' && currentSessionId) {
+-          throw sessionBindingChanged();
+-        }
+-        if (await state.setSession(key, sessionId) === false) {
+-          const stale = new Error('Workspace changed while binding the new session');
+-          stale.code = WORKSPACE_SESSION_STALE;
+-          throw stale;
+-        }
++      if (await state.setSession(key, sessionId) === false) {
++        const stale = new Error('Workspace changed while binding the new session');
++        stale.code = WORKSPACE_SESSION_STALE;
++        throw stale;
+       }
+-      return commandResult(t(`模型已切换为：
+-{model}
+-推理等级：{effort}
+-
+-后续消息将使用该模型和推理等级。`, {
++    }
++    if (plan.kind === 'reasoning') {
++      return commandResult(t(`推理等级已切换为：
++{effort}
++
++当前模型：{model}
++后续消息将使用该推理等级。`, {
+         model: modelId(applied.provider, applied.model),
+         effort: reasoningEffortText(
+           targetModel,
+           effectiveReasoningEffort(applied, targetModel),
+         ),
+       }));
+-    });
++    }
++    return commandResult(t(`模型已切换为：
++{model}
++推理等级：{effort}
++
++后续消息将使用该模型和推理等级。`, {
++      model: modelId(applied.provider, applied.model),
++      effort: reasoningEffortText(
++        targetModel,
++        effectiveReasoningEffort(applied, targetModel),
++      ),
++    }));
++  }
++
++  try {
++    return plan.write ? await withSessionBindingLock(state, key, execute) : await execute();
+   } catch (error) {
+-    return commandResult(modelErrorMessage(error, 'select'));
+-  }
+-}
++    return commandResult(modelErrorMessage(error, plan.operation));
++  }
++}

@@ -241,7 +241,14 @@ pub(super) fn recover(a: &V) -> bool {
 }
 
 pub(super) fn handoff(a: &V) -> bool {
-    let (r, t) = (&a["route"], &a["ticket"]);
+    let r = &a["route"];
+    let t = match a.get("tickets") {
+        None => &a["ticket"],
+        Some(values) => match rows(values) {
+            [ticket] => ticket,
+            _ => return false,
+        },
+    };
     let requester = &t["requester"];
     let panel = panel(&r["sessionId"]);
     if a["mode"] == "prepare"

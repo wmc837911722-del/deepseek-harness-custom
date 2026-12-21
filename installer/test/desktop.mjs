@@ -31,7 +31,7 @@ try {
   for(const name of ['cordis.yml','cordis.patch.yml']) writeFileSync(join(profile,name),'[]\n')
   const adapter={home,bundle,platform:process.platform,arch:process.arch,version:run('--version'),busy:()=>false,
     install: paths=>run('plugin','--profile','desktop','add','--ignore-scripts',...paths)}
-  const changeCount = win ? 5 : 6
+  const changeCount = win ? 6 : 7
   assert.equal(manage('status',adapter).changes.length,changeCount)
   assert.equal(manage('install',adapter).phase,'committed')
   assert.equal(manage('install',adapter).phase,'unchanged')
@@ -50,5 +50,26 @@ try {
   rmSync(join(profile,'package.json'))
   assert.equal((await launch('rollback',()=>false)).phase,'restored')
   assert.deepEqual(JSON.parse(readFileSync(join(profile,'package.json'))),before)
+  // An optional previous bundle exercises an upgrade, including adding CodingNS
+  // in this same isolated profile. The Mac sidebar should stay untouched.
+  if (process.argv[3]) {
+    const previous = { ...adapter, bundle: resolve(process.argv[3], 'installer') }
+    const {manage: oldManager}=await import(pathToFileURL(join(previous.bundle,'manager.mjs')))
+    const versions=JSON.parse(readFileSync(join(previous.bundle,'manifest.json'))).packages
+    const targets=JSON.parse(readFileSync(join(bundle,'manifest.json'))).packages
+    assert.equal(oldManager('install', previous).phase, 'committed')
+    const plan = manage('status', adapter)
+    const expected=Object.keys(targets).filter(name=>versions[name]?.version!==targets[name].version)
+    assert.deepEqual(plan.changes.toSorted(),expected.toSorted())
+    for(const row of plan.rows) assert.equal(row.state, !versions[row.name]?'install':expected.includes(row.name)?'upgrade':'healthy')
+    assert.equal(plan.blocked.length, 0)
+    assert.equal(manage('install', adapter).phase, 'committed')
+    assert.equal(manage('install', adapter).phase, 'unchanged')
+    assert.equal(manage('status', adapter).changes.length, 0)
+    assert.equal(manage('rollback', adapter).phase, 'restored')
+    const restored = oldManager('status', previous)
+    assert.equal(restored.rows.filter(row => row.state === 'healthy').length, Object.keys(versions).length)
+    console.log('previous bundle upgrade, duplicate install and rollback passed')
+  }
   console.log(process.platform,adapter.version,changeCount,'plugins: fresh registration, duplicate install, health and rollback passed')
 } finally { rmSync(home,{recursive:true,force:true}) }

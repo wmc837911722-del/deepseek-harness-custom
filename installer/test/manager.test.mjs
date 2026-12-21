@@ -16,7 +16,7 @@ function fixture(t,platform='win32') {
   mkdirSync(bundle)
   mkdirSync(profile,{recursive:true})
   const packages = {}
-  const names = [bots,'@xmanrui/dsh-im','dsh-plugin-git-env','dsh-plugin-codex-cli','dsh-plugin-agent-workbench']
+  const names = [bots,'@xmanrui/dsh-im','dsh-plugin-git-env','dsh-plugin-codex-cli','dsh-plugin-agent-workbench','@jingyi0605/codingns4dsh']
   if(platform==='darwin') names.push('dsh-plugin-macos-sidebar-rail')
   const file=join(profile,'package.json')
   const before=JSON.stringify({dependencies:{other:'^1'},dsh:{profile:{bundles:['other']}}})
@@ -55,7 +55,7 @@ for(const platform of ['darwin','win32']){
     add(bots,'1.0.21')
     assert.equal(manage('install',host).phase,'committed')
     assert.equal(manage('install',host).phase,'unchanged')
-    assert.equal(manage('status',host).rows.length,platform==='win32'?5:6)
+    assert.equal(manage('status',host).rows.length,platform==='win32'?6:7)
     assert.equal(manage('rollback',host).phase,'restored')
     assert.equal(json(path(bots)).version,'1.0.21')
     assert.equal(json(path('other')).version,'1.0.0')

@@ -12,6 +12,10 @@ var invalid = errors.New("invalid workbench terminal frame")
 // Bound allocations before reading any payload.
 func frames(in io.Reader, out io.Writer, resize func(uint16, uint16) error) error {
 	var header [5]byte
+	// After decoding, the header itself fits a key or a resize. Grow only
+	// this session's scratch space and never retain a large paste.
+	const maxRetained = 4 << 10
+	scratch := header[:]
 	for {
 		if _, err := io.ReadFull(in, header[:]); err != nil {
 			return err
@@ -22,7 +26,15 @@ func frames(in io.Reader, out io.Writer, resize func(uint16, uint16) error) erro
 			if size > 1<<20 {
 				return invalid
 			}
-			payload := make([]byte, size)
+			payload := scratch
+			if size > uint32(len(payload)) {
+				growth := min(maxRetained, 2*uint32(len(scratch)))
+				payload = make([]byte, max(size, growth))
+				if size <= maxRetained {
+					scratch = payload
+				}
+			}
+			payload = payload[:size]
 			if _, err := io.ReadFull(in, payload); err != nil {
 				return io.ErrUnexpectedEOF
 			}
@@ -33,8 +45,8 @@ func frames(in io.Reader, out io.Writer, resize func(uint16, uint16) error) erro
 			if size != 4 {
 				return invalid
 			}
-			var b [4]byte
-			if _, err := io.ReadFull(in, b[:]); err != nil {
+			b := header[:4]
+			if _, err := io.ReadFull(in, b); err != nil {
 				return io.ErrUnexpectedEOF
 			}
 			cols, rows := binary.BigEndian.Uint16(b[:2]), binary.BigEndian.Uint16(b[2:])

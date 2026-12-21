@@ -16,8 +16,8 @@ def build_desktop(args):
         if args.verified:
             packages = from_report(args.verified)
         else:
-            if not args.bots or not args.im:
-                raise ValueError("Supply --verified FOLDER or --bots TGZ --im TGZ")
+            if not args.bots or not args.im or not args.codingns:
+                raise ValueError("Supply --verified FOLDER or --bots TGZ --im TGZ --codingns TGZ")
             packages = build(args, Path(work))
         archives = [package(packages, out, system) for system in ("darwin", "win32")]
         (out / "desktop-sha256.txt").write_text("".join(
@@ -81,6 +81,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--bots", type=Path)
     parser.add_argument("--im", type=Path)
+    parser.add_argument("--codingns", type=Path)
     parser.add_argument("--verified", type=Path)
     parser.add_argument("--system")
     parser.add_argument("--executable", type=Path)

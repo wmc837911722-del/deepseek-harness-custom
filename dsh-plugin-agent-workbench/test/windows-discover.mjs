@@ -179,3 +179,23 @@ test('Windows setup, host and ACP agree on home, including a custom installation
     assert.throws(()=>windowsHome(bad,home))
   }
 })
+
+test('Windows npm discovery projects only the requested bin and rechecks each scan', async () => {
+  const { npmCandidate } = await import('../terminal/windows-npm.mjs')
+  const { binaries, files, scan } = setup()
+  const manifest = join(npm, '@openai/codex/package.json')
+  const script = join(npm, '@openai/codex/bin/codex.js')
+  const runtime = 'C:\\Program Files\\nodejs\\node.exe'
+  binaries.add(runtime)
+  files.set(script, 'script')
+  const data = { name: '@openai/codex', bin: { codex: './bin/codex.js', other: 'x'.repeat(128 * 1024) }, readme: 'a'.repeat(128 * 1024) }
+  assert.deepEqual(npmCandidate(data, 'codex'), { name: data.name, bin: { codex: './bin/codex.js' } })
+  files.set(manifest, JSON.stringify(data))
+  assert.deepEqual(scan().codex.args, [script])
+  for (const bin of [null, {}, { other: 'bin/codex.js' }, { codex: '../bin/codex.js' }, { codex: ['bin/codex.js'] }]) {
+    files.set(manifest, JSON.stringify({ name: data.name, bin }))
+    assert.equal(scan().codex.command, '')
+  }
+  files.set(manifest, JSON.stringify({ name: data.name, bin: 'bin/codex.js' }))
+  assert.deepEqual(scan().codex.args, [script])
+})

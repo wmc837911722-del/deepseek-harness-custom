@@ -1,4 +1,4 @@
-import { toolDescriptor } from './tool-directory.mjs'
+import { directoryEntries, toolDescriptor } from './tool-directory.mjs'
 import { turnTimer } from './timing.mjs'
 import { retryLogFilter, watchCliBackoff } from './cli-backoff.mjs'
 import { codex, policy, failure, fromFailure } from './core.mjs'
@@ -103,7 +103,7 @@ export function startCli(executable, args, cwd, env, signal, { reapGroupOnClose 
 export async function loadRawCatalog(configuredExecutable, signal) {
   signal?.throwIfAborted()
   const executable = await cliPath(configuredExecutable)
-  const { child, kill, closed } = startCli(executable, ['debug', 'models', '-c', 'model_provider="openai"'], tmpdir(), cliEnvironment(), signal,
+  const { child, kill, closed } = startCli(executable, policy.catalog.raw, tmpdir(), cliEnvironment(), signal,
     { reapGroupOnClose: true })
   const chunks = []
   let length = 0, tooLarge = false, timedOut = false, drain
@@ -124,12 +124,7 @@ export async function loadRawCatalog(configuredExecutable, signal) {
   try {
     const code = await closed
     signal?.throwIfAborted()
-    if (timedOut) throw failure('TIMEOUT', 'Timed out reading the Codex CLI model catalog.')
-    if (tooLarge) throw failure('INVALID_CATALOG', 'Codex CLI model catalog exceeds 16 MiB.')
-    if (code !== 0) {
-      const status = Number.isSafeInteger(code) ? ` (exit ${code})` : ''
-      throw failure('INVALID_CATALOG', `Could not read the Codex CLI model catalog${status}.`)
-    }
+    codex('model', { op: 'catalogExit', code, timedOut, oversized: tooLarge })
   } catch (error) {
     if (error.code === 'ENOENT' && error.path === executable) {
       throw failure('INVALID_CONFIG', 'Codex CLI executable was not found. Install the CLI or set executable to its absolute path.')
@@ -182,13 +177,19 @@ function projectConversation({ system, messages, tools }, config) {
     definitions.push(snapshot)
     return toolDescriptor(item,snapshot.length)
   })
-  const projection = codex('project', {
+  const { catalog, ...projection } = codex('project', {
     system, messages, descriptors, handles, modalities: config.inputModalities,
     skills: config.botSkillNames && [...config.botSkillNames],
   })
   // Keep the exact original schemas for a possible lookup, even when the
   // host edits a live tool catalog while the CLI is answering.
-  projection.input.tools = projection.full ? projection.full.map(i=>JSON.parse(definitions[i])) : definitions.map(s=>JSON.parse(s))
+  projection.names = descriptors?.map(d => d[0]) ?? []
+  if (catalog) {
+    const toolDirectory = directoryEntries(descriptors, catalog)
+    projection.input = { toolDirectory, ...projection.input }
+    projection.deferred = toolDirectory.map(t => t.name)
+  }
+  projection.input.tools = catalog ? catalog.full.map(i => JSON.parse(definitions[i])) : definitions.map(s => JSON.parse(s))
   projection.tools = definitions
   return projection
 }
@@ -372,7 +373,10 @@ export async function* streamCodex(options, config = {}) {
   let cleanup
   try {
     const model = await selectModel(options.model, config, signal)
-    const effort = codex('model', { op: 'effort', row: model, requested: options.reasoningEffort, fast: config.fast }) ?? undefined
+    const { effort, serviceTier } = codex('model', {
+      op: 'invocation', row: model, requested: options.reasoningEffort ?? undefined,
+      pickerDefault: config.pickerDefault, fast: config.fast,
+    })
     const { instructions, input, mode, images, names, deferred, tools } = projectConversation(options, config)
     const imageFiles = await stageImages(images, config.readImage, cwd, signal)
     const instructionFile = join(cwd, 'instructions.md')
@@ -406,7 +410,7 @@ export async function* streamCodex(options, config = {}) {
           const input = [{ type: 'text', text: prompt }]
           if (!retryPrevious) input.push(...imageFiles.map(path => ({ type: 'localImage', path })))
           reply = await sampleNative(config.native, { input, imageRoot: cwd, model: model.slug, effort,
-            serviceTier: config.fast ? fastServiceTier : 'default', signal }, usages, timing)
+            serviceTier, signal }, usages, timing)
         } else {
           const answerFile = join(cwd, 'answer-' + usages.length + '.json')
           const cliArgs = [...args, '--json', '--output-schema', schemaFile, '--output-last-message', answerFile, '-']
@@ -416,16 +420,19 @@ export async function* streamCodex(options, config = {}) {
         signal?.throwIfAborted()
         result = codex('reply', { op: 'inspect', reply, names, stops: options.stop, deferred: mode === 'directory' ? deferred : undefined })
         if (result.error) result.error = fromFailure(result.error)
-        outcome = result.issue ? 'invalid-tool-arguments' : result.error ? 'invalid-response' : 'completed'
+        outcome = result.outcome
         return result
       } catch (error) {
         signal?.throwIfAborted()
-        if (config.native) {
-          if (!codex('reply', { op: 'resume', code: error.code, threadId: error.threadId, turnId: error.turnId, expected: config.native.threadId })) throw error
-          // The native thread has the input and the exact turn is terminal.
-          outcome = 'interrupted'
+        const action = codex('reply', {
+          op: 'sampleFailure', native: !!config.native, billed: usages.length !== priorSamples,
+          code: error.code, threadId: error.threadId, turnId: error.turnId, expected: config.native?.threadId,
+        })
+        if (!action) throw error
+        if (action.accept) {
+          outcome = action.outcome
           await config.native.accept()
-        } else if (usages.length === priorSamples) throw error
+        }
         // Even an unreadable reply can follow a billable completed CLI sample.
         return { error }
       } finally {

@@ -26,22 +26,25 @@ export function connectCodingNs({LocalChoice,ctx,accounts,Menu,subscribe,read,pu
     return !signal||signal===slot.signal||signal.aborted
   }
   function Choice(props){
+    const here=props.useSessionRetainInfo(info=>(info?.retainedBy.mainView??0)>0)
+    return here?<VisibleChoice {...props}/>:null
+  }
+  function VisibleChoice(props){
     return useSyncExternalStore(watch,partner)?<Target {...props}/>:<LocalChoice {...props}/>
   }
 
-  function Target({sessionId,useWorkspaces,useSessionRetainInfo}){
-    const here=useSessionRetainInfo(info=>(info?.retainedBy.mainView??0)>0)
+  function Target({sessionId,useWorkspaces}){
     const workspace=useWorkspaces(s=>s.phase==='ready'?s.items.find(w=>w.sessionIds?.includes(sessionId)):undefined)
     const ref=useRef(null)
     accounts.useAccounts()
     const local=accounts.allowed()
     useLayoutEffect(()=>{
-      if(!here||!local||!ref.current)return
+      if(!local||!ref.current)return
       const slot={target:ref.current,workspace,signal:navigation()}
       publish(sessionId,slot)
       return ()=>{if(read(sessionId)===slot)publish(sessionId,null)}
-    },[here,local,sessionId,workspace?.workspaceId,workspace?.path])
-    return here&&local?<span className="wb-codingns-seat" ref={ref}/>:null
+    },[local,sessionId,workspace?.workspaceId,workspace?.path])
+    return local?<span className="wb-codingns-seat" ref={ref}/>:null
   }
 
   // Keep the marker inside this exact composer. Upstream relies on it to

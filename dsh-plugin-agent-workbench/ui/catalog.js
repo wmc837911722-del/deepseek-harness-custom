@@ -1,16 +1,20 @@
+import policy from './renderer-policy.js'
 import {useSyncExternalStore} from 'react'
 import {accountKey} from './account-store.js'
 
-export const providerId=id=>id==='claude-code'?'claude':id
+const {catalog}=policy
+export const providerId=id=>Object.hasOwn(catalog.aliases,id)?catalog.aliases[id]:id
 const right='conversation.input.right'
-const expiry=5*60*1000
+const expiry=catalog.expiryMs
 
 function unavailable(agent){
-  if(!agent.enabled)return {state:'disabled',detail:'请先在 Codingns4DSH 中启用此助手。'}
-  if(agent.detectionState==='error')return {state:'error',detail:'检测失败，请刷新重试。'}
-  if(['pending','running'].includes(agent.detectionState))return {state:'pending'}
-  if(!agent.installed||agent.runtimeState==='missing')return {state:'missing',detail:'本机未检测到此助手。安装后请刷新列表。'}
-  if(agent.runtimeState==='installed')return {state:'offline',detail:'已安装，尚未连接到本机运行时。'}
+  const detection=catalog.detection.includes(agent.detectionState)?agent.detectionState:''
+  const runtime=catalog.runtime.includes(agent.runtimeState)?agent.runtimeState:''
+  const key=String(+!!agent.enabled)+Number(!!agent.installed)+':'+detection+':'+runtime
+  const state=catalog.states[key]
+  if(!state)return
+  const detail=catalog.details[state]
+  return detail?{state,detail}:{state}
 }
 
 // Use the upstream catalog for membership and the local account store only
@@ -80,14 +84,13 @@ export function withCatalog(base,slots){
             if(!Array.isArray(value))return failed()
             const unique=new Map()
             for(const agent of value){
-              if(!agent?.id||agent.id==='dsh'||!agent.name)continue
+              if(!agent?.id||catalog.exclude.includes(agent.id)||!agent.name)continue
               const id=providerId(agent.id)
               unique.set(id,agent)
             }
             for(const id of proof.keys()){
               const agent=unique.get(id),old=rows.find(a=>providerId(a.id)===id)
-              if(!agent||unavailable(agent)||agent.id!==old?.id||agent.version!==old.version||
-                 agent.command!==old.command||agent.checkedAt!==old.checkedAt)forget(id)
+              if(!agent||unavailable(agent)||!old||catalog.proofFields.some(key=>agent[key]!==old[key]))forget(id)
             }
             rows=[...unique.values()]
             waiting=false
@@ -143,7 +146,7 @@ export function withCatalog(base,slots){
     let state
     try{
       const value=await source.auth(provider.adapterId)
-      state=value===true?'connected':value===false?'signedOut':'unknown'
+      state=typeof value==='boolean'?catalog.auth[value]:catalog.unverified
     }catch{state='error'}
     if(proof.get(id)!==ticket||!base.allowed())return
     const checkedAt=Date.now()

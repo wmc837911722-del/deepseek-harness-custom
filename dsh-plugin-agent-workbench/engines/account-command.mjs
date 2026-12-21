@@ -1,10 +1,11 @@
+import { limits } from './runtime.mjs'
 import { spawn } from 'node:child_process'
 import { isAbsolute } from 'node:path'
 import { windowsLaunch } from '../terminal/windows-bridge.mjs'
 
 // Internal only. Callers supply catalog commands, fixed flags and a private cwd.
 // Both streams are untrusted. Never attach output, arguments or env to errors.
-export async function runAccountCommand({ command, args = [], env }, flags, { cwd, signal, timeout = 5000 } = {}) {
+export async function runAccountCommand({ command, args = [], env }, flags, { cwd, signal, timeout = limits.accountMs } = {}) {
   if (!command || !isAbsolute(command) || !cwd || !isAbsolute(cwd) || !env || signal?.aborted) {
     throw new Error('无法启动账户检测')
   }
@@ -37,7 +38,7 @@ export async function runAccountCommand({ command, args = [], env }, flags, { cw
       // Fall back to closing the job's owning handle if the bridge stalls.
       if (!group) setTimeout(() => {
         if (child.exitCode === null) child.kill('SIGKILL')
-      }, 1000).unref()
+      }, limits.killGraceMs).unref()
       child.stdout.destroy()
       child.stderr.destroy()
     }
@@ -49,7 +50,7 @@ export async function runAccountCommand({ command, args = [], env }, flags, { cw
       child[name].on('error', stop)
       child[name].on('data', chunk => {
         bytes += chunk.length
-        if (bytes > 512 * 1024) return stop()
+        if (bytes > limits.accountBytes) return stop()
         output[name].push(chunk)
       })
     }

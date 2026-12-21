@@ -1,0 +1,205 @@
+--- a/lib/usage.mjs
++++ b/lib/usage.mjs
+@@ -25,11 +25,10 @@
+ 
+ import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+ import { join } from 'node:path';
+-import { costOf } from './prices.mjs';
++import { rustCall } from './rust-core.mjs';
+ 
+ export const KEEP_DAYS = 400;
+ const DAY = 86_400_000;
+-const HOUR = 3_600_000;
+ /** Compact once the file holds this many more rows than the kept window. */
+ const COMPACT_SLACK = 5000;
+ 
+@@ -54,8 +53,8 @@
+ }
+ 
+ /** Prompt size of one call: everything the model read. */
+-export const promptTokens = (u) => int(u?.inputTokens) + int(u?.cacheReadTokens) + int(u?.cacheWriteTokens);
+-const rowTokens = (r) => r.i + r.o + r.cr + r.cw;
++export const promptTokens = u => rustCall('bots.meter.prompt',
++  [int(u?.inputTokens), int(u?.cacheReadTokens), int(u?.cacheWriteTokens)]);
+ 
+ function readJsonl(file) {
+   const out = [];
+@@ -134,38 +133,23 @@
+ 
+ /** The [from, to) window and bucket of a named range, in the viewer's zone (`tz` = minutes east of UTC). */
+ export function rangeOf(range, tz = 0, now = Date.now()) {
+-  const off = tz * 60_000;
+-  const dayStart = Math.floor((now + off) / DAY) * DAY - off;
+-  switch (range) {
+-    case 'today':
+-      return { from: dayStart, to: dayStart + DAY, bucket: HOUR };
+-    case '30d':
+-      return { from: dayStart - 29 * DAY, to: dayStart + DAY, bucket: DAY };
+-    case '90d':
+-      return { from: dayStart - 89 * DAY, to: dayStart + DAY, bucket: DAY };
+-    case 'all':
+-      return { from: 0, to: dayStart + DAY, bucket: DAY };
+-    case '7d':
+-    default:
+-      return { from: dayStart - 6 * DAY, to: dayStart + DAY, bucket: DAY };
+-  }
++  return rustCall('bots.meter.window', { range, tz: Number(tz), now });
+ }
+ 
+-const addCost = (acc, c) => {
+-  if (c) acc[c.currency] = (acc[c.currency] ?? 0) + c.amount;
+-};
+ const blank = () => ({ tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0, cost: {}, unpriced: 0 });
+-function add(acc, r, cost) {
+-  acc.tokens += rowTokens(r);
+-  acc.input += r.i;
+-  acc.output += r.o;
+-  acc.cacheRead += r.cr;
+-  acc.cacheWrite += r.cw;
+-  acc.calls += 1;
+-  if (cost) addCost(acc.cost, cost);
+-  else acc.unpriced += rowTokens(r);
+-  return acc;
++// Read matching ledger records once and resolve each model only once. Task titles,
++// session identifiers and catalog entries for unrelated models stay in the host.
++function account(calls, price, window) {
++  const prices = Object.create(null);
++  const rows = calls.map(r => {
++    if (!Object.hasOwn(prices, r.m)) prices[r.m] = price(r.m);
++    const fields = [r.i, r.o, r.cr, r.cw, r.m, r.k];
++    if (window) fields.push(r.b, r.t, r.p, r.r, r.tk);
++    return fields;
++  });
++  return rustCall(window ? 'bots.meter.bill' : 'bots.meter.ticket', { rows, prices, ...window });
+ }
++
+ const round = (cost) => Object.fromEntries(Object.entries(cost).map(([k, v]) => [k, Number(v.toFixed(6))]));
+ 
+ /**
+@@ -180,48 +164,26 @@
+   const now = opts.now ?? Date.now();
+   const bot = opts.bot || '';
+   const { from, to, bucket: named } = rangeOf(opts.range ?? '7d', opts.tz ?? 0, now);
+-  // 'all' starts at the first row and turns weekly past half a year.
+-  const earliest = from === 0 ? data.calls.reduce((m, r) => ((!bot || r.b === bot) && r.t < m ? r.t : m), to - named) : from;
+-  const bucket = from === 0 && to - earliest > 180 * DAY ? 7 * DAY : named;
+-  /** Buckets are aligned to the end of the range, which is the viewer's midnight. */
+-  const keyOf = (t) => to - Math.ceil((to - t) / bucket) * bucket;
+-  const priceCache = new Map();
+-  const price = (m) => {
+-    if (!priceCache.has(m)) priceCache.set(m, opts.price(m));
+-    return priceCache.get(m);
+-  };
+-  const inBot = (r) => !bot || r.b === bot;
+-  const calls = data.calls.filter((r) => inBot(r));
++  const inBot = r => !bot || r.b === bot;
+   const span = to - from;
+-  const totals = blank();
+-  const prev = blank();
+-  const byBot = new Map();
+-  const byModel = new Map();
+-  const byKind = new Map();
+-  const byTask = new Map();
+-  const byTicket = new Map();
+-  const series = new Map();
+-  for (const r of calls) {
+-    if (r.t >= from - span && r.t < from) add(prev, r, costOf(price(r.m), r));
+-    if (r.t < from || r.t >= to) continue;
+-    const cost = costOf(price(r.m), r);
+-    add(totals, r, cost);
+-    add(byBot.get(r.b) ?? byBot.set(r.b, blank()).get(r.b), r, cost);
+-    const mk = `${r.p}\n${r.m}`;
+-    add(byModel.get(mk) ?? byModel.set(mk, { ...blank(), provider: r.p, model: r.m }).get(mk), r, cost);
+-    add(byKind.get(r.r) ?? byKind.set(r.r, blank()).get(r.r), r, cost);
+-    if (r.k) add(byTask.get(r.k) ?? byTask.set(r.k, blank()).get(r.k), r, cost);
+-    if (r.tk) add(byTicket.get(r.tk) ?? byTicket.set(r.tk, { ...blank(), bot: r.b }).get(r.tk), r, cost);
+-    const b = keyOf(r.t);
+-    const s = series.get(b) ?? series.set(b, { t: b, tokens: 0, byBot: {}, cost: {} }).get(b);
+-    s.tokens += rowTokens(r);
+-    s.byBot[r.b] = (s.byBot[r.b] ?? 0) + rowTokens(r);
+-    addCost(s.cost, cost);
+-  }
+-  const start = keyOf(Math.max(from, earliest));
++  const calls = data.calls.filter(r => inBot(r) && r.t >= from - span && r.t < to);
++  const prices = new Map();
++  const price = model => {
++    if (!prices.has(model)) prices.set(model, opts.price(model));
++    return prices.get(model);
++  };
++  const bill = account(calls, price, { from, to, bucket: named });
++  const { start, bucket } = bill;
++  const totals = { ...blank(), ...bill.total };
++  const prev = { ...blank(), ...bill.prev };
++  const byBot = Object.entries(bill.bot);
++  const byModel = Object.values(bill.model);
++  const byTicket = Object.entries(bill.ticket);
++  const byKind = Object.entries(bill.kind);
++  const byTask = new Map(Object.entries(bill.run));
+   const points = [];
+   for (let b = start; b < to; b += bucket) {
+-    const s = series.get(b);
++    const s = bill.series[b];
+     points.push(s ? { ...s, cost: round(s.cost) } : { t: b, tokens: 0, byBot: {}, cost: {} });
+   }
+   const tasks = data.tasks.filter((t) => inBot(t) && (t.end ?? t.start) >= from && (t.end ?? t.start) < to);
+@@ -247,22 +209,20 @@
+   };
+   const finished = tasks.map(taskView);
+   const live = running.map(taskView);
+-  const taskCount = new Map();
+-  for (const t of tasks) taskCount.set(t.b, (taskCount.get(t.b) ?? 0) + 1);
+-  const sched = new Map();
+-  for (const t of finished.filter((x) => x.sched)) {
+-    const s = sched.get(t.sched) ?? sched.set(t.sched, { id: t.sched, title: opts.schedules?.get(t.sched) ?? t.title, bot: t.bot, runs: 0, tokens: 0, cost: {} }).get(t.sched);
+-    s.runs += 1;
+-    s.tokens += t.tokens;
+-    for (const [c, v] of Object.entries(t.cost)) s.cost[c] = (s.cost[c] ?? 0) + v;
+-  }
+-  const runsOf = new Map();
+-  for (const t of [...tasks, ...running]) if (t.t) runsOf.set(t.t, (runsOf.get(t.t) ?? 0) + 1);
++  const summary = rustCall('bots.meter.summary', {
++    tasks: finished.map(t => [t.bot, t.ticket, t.sched, t.tokens, t.cost]),
++    live: live.map(t => t.ticket), totals,
++  });
++  const taskCount = new Map(Object.entries(summary.tasks));
++  const runsOf = new Map(Object.entries(summary.runs));
++  const sched = Object.values(summary.schedules).map(({ first, ...s }) => ({
++    ...s, title: opts.schedules?.get(s.id) ?? finished[first].title,
++  }));
+   const fin = (o) => ({ ...o, cost: round(o.cost) });
+   const sortTokens = (a, b) => b.tokens - a.tokens;
+   return {
+     range: { name: opts.range ?? '7d', from: start, to, bucket },
+-    totals: { ...fin(totals), tasks: tasks.length, cacheRate: totals.input + totals.cacheRead > 0 ? totals.cacheRead / (totals.input + totals.cacheRead + totals.cacheWrite) : 0 },
++    totals: { ...fin(totals), tasks: tasks.length, cacheRate: summary.rate },
+     prev: { ...fin(prev), tasks: data.tasks.filter((t) => inBot(t) && (t.end ?? t.start) >= from - span && (t.end ?? t.start) < from).length },
+     series: points,
+     bots: [...byBot].map(([id, v]) => ({ bot: id, ...fin(v), tasks: taskCount.get(id) ?? 0 })).sort(sortTokens),
+@@ -288,13 +248,9 @@
+  */
+ export function ticketUsage(data, ticketId, price) {
+   const calls = data.calls.filter((r) => r.tk === ticketId);
+-  const total = blank();
+-  const byRun = new Map();
+-  for (const r of calls) {
+-    const cost = costOf(price(r.m), r);
+-    add(total, r, cost);
+-    if (r.k) add(byRun.get(r.k) ?? byRun.set(r.k, blank()).get(r.k), r, cost);
+-  }
++  const bill = account(calls, price);
++  const total = { ...blank(), ...bill.total };
++  const byRun = new Map(Object.entries(bill.run));
+   const runs = [...data.tasks.filter((t) => t.t === ticketId), ...(data.running ?? []).filter((t) => t.t === ticketId)]
+     .sort((a, b) => a.start - b.start)
+     .map((t) => {
+@@ -307,7 +263,7 @@
+ /** Today's tokens per bot, for the roster. */
+ export function todayByBot(calls, tz = 0, now = Date.now()) {
+   const { from, to } = rangeOf('today', tz, now);
+-  const out = {};
+-  for (const r of calls) if (r.t >= from && r.t < to) out[r.b] = (out[r.b] ?? 0) + rowTokens(r);
+-  return out;
++  const rows = [];
++  for (const r of calls) if (r.t >= from && r.t < to) rows.push([r.i, r.o, r.cr, r.cw, r.b]);
++  return rows.length ? rustCall('bots.meter.today', rows) : {};
+ }

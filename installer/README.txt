@@ -1,5 +1,6 @@
 DeepSeek Harness 定制插件  |  Mac 与 Windows
 
+两个平台均包含 Bots、IM、Codex CLI、Git 环境、工作台和 CodingNS。Mac 另含侧栏。
 先安装官方 DeepSeek Harness Desktop 0.3.0-rc.4。至少启动一次完成初始化。
 等待手头任务结束，从菜单或系统托盘完全退出。解压整个文件夹，请勿只拷贝启动脚本。
 

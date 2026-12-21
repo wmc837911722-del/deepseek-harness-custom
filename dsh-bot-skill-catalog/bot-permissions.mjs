@@ -73,3 +73,14 @@ export function createBotPermissionPolicy(isOwned) {
     },
   };
 }
+
+// Slice to the host UTF-16 budget without passing an unpaired surrogate to Wasm.
+export function checkAnswers(questions, answers) {
+  return rustCall('bots.governance.answers', {
+    questions: questions.map(q => ({ id: q.id, multiSelect: !!q.multiSelect, options: (q.options ?? []).map(o => o.label) })),
+    answers: Array.isArray(answers) ? answers.map(a => a && typeof a === 'object' ? {
+      id: a.id, selected: Array.isArray(a.selected) ? a.selected.map(s => typeof s === 'string' ? s : null) : null,
+      custom: typeof a.custom === 'string' ? a.custom.trim().slice(0, 4000).replace(/[\ud800-\udbff]$/, '').toWellFormed() : '',
+    } : null) : null,
+  });
+}

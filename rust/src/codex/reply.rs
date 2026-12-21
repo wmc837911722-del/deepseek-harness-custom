@@ -252,7 +252,17 @@ fn native_result(a: &Value) -> Output {
 pub(super) fn dispatch(a: &Value) -> Output {
     Ok(match text(&a["op"]) {
         "parse" => parse(&a["raw"]),
-        "inspect" => inspect(a),
+        "inspect" => {
+            let mut result = inspect(a);
+            result["outcome"] = json!(if truthy(&result["issue"]) {
+                "invalid-tool-arguments"
+            } else if truthy(&result["error"]) {
+                "invalid-response"
+            } else {
+                "completed"
+            });
+            result
+        }
         "events" => events(a),
         "retry" => return retry(a),
         "interim" => {
@@ -286,11 +296,23 @@ pub(super) fn dispatch(a: &Value) -> Output {
             }
             result
         }
-        "resume" => json!(
-            a["code"] == "CODEX_TURN_IDLE_INTERRUPTED"
+        "sampleFailure" => {
+            if a["native"] != true {
+                if a["billed"] == true {
+                    json!({"accept":false})
+                } else {
+                    Value::Null
+                }
+            } else if a["code"] == "CODEX_TURN_IDLE_INTERRUPTED"
                 && a["threadId"] == a["expected"]
-                && truthy(&a["turnId"])
-        ),
+                && valid_id(&a["threadId"])
+                && valid_id(&a["turnId"])
+            {
+                json!({"accept":true,"outcome":"interrupted"})
+            } else {
+                Value::Null
+            }
+        }
         _ => return Err(fault("INVALID_REQUEST", "Unknown Codex reply operation.")),
     })
 }

@@ -9,3 +9,7 @@ test('select the complete inherited Git group by key, keeping other Git settings
   assert.deepEqual(rustCall('workbench.gitEnv', keys), group)
   assert.deepEqual(rustCall('workbench.gitEnv', []), [])
 })
+
+test('Git package excludes the terminal and workbench implementation', () => {
+  assert.throws(() => rustCall('workbench.terminal.size', { cols: 100, rows: 33 }), /Unsupported domain/)
+})

@@ -1,18 +1,30 @@
 --- a/lib/store.mjs
 +++ b/lib/store.mjs
-@@ -8,7 +8,8 @@
+@@ -8,7 +8,9 @@
   * @module @kadaliao/dsh-bots/lib/store
   */
  
 -import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
++import { rustCall } from './rust-core.mjs';
 +import { randomUUID } from 'node:crypto';
 +import { appendFileSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, renameSync } from 'node:fs';
  import { join } from 'node:path';
  
  /** Messages kept in the log; past this the file is compacted to the newest. */
-@@ -190,6 +191,12 @@
- /** Whether an update moves a bot to another team, or out of one (0.16). */
- const movedTeam = (input, prev) => Boolean(prev && input && 'team' in input && String(input.team ?? '') !== String(prev.team ?? ''));
+@@ -187,14 +189,30 @@
+   };
+ }
+ 
+-/** Whether an update moves a bot to another team, or out of one (0.16). */
+-const movedTeam = (input, prev) => Boolean(prev && input && 'team' in input && String(input.team ?? '') !== String(prev.team ?? ''));
++// Only roster metadata crosses this boundary. App secrets and prompts stay in the host.
++function profileFacts(b, input, prev) {
++  return {
++    primary: b.role === 'primary', autoApprove: b.autoApprove === true, lead: b.lead === true,
++    team: typeof b.team === 'string' ? b.team : null,
++    previous: prev && input && 'team' in input ? String(prev.team ?? '') : null, appointed: input?.lead === true,
++  };
++}
  
 +function normalizeModel(model) {
 +  return model && typeof model === 'object' && str(model.provider) && str(model.model)
@@ -23,7 +35,16 @@
  /**
   * One bot, normalized: every field present, unknown ones dropped. `prev` is the
   * stored bot an update applies to.
-@@ -205,10 +212,7 @@
+  */
+ export function normalizeBot(input, prev, seed = 0) {
++  return normalized(input, prev, seed);
++}
++
++function normalized(input, prev, seed, profile) {
+   const b = { ...(prev ?? {}), ...(input ?? {}) };
+   const now = Date.now();
+   const name = str(b.name, 60).trim() || prev?.name || 'New bot';
+@@ -205,15 +223,12 @@
    // `tools` leaves the list out (a panel that only edits `deny`) keeps the stored one.
    const allowIn = Array.isArray(b.tools?.routerAllow) ? b.tools.routerAllow : input?.tools && typeof input.tools === 'object' && !('routerAllow' in input.tools) ? prev?.tools?.routerAllow : undefined;
    const routerAllow = Array.isArray(allowIn) ? [...new Set(allowIn.map(String).filter(Boolean))].slice(0, 200) : [];
@@ -35,16 +56,33 @@
    return {
      id: prev?.id ?? (str(b.id, 40) || newId('bot', now)),
      name,
-@@ -237,15 +241,70 @@
+     handle: str(b.handle, 32).trim().toLowerCase(),
+-    role: b.role === 'primary' ? 'primary' : 'bot',
++    ...(profile ?? rustCall('bots.governance.profile', profileFacts(b, input, prev))),
+     avatar: normalizeAvatar(b.avatar, seed),
+     bio: str(b.bio, 300).trim(),
+     persona: str(b.persona, 20_000),
+@@ -225,27 +240,76 @@
+     createdAt: prev?.createdAt ?? now,
+     updatedAt: now,
+     createdBy: prev?.createdBy ?? (str(b.createdBy, 60) || 'user'),
+-    ...(typeof b.team === 'string' && /^[a-z0-9-]{1,40}$/.test(b.team) ? { team: b.team } : {}),
+-    // A team's lead (Bots 0.15): the dispatcher hands the team's work to it, and it brings in its teammates.
+-    // A bot moved to another team (0.16) leads it only when the move says so.
+-    ...(b.lead === true && typeof b.team === 'string' && /^[a-z0-9-]{1,40}$/.test(b.team) && b.role !== 'primary' && (!movedTeam(input, prev) || input.lead === true) ? { lead: true } : {}),
+-    // Tool approvals of its Sessions are allowed without asking (#20). Off unless the person turns it on in the panel.
+-    ...(b.autoApprove === true ? { autoApprove: true } : {}),
+   };
+ }
+ 
  /**
   * The store under `dir`.
   * @param {string} dir
-- */
--export function createStore(dir) {
 + * @param {{defaultsForNewBot?: (input: object) => object[], personaForNewBot?: (input: object) => string | undefined,
 + *   sessionsForModelReset?: (bot: object) => string[], defaultAutoApprove?: boolean}} [options]
 + * Creation defaults apply only on first save. An explicitly supplied approval setting wins.
-+ */
+  */
+-export function createStore(dir) {
 +export function createStore(dir, { defaultsForNewBot, personaForNewBot, sessionsForModelReset, defaultAutoApprove } = {}) {
    const file = join(dir, 'bots.json');
    const log = join(dir, 'messages.jsonl');
@@ -108,15 +146,36 @@
  
    const mtime = (p) => {
      try {
-@@ -260,12 +319,34 @@
+@@ -254,18 +318,55 @@
+       return -1;
+     }
+   };
++  function rosterPlan(action, index, facts) {
++    const rows = state.bots.map(b => ({ primary: b.role === 'primary', team: b.team, lead: b.lead === true, handle: b.handle }));
++    return rustCall('bots.governance.roster', { rows, action, index, ...facts });
++  }
++  function applyRoster(plan) {
++    for (const i of plan.demote) state.bots[i].role = 'bot';
++    for (const i of plan.clear) delete state.bots[i].lead;
++    if (plan.primary != null) {
++      const primary = state.bots[plan.primary];
++      primary.role = 'primary';
++      delete primary.lead;
++    }
++  }
+   function reload() {
+     const now = mtime(file);
+     if (now === seen) return;
      seen = now;
      try {
        const parsed = JSON.parse(readFileSync(file, 'utf8'));
 -      if (parsed && Array.isArray(parsed.bots)) state = { version: Number(parsed.version) || 0, bots: parsed.bots.map((b, i) => normalizeBot(b, b, i)).map((b, i) => ({ ...b, updatedAt: parsed.bots[i].updatedAt ?? b.updatedAt })) };
-+      if (parsed && Array.isArray(parsed.bots)) state = {
++      if (!parsed || !Array.isArray(parsed.bots)) return;
++      const profiles = rustCall('bots.governance.profiles', parsed.bots.map(b => profileFacts(b)));
++      state = {
 +        version: Number(parsed.version) || 0,
 +        ...(parsed.modelResets && typeof parsed.modelResets === 'object' ? { modelResets: parsed.modelResets } : {}),
-+        bots: parsed.bots.map((b, i) => normalizeBot(b, b, i)).map((b, i) => ({ ...b, updatedAt: parsed.bots[i].updatedAt ?? b.updatedAt })),
++        bots: parsed.bots.map((b, i) => normalized(b, b, i, profiles[i])).map((b, i) => ({ ...b, updatedAt: parsed.bots[i].updatedAt ?? b.updatedAt })),
 +      };
      } catch {
        // First run.
@@ -145,7 +204,7 @@
      mkdirSync(dir, { recursive: true });
      state.version += 1;
      const tmp = `${file}.tmp`;
-@@ -273,6 +354,7 @@
+@@ -273,6 +374,7 @@
      writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
      renameSync(tmp, file);
      seen = mtime(file);
@@ -153,7 +212,7 @@
      for (const fn of listeners) {
        try {
          fn();
-@@ -317,6 +399,23 @@
+@@ -317,6 +419,23 @@
  
    return {
      dir,
@@ -177,7 +236,7 @@
      onChange(fn) {
        listeners.add(fn);
        return () => listeners.delete(fn);
-@@ -350,11 +449,19 @@
+@@ -350,51 +469,76 @@
        return state.bots.find((b) => b.role === 'primary');
      },
      /** Create or update; returns the stored bot. Throws a readable error on a bad value. */
@@ -187,27 +246,49 @@
        const prev = input?.id ? state.bots.find((b) => b.id === input.id) : undefined;
        if (input?.id && !prev) throw new Error(`no bot with id ${input.id}`);
 -      const bot = normalizeBot({ ...input, ...(prev ? {} : { createdBy: createdBy ?? input?.createdBy }) }, prev, state.bots.length);
++      const { first, grant } = rustCall('bots.governance.draft', {
++        count: state.bots.length, default: defaultAutoApprove === true, allowed: allowApprovalDefault === true,
++      });
 +      const draft = prev ? input : {
-+        ...(defaultAutoApprove === true && allowApprovalDefault === true ? { autoApprove: true } : {}),
++        ...(grant ? { autoApprove: true } : {}),
 +        ...input, createdBy: createdBy ?? input?.createdBy,
 +      };
 +      // Role changes never supply a model. New bots without a selection inherit Harness settings.
-+      if (state.bots.length === 0) draft.role = 'primary';
-+      if (!prev && state.bots.length > 0 && personaForNewBot) draft.persona = personaForNewBot(draft);
-+      if (!prev && state.bots.length > 0 && defaultsForNewBot) draft.skills = defaultsForNewBot(draft);
++      if (first) draft.role = 'primary';
++      if (!prev && !first && personaForNewBot) draft.persona = personaForNewBot(draft);
++      if (!prev && !first && defaultsForNewBot) draft.skills = defaultsForNewBot(draft);
 +      const bot = normalizeBot(draft, prev, state.bots.length);
        if (bot.handle === '') bot.handle = slugify(bot.name);
-       if (!HANDLE_RE.test(bot.handle)) throw new Error(`handle "${bot.handle}" must be lowercase letters, digits and dashes`);
-       if (!prev && state.bots.some((b) => b.handle === bot.handle)) {
-@@ -371,6 +478,7 @@
-         if (names.has(app.serverName)) throw new Error(`two apps share the server name "${app.serverName}"`);
-         names.add(app.serverName);
-       }
+-      if (!HANDLE_RE.test(bot.handle)) throw new Error(`handle "${bot.handle}" must be lowercase letters, digits and dashes`);
+-      if (!prev && state.bots.some((b) => b.handle === bot.handle)) {
+-        // A fresh bot whose name collides gets a numbered handle when the caller left it out.
+-        if (input?.handle) throw new Error(`handle @${bot.handle} is taken`);
+-        let n = 2;
+-        while (state.bots.some((b) => b.handle === `${bot.handle}-${n}`)) n += 1;
+-        bot.handle = `${bot.handle}-${n}`;
+-      } else if (state.bots.some((b) => b.handle === bot.handle && b.id !== bot.id)) {
+-        throw new Error(`handle @${bot.handle} is taken`);
+-      }
+-      const names = new Set();
+-      for (const app of bot.apps) {
+-        if (names.has(app.serverName)) throw new Error(`two apps share the server name "${app.serverName}"`);
+-        names.add(app.serverName);
+-      }
+-      if (bot.role === 'primary') for (const b of state.bots) if (b.id !== bot.id && b.role === 'primary') b.role = 'bot';
+-      // One lead per team.
+-      if (bot.lead) for (const b of state.bots) if (b.id !== bot.id && b.team === bot.team && b.lead) delete b.lead;
+-      if (prev) state.bots[state.bots.indexOf(prev)] = bot;
++      const index = state.bots.indexOf(prev);
++      const plan = rosterPlan('save', index, {
++        named: !!input?.handle, handle: bot.handle, servers: bot.apps.map(app => app.serverName),
++        primary: bot.role === 'primary', team: bot.team, lead: bot.lead === true,
++      });
++      bot.handle = plan.handle;
 +      trackReset(prev, bot);
-       if (bot.role === 'primary') for (const b of state.bots) if (b.id !== bot.id && b.role === 'primary') b.role = 'bot';
-       // One lead per team.
-       if (bot.lead) for (const b of state.bots) if (b.id !== bot.id && b.team === bot.team && b.lead) delete b.lead;
-@@ -380,21 +488,48 @@
++      if (prev) state.bots[index] = bot;
+       else state.bots.push(bot);
+-      if (!state.bots.some((b) => b.role === 'primary')) state.bots[0].role = 'primary';
++      applyRoster(plan);
        write();
        return bot;
      },
@@ -249,16 +330,23 @@
      setPrimary(id) {
        reload();
 -      if (!state.bots.some((b) => b.id === id)) return false;
+-      for (const b of state.bots) b.role = b.id === id ? 'primary' : 'bot';
+-      // The dispatcher leads no team: it hands out the work of all of them.
+-      delete state.bots.find((b) => b.id === id).lead;
 +      const bot = state.bots.find((b) => b.id === id);
 +      if (!bot) return false;
-       for (const b of state.bots) b.role = b.id === id ? 'primary' : 'bot';
-       // The dispatcher leads no team: it hands out the work of all of them.
--      delete state.bots.find((b) => b.id === id).lead;
-+      delete bot.lead;
++      applyRoster(rosterPlan('select', state.bots.indexOf(bot)));
        write();
        return true;
      },
-@@ -408,7 +543,7 @@
+@@ -402,13 +546,13 @@
+       reload();
+       const at = state.bots.findIndex((b) => b.id === id);
+       if (at === -1) return undefined;
++      applyRoster(rosterPlan('remove', at));
+       const [gone] = state.bots.splice(at, 1);
+-      if (gone.role === 'primary' && state.bots.length > 0) state.bots[0].role = 'primary';
+       write();
        return gone;
      },
      /** Append one message to the timeline. */
@@ -267,7 +355,7 @@
        const m = {
          id: newId('msg'),
          at: Date.now(),
-@@ -427,7 +562,13 @@
+@@ -427,7 +571,13 @@
            appendFileSync(log, JSON.stringify(m) + '\n', 'utf8');
          }
          logSeen = mtime(log);
@@ -282,7 +370,7 @@
          // The timeline is a convenience.
        }
        return m;
-@@ -436,7 +577,7 @@
+@@ -436,7 +586,7 @@
       * Change fields of a logged message (`movedTo` when it was filed under another topic, …):
       * an appended line, merged when the log is read. Returns the message as it is now, or null.
       */
@@ -291,7 +379,7 @@
        const all = readLog();
        const m = all.find((x) => x.id === id);
        if (!m) return null;
-@@ -446,10 +587,26 @@
+@@ -446,11 +596,27 @@
          mkdirSync(dir, { recursive: true });
          appendFileSync(log, JSON.stringify({ id, patch: true, ...rest }) + '\n', 'utf8');
          logSeen = mtime(log);
@@ -305,7 +393,7 @@
          // The timeline is a convenience.
        }
        return { ...m };
-+    },
+     },
 +    /** Private room records are independent of the ordinary timeline's rolling retention. */
 +    collaborationRecord,
 +    saveCollaboration,
@@ -316,6 +404,7 @@
 +      const folder = join(collaborationDir, id, 'messages');
 +      return roomEntries(folder).filter((entry) => entry.isFile() && entry.name.endsWith('.json') && messageId(entry.name.slice(0, -5)))
 +        .map((entry) => readRoomFile(join(folder, entry.name))).filter(Boolean).sort((a, b) => a.at - b.at);
-     },
++    },
      /** One logged message by id, or undefined. */
      message(id) {
+       const m = readLog().find((x) => x.id === id);

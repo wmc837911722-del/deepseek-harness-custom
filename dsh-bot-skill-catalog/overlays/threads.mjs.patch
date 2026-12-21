@@ -1,0 +1,140 @@
+--- a/lib/threads.mjs
++++ b/lib/threads.mjs
+@@ -28,6 +28,8 @@
+  * @module @kadaliao/dsh-bots/lib/threads
+  */
+ 
++import { rustCall } from './rust-core.mjs';
++
+ /** A turn's source threads are forgotten this long after its latest input, unless its session still runs. */
+ export const ORIGIN_TTL_MS = 30 * 60_000;
+ 
+@@ -163,25 +165,43 @@
+ 
+ // --- inbound -----------------------------------------------------------------------------
+ 
+-/** A leading `@handle`: the same rule as `routeMessage` in channels.mjs (duplicated, as channels.mjs will import this module). */
+-const LEADING_HANDLE = /^@([a-z0-9][a-z0-9-]{0,31})(?=$|[\s,，:：.。!?！？;；])[\s,，:：;；]*/i;
++function address(text, roster, mention, owner) {
++  // Only a possible @handle plus its delimiter crosses the bridge.
++  if (!text.startsWith('@') && !mention) return null;
++  const hit = rustCall('bots.routing.address', {
++    prefix: text.slice(0, 34).replace(/[\ud800-\udbff]$/, ''),
++    mention: part(mention), roster: roster.map(b => b?.handle),
++    owner: roster.findIndex(b => sameBot(b, owner)),
++  });
++  if (!hit) return null;
++  return {
++    to: hit.to, bot: roster[hit.index],
++    text: hit.skip ? text.slice(hit.skip).replace(/^[\s,，:：;；]*/, '').trim() : text,
++  };
++}
+ 
+-/** The roster bot a message names with a leading `@handle`, and the text after it; null when it names none. */
+ export function addressedBot(text, roster) {
+-  const t = String(text ?? '').trim();
+-  const m = LEADING_HANDLE.exec(t);
+-  if (!m) return null;
+-  const bot = (roster ?? []).find((b) => b?.handle === m[1].toLowerCase());
+-  return bot ? { bot, text: t.slice(m[0].length).trim() } : null;
++  const hit = address(part(text), roster ?? []);
++  return hit ? { bot: hit.bot, text: hit.text } : null;
+ }
+ 
++const ms = v => Number.isFinite(Number(v)) ? Number(v) : Date.parse(v) || 0;
++function subscriberFacts(t) {
++  if (!t) return null;
++  const last = Array.isArray(t.reports) ? t.reports.at(-1) : undefined;
++  return {
++    archived: !!t.archivedAt, ended: !!t.ended, outcome: t.ended?.outcome,
++    status: last?.status, at: ms(last?.at), human: ms(t.lastHumanAt), requester: ms(t.lastRequesterAt),
++  };
++}
++
+ /**
+  * Whether a subscribed ticket still takes its threads' messages: not
+  * archived and not stopped. A done ticket does (a follow-up reopens it), and
+  * so does a failed one (a person's answer may unblock it).
+  */
+ export function isLiveSubscriber(ticket) {
+-  return Boolean(ticket) && !ticket.archivedAt && ticket.ended?.outcome !== 'stopped';
++  return rustCall('bots.routing.live', subscriberFacts(ticket));
+ }
+ 
+ /**
+@@ -189,12 +209,7 @@
+  * (the `question` stage of `stageOf` in tickets.mjs).
+  */
+ export function awaitsAnswer(ticket) {
+-  const t = ticket ?? {};
+-  if (t.ended || t.archivedAt) return false;
+-  const last = Array.isArray(t.reports) ? t.reports.at(-1) : undefined;
+-  if (last?.status !== 'question') return false;
+-  const ms = (v) => (Number.isFinite(Number(v)) ? Number(v) : Date.parse(v) || 0);
+-  return Math.max(ms(t.lastHumanAt), ms(t.lastRequesterAt)) <= ms(last.at);
++  return rustCall('bots.routing.question', subscriberFacts(ticket));
+ }
+ 
+ const sameBot = (a, b) => Boolean(a && b) && (a === b || (a.id != null && a.id === b.id));
+@@ -231,32 +246,28 @@
+   const { owner = null, roster = [], subscribers, live = isLiveSubscriber } = ctx;
+   const text = String(msg?.text ?? '').trim();
+   const key = toThreadKey(msg?.threadKey);
+-  let addressed = addressedBot(text, roster);
+-  if (!addressed && msg?.mentionsHandle) {
+-    const handle = part(msg.mentionsHandle).replace(/^@/, '').toLowerCase();
+-    const bot = (roster ?? []).find((b) => b?.handle === handle);
+-    if (bot) addressed = { bot, text };
+-  }
++  const addressed = address(text, roster ?? [], msg?.mentionsHandle, owner);
+   if (addressed) {
+-    if (sameBot(addressed.bot, owner)) return { to: 'router', bot: owner, text: addressed.text, threadKey: key, addressed: true };
+-    return { to: 'bot-home', bot: addressed.bot, text: addressed.text, threadKey: key };
++    return { ...addressed, threadKey: key, ...(addressed.to === 'router' ? { bot: owner, addressed: true } : {}) };
+   }
+   if (key) {
+     const list = typeof subscribers === 'function' ? subscribers(key) : subscribers;
+-    const seen = new Set();
+-    const tickets = [];
++    const entries = Array.isArray(list) ? list : [];
+     const parsed = parseThreadKey(key);
+-    const wholeChat = Boolean(parsed) && parsed.kind !== PANEL && parsed.rootId === undefined;
+-    for (const t of Array.isArray(list) ? list : []) {
+-      if (!t || seen.has(t.id ?? t) || !live(t)) continue;
+-      if (wholeChat && ctx.live === undefined && !awaitsAnswer(t)) continue;
+-      if (!Array.isArray(t.threads) || !t.threads.some((k) => sameThread(k, key))) continue;
+-      seen.add(t.id ?? t);
+-      tickets.push(t);
+-    }
+-    // Two questions waiting on one whole chat: a bare reply cannot say which it answers; the Router places it.
+-    if (wholeChat && ctx.live === undefined && tickets.length > 1) return { to: 'router', bot: owner, text, threadKey: key };
+-    if (tickets.length) return { to: 'tickets', tickets, notifyRouter: true, router: owner, text, threadKey: key };
++    const ids = new Map();
++    const rows = entries.map(t => {
++      if (!t) return null;
++      const id = t.id ?? t;
++      if (!ids.has(id)) ids.set(id, ids.size);
++      return {
++        ...subscriberFacts(t), key: ids.get(id), live: ctx.live === undefined ? undefined : !!live(t),
++        matches: Array.isArray(t.threads) && t.threads.some(k => sameThread(k, key)),
++      };
++    });
++    const indices = rustCall('bots.routing.inbound', {
++      rows, kind: parsed.kind, root: parsed.rootId !== undefined, custom: ctx.live !== undefined,
++    });
++    if (indices.length) return { to: 'tickets', tickets: indices.map(i => entries[i]), notifyRouter: true, router: owner, text, threadKey: key };
+   }
+   return { to: 'router', bot: owner, text, threadKey: key };
+ }
+@@ -356,9 +367,8 @@
+ 
+   function replyPlan(sessionId) {
+     const origins = list(sessionId);
+-    const threads = origins.filter((o) => o.kind !== PANEL || o.rootId !== undefined);
+-    const mode = threads.length === 0 ? 'panel' : threads.length === 1 && origins.length === 1 ? 'thread' : 'choose';
+-    return { mode, target: mode === 'thread' ? copyOrigin(threads[0]) : null, origins: origins.map(copyOrigin) };
++    const mode = rustCall('bots.routing.reply', origins.map(o => ({ kind: o.kind, root: o.rootId !== undefined })));
++    return { mode, target: mode === 'thread' ? copyOrigin(origins[0]) : null, origins: origins.map(copyOrigin) };
+   }
+ 
+   return {

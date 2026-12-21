@@ -7,6 +7,7 @@ import { Terminal } from './Terminal.jsx'
 import { Chat } from './Chat.jsx'
 import { useFeed } from './feed.js'
 import { Inspector } from '../project/Inspector.jsx'
+import './style.css'
 
 const clamp = (n,lo,hi)=>Math.max(lo,Math.min(hi,n))
 const running = t=>['running','approval','cancelling'].includes(t.status)
@@ -102,7 +103,7 @@ function edge(event) {
   return near===x?'left':near===1-x?'right':near===y?'top':'bottom'
 }
 
-export function Workbench({exit,rpc,picker,requests,workspaces,resolveWorkspace,draftStore}){
+export function Workbench({exit,rpc,picker,requests,workspaces,resolveWorkspace,draftStore,styles}){
   const [current,setCurrent]=usePreference('project',null)
   const [layouts,setLayouts]=usePreference('layouts',{})
   const [order,setOrder]=usePreference('order',[])
@@ -139,7 +140,7 @@ export function Workbench({exit,rpc,picker,requests,workspaces,resolveWorkspace,
   const single=ids.length<2
   const lookup=id=>agents.find(a=>a.id===id) || {id,name:id}
   const active=tabs.filter(t=>running(t))
-  const history=tabs.filter(t=>t.projectId===pid&&!t.open).sort((a,b)=>b.updated-a.updated)
+  const history=modal?.type==='history'?tabs.filter(t=>t.projectId===pid&&!t.open).sort((a,b)=>b.updated-a.updated):[]
   const inspectorDialog=viewport<=740
   const rightVisible=!!pid && inspectorProject===pid && !inspectorDialog
   React.useLayoutEffect(()=>{
@@ -326,13 +327,13 @@ export function Workbench({exit,rpc,picker,requests,workspaces,resolveWorkspace,
 
   const filter=search.trim().toLowerCase()
   const matches=value=>value.toLowerCase().includes(filter)
-  const rows=projects.map(p=>{
+  const rows=modal?.type==='projects'?projects.map(p=>{
     const sessions=p.id===pid ? openTabs : tabs.filter(t=>t.projectId===p.id && t.open)
     const full=matches(p.name)||matches(p.path)
     const visible=full?sessions:sessions.filter(t=>matches(t.title)||matches(lookup(t.agent).name))
     if(!full && !visible.length)return null
     return {p,visible}
-  }).filter(Boolean)
+  }).filter(Boolean):[]
   function navigate(projectId,tab){
     setSearch('')
     close()
@@ -355,7 +356,7 @@ export function Workbench({exit,rpc,picker,requests,workspaces,resolveWorkspace,
     const mid=Math.ceil(ids.length/2)
     return <Split vertical={layout.vertical}>{group(0,mid)}{group(mid,ids.length)}</Split>
   }
-  const projectList=<div className="wb-browser">
+  const projectList=()=> <div className="wb-browser">
     <div className="wb-search">
       <Search size={15}/>
       <input autoFocus aria-label="搜索项目和会话" placeholder="搜索项目和会话" value={search}
@@ -387,6 +388,8 @@ export function Workbench({exit,rpc,picker,requests,workspaces,resolveWorkspace,
     // Keep host shortcuts available on the page and in the chat composer.
     if(modal || e.defaultPrevented || e.nativeEvent.isComposing || e.target.closest('.wb-pty'))e.stopPropagation()
   }}>
+    {paneTabs.some(tab=>tab.mode==='terminal') && <style>{styles.terminal}</style>}
+    <style>{styles.panel}</style>
     <div className="wb-body">
       <main>
         <header className="wb-strip" data-window-drag="">
@@ -437,7 +440,7 @@ export function Workbench({exit,rpc,picker,requests,workspaces,resolveWorkspace,
       <Link2 size={13}/>{board.instance&&!error?'本机已连接':'正在连接'}<span>·</span>{active.length} 个运行中
       <div className="wb-space"/><span className="wb-crop">{project?.path || 'DeepSeek Harness'}</span>
     </footer>
-    {modal?.type==='projects' && <Dialog title="项目和会话" close={close}>{projectList}</Dialog>}
+    {modal?.type==='projects' && <Dialog title="项目和会话" close={close}>{projectList()}</Dialog>}
     {modal?.type==='agents' && getLauncher()}
     {modal?.type==='inspector' && project && modal.projectId===pid && <Dialog title="项目检查" close={close}><div style={{height:'60vh'}}><Inspector project={project} rpc={rpc} mode={mode} onMode={setMode} refreshKey={active.length}/></div></Dialog>}
     {modal?.type==='confirm' && <Dialog title={modal.title} close={close}><p>{modal.info}</p>

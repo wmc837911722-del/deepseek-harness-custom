@@ -1,10 +1,8 @@
-import { codex } from './core.mjs'
+import { codex, failure } from './core.mjs'
 import { createHash } from 'node:crypto'
-import { leaseWindowsLogin, privateWindowsDirectory } from './windows.mjs'
 import { lstat, mkdir, readlink, realpath, symlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { cliEnvironment, failure } from './transport.mjs'
 
 const digest = value => createHash('sha256').update(value).digest('hex')
 const bindingTable = 'sessions'
@@ -62,7 +60,10 @@ export function bindingStore(ctx) {
 
 async function privateDirectory(path) {
   await mkdir(path, { recursive: true, mode: 0o700 })
-  if (process.platform === 'win32') return privateWindowsDirectory(path, true)
+  if (process.platform === 'win32') {
+    const { privateWindowsDirectory } = await import('./windows.mjs')
+    return privateWindowsDirectory(path, true)
+  }
   const info = await lstat(path)
   if (!info.isDirectory() || (info.mode & 0o077) !== 0 || info.uid !== process.getuid()) {
     throw failure('INVALID_CONFIG', 'Harness Codex session storage must be a private, owned directory.')
@@ -77,6 +78,7 @@ async function isolatedCodexHome(profile, env) {
   const source = join(env.CODEX_HOME ?? join(homedir(), '.codex'), 'auth.json')
   const destination = join(home, 'auth.json')
   if (process.platform === 'win32') {
+    const { leaseWindowsLogin } = await import('./windows.mjs')
     const release = await leaseWindowsLogin(source, destination)
     return { home, release }
   }
@@ -103,6 +105,7 @@ async function isolatedCodexHome(profile, env) {
 export async function connectProfileServer(ctx, create, config) {
   const profile = ctx.get('profileContext')?.dir
   if (!profile) throw failure('INVALID_CONFIG', 'The active Harness profile is unavailable.')
+  const { cliEnvironment } = await import('./transport.mjs')
   const env = cliEnvironment()
   const { home, release } = await isolatedCodexHome(profile, env)
   let server
@@ -115,9 +118,11 @@ export async function connectProfileServer(ctx, create, config) {
       }
     }
     const { account, userId, workspaceRouting } = await server.account()
-    const identity = account?.type === 'chatgpt' ? userId ?? account.email
-      : account?.type === 'apiKey' ? env.CODEX_API_KEY ?? env.OPENAI_API_KEY : undefined
-    if (!identity) throw failure('INVALID_CONFIG', 'Codex is not signed in through a supported local account.')
+    const candidates = { userId, email: account?.email, codexKey: env.CODEX_API_KEY, openaiKey: env.OPENAI_API_KEY }
+    const fields = Object.fromEntries(Object.entries(candidates)
+      .filter(([, value]) => value != null)
+      .map(([name, value]) => [name, typeof value === 'string' && !!value]))
+    const identity = candidates[codex('session', { op: 'identitySource', kind: account?.type, fields })]
     server.identity = digest(JSON.stringify([account.type, identity, workspaceRouting?.chatgptAccountId ?? null]))
     return server
   } catch (error) {

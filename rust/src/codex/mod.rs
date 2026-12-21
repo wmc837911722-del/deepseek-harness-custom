@@ -59,10 +59,15 @@ fn valid_id(v: &Value) -> bool {
 pub fn dispatch(op: &str, args: Value) -> Result<Value, String> {
     let result = match op {
         "policy" => Ok(json!({
-            "fastServiceTier":models::FAST_TIER, "providers":["codex-cli","codex-cli-fast"],
+            "fastServiceTier":models::FAST_TIER,
+            "providers":[["codex-cli","Codex CLI",false],["codex-cli-fast","Codex CLI · Fast",true]],
             "nativeGoalInstructions":include_str!("goal.txt").trim_end(),
             "replySchema":reply::schema(), "maxTurnBackoffMs":diagnostics::MAX_WAIT,
-            "environment":models::ENVIRONMENT, "timingHistoryLimit":64,
+            "server":{
+                "initialize":{"clientInfo":{"name":"dsh_codex_cli","version":"1.0.0"},"capabilities":{"experimentalApi":true,"explicitGatewayOauth":true}},
+                "initialized":{"method":"initialized"},"config":{"includeLayers":false},"account":{"refreshToken":false}
+            },
+            "catalog":models::catalog(), "environment":models::ENVIRONMENT, "timingHistoryLimit":64,
             "idleMs":180000, "exitGraceMs":300, "frameBytes":scheduler::FRAME_BYTES,
             "catalogMs":30000, "requestMs":15000, "drainMs":250, "legacyFileGraceMs":1000,
             "imageBatch":2, "maxBackoffLine":4096,
@@ -71,7 +76,7 @@ pub fn dispatch(op: &str, args: Value) -> Result<Value, String> {
         "windows" => windows::dispatch(text(&args["op"]), &args["data"])
             .map_err(|message| fault("INVALID_CONFIG", message)),
         "model" => models::dispatch(&args),
-        "project" => conversation::project(&args),
+        "project" => conversation::project(args),
         "directory" => Ok(conversation::directory(
             &args["descriptors"],
             &args["messages"],
@@ -86,15 +91,95 @@ pub fn dispatch(op: &str, args: Value) -> Result<Value, String> {
         "rpc" => rpc::dispatch(&args),
         _ => return Err("Unknown Codex operation".into()),
     };
-    Ok(match result {
-        Ok(value) => json!({"value":value}),
-        Err(failure) => json!({"fault":failure}),
-    })
+    let (key, value) = match result {
+        Ok(value) => ("value", value),
+        Err(failure) => ("fault", failure),
+    };
+    Ok(Value::Object(serde_json::Map::from_iter([(
+        key.into(),
+        value,
+    )])))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_selection_only_requires_presence_metadata() {
+        let fields = json!({"userId":true,"email":true,"codexKey":true,"openaiKey":true});
+        let select = |kind: &str, presence: &Value| {
+            session::dispatch(&json!({"op":"identitySource","kind":kind,"fields":presence}))
+        };
+        assert_eq!(select("chatgpt", &fields).unwrap(), "userId");
+        assert_eq!(select("apiKey", &fields).unwrap(), "codexKey");
+        assert_eq!(
+            select("apiKey", &json!({"openaiKey":true})).unwrap(),
+            "openaiKey"
+        );
+        assert!(select("chatgpt", &json!({"codexKey":true})).is_err());
+        assert!(select("unknown", &fields).is_err());
+    }
+
+    #[test]
+    fn session_changes_retain_pending_and_ignore_stale_telemetry() {
+        let apply = |event: &str, row: &Value| {
+            session::dispatch(&json!({"op":"transition","event":event,
+            "row":row,"threadId":"thread","cursor":"next","usage":{"inputTokens":21}}))
+            .unwrap()
+        };
+        let row = json!({"threadId":"thread","identity":"owner","cursor":"old"});
+        let sent = apply("sent", &row);
+        assert_eq!(sent["pending"], "next");
+        assert_eq!(apply("deselected", &sent)["pending"], "next");
+        let accepted = apply("accepted", &sent);
+        assert_eq!(accepted["cursor"], "next");
+        assert!(accepted.get("pending").is_none());
+        let archived = apply("archive", &accepted);
+        assert!(apply("usage", &archived).is_null());
+        assert!(apply("usage", &json!({"threadId":"other"})).is_null());
+        let restored = apply("unarchive", &archived);
+        assert_eq!(restored["contextUsage"]["inputTokens"], 21);
+        assert!(apply("compacted", &restored).get("contextUsage").is_none());
+    }
+
+    #[test]
+    fn event_queues_do_not_share_budget_or_resume_superseded_goals() {
+        let mut a = json!({"op":"route","method":"turn/completed","threadEvent":false,
+           "unsettled":true,"unsettledId":"old","turnId":"old","added":20,
+           "operation":{"bytes":100,"count":1},"goal":{"bytes":scheduler::FRAME_BYTES,"count":2}});
+        assert_eq!(scheduler::dispatch(&a).unwrap(), json!({"resolved":true}));
+        a["turnId"] = json!("new");
+        assert_eq!(
+            scheduler::dispatch(&a).unwrap(),
+            json!({"operation":{"bytes":120}})
+        );
+        a["threadEvent"] = json!(true);
+        assert_eq!(
+            scheduler::dispatch(&a).unwrap()["goal"]["failure"]["code"],
+            "INVALID_RESPONSE"
+        );
+        assert_eq!(
+            scheduler::dispatch(&json!({"op":"commitGoal","current":false,"status":"active"}))
+                .unwrap(),
+            false
+        );
+        assert!(scheduler::dispatch(&json!({"op":"beginGoal","pending":true})).is_err());
+        assert!(scheduler::dispatch(&json!({"op":"allowGoal","allowed":"false"})).is_err());
+    }
+
+    #[test]
+    fn native_interruption_requires_a_confirmed_owned_turn() {
+        let mut a = json!({"op":"sampleFailure","code":"CODEX_TURN_IDLE_INTERRUPTED",
+            "native":true,"turnId":"turn","threadId":"other","expected":"bound","billed":true});
+        assert!(reply::dispatch(&a).unwrap().is_null());
+        a["threadId"] = json!("bound");
+        assert_eq!(reply::dispatch(&a).unwrap()["accept"], true);
+        a["native"] = json!(false);
+        assert_eq!(reply::dispatch(&a).unwrap()["accept"], false);
+        a["billed"] = json!(false);
+        assert!(reply::dispatch(&a).unwrap().is_null());
+    }
 
     #[test]
     fn forbid_hidden_tools_before_discovery_or_argument_repair() {
@@ -190,7 +275,7 @@ mod tests {
     #[test]
     fn skill_gesture_uses_host_token_boundaries() {
         let project = |input: &str| {
-            conversation::project(&json!({"skills":[],"messages":[
+            conversation::project(json!({"skills":[],"messages":[
             {"role":"user","source":{"kind":"user"},"content":[{"type":"text","text":input}]},
             {"role":"user","source":{"kind":"skill-invocation","name":"review","form":"instructions"},
             "content":[{"type":"text","text":"activated-review-skill"}]}

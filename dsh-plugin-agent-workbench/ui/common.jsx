@@ -1,14 +1,13 @@
 import React, {useEffect, useRef} from 'react'
 import { TerminalSquare, X } from 'lucide-react'
-import codex from './brands/codex.png'
-import claude from './brands/claude-code.png'
-import gemini from './brands/gemini-cli.png'
-import opencode from './brands/opencode-light.svg'
-import opencodeDark from './brands/opencode-dark.svg'
-import codebuddy from './brands/codebuddy.svg'
-import workbuddy from './brands/workbuddy.svg'
-
-const logos={codex,claude,gemini,opencode,codebuddy,workbuddy}
+const logos={
+  codex:()=>require('./brands/codex.png'),
+  claude:()=>require('./brands/claude-code.png'),
+  gemini:()=>require('./brands/gemini-cli.png'),
+  opencode:()=>require('./brands/opencode-light.svg'),
+  codebuddy:()=>require('./brands/codebuddy.svg'),
+  workbuddy:()=>require('./brands/workbuddy.svg'),
+}
 let FishLogo
 export function setHarnessLogo(component){FishLogo=component}
 export function ProviderLogo({provider,agent=provider?.id,size=18}){
@@ -26,8 +25,8 @@ export function Logo({agent,size=18}){
   else if(agent==='shell')content=<TerminalSquare size={size}/>
   else if(Object.hasOwn(logos,agent)){
     const props={width:size,height:size,alt:'',draggable:false}
-    content=<><img src={logos[agent]} {...props}/>
-      {agent==='opencode' && <img src={opencodeDark} {...props}/>}
+    content=<><img src={logos[agent]()} {...props}/>
+      {agent==='opencode' && <img src={require('./brands/opencode-dark.svg')} {...props}/>}
     </>
   }else return null
   return <span className={'wb-logo wb-'+agent} aria-hidden="true">{content}</span>

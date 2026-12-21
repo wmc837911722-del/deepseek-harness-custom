@@ -7,13 +7,13 @@ import { codex } from './codex.mjs'
 import { claude } from './claude.mjs'
 import { acp } from './acp.mjs'
 
-const adapters = { codex, claude, dsh: acp, gemini: acp, opencode: acp, codebuddy: acp, workbuddy: acp }
+const adapters = { codex, claude, acp }
 // The host supplies the command, environment, directory and saved native id.
 // All session identifiers shown to the renderer are opaque, never argv fragments.
 export function createChat(options) {
   const { agent, cwd, command, emit } = options
-  if (!Object.hasOwn(adapters, agent) || !isAbsolute(command) || !isAbsolute(cwd)) throw new Error('助手或工作目录不正确')
-  rustCall('workbench.protocol.validate', { agent, model: options.model, resumeId: options.resumeId })
+  if (!isAbsolute(command) || !isAbsolute(cwd)) throw new Error('助手或工作目录不正确')
+  const adapter = rustCall('workbench.protocol.validate', { agent, model: options.model, resumeId: options.resumeId })
   let sessionId = options.resumeId || null
   let connection, active, disposed = false
   const approvals = new Map()
@@ -33,9 +33,8 @@ export function createChat(options) {
     clearTimeout(active.timer)
     for (const id of approvals.keys()) removeApproval(id)
     active = null
-    if (cancelled) emit({ type: 'status', text: '已停止' })
-    else if (error) emit({ type: 'error', text: String(error.message || error).slice(0, 3000) })
-    emit({ type: 'done' })
+    const events = runtimePolicy('finish', { cancelled, error: error ? String(error.message || error) : undefined })
+    for (const event of events) emit(event)
   }
 
   function start() {
@@ -51,7 +50,7 @@ export function createChat(options) {
       pipe?.close()
       if (!active && error && !disposed) {
         pipe?.drained.then(() => {
-          if (!active && !disposed && !connection) emit({ type: 'status', text: '助手进程已断开。已完成的消息不会重发，下一次发送时尝试重新连接。' })
+          if (!active && !disposed && !connection) emit(runtimePolicy('disconnected'))
         })
       }
       const turn = active
@@ -119,8 +118,9 @@ export function createChat(options) {
         const timer = setTimeout(() => {
           if (connection !== conn || !approvals.has(id)) return
           removeApproval(id)
-          io.report('status', '审批等待超过 10 分钟，已拒绝本次操作')
-          try { reply(false, false) } catch (error) { close(error) }
+          const { type, text, allow } = runtimePolicy('expired')
+          io.report(type, text)
+          try { reply(allow, false) } catch (error) { close(error) }
         }, limits.approvalMs)
         timer.unref()
         approvals.set(id, { key, reply, timer })
@@ -135,7 +135,7 @@ export function createChat(options) {
       },
     }
     conn.close = close
-    conn.adapter = adapters[agent](io, options)
+    conn.adapter = adapters[adapter](io, options)
     pipe = openPipe(options, conn.adapter.flags, receive, close)
     drains.add(pipe.drained)
     pipe.drained.finally(()=>drains.delete(pipe.drained))
@@ -147,9 +147,10 @@ export function createChat(options) {
     const turn = active = { cancelled: false }
     function launch() {
       if (active !== turn) return
-      if (turn.cancelled || disposed) return finish()
+      const next = runtimePolicy('launch', { cancelled: turn.cancelled, disposed, connected: !!connection })
+      if (next === 'finish') return finish()
       try {
-        if (connection) connection.adapter.prompt(text)
+        if (next === 'prompt') connection.adapter.prompt(text)
         else start().adapter.init(text)
       } catch (error) { connection ? connection.close(error) : finish(error) }
     }
@@ -165,14 +166,15 @@ export function createChat(options) {
     return true
   }
   function cancel() {
-    if (!active || active.cancelled) return
+    const plan = runtimePolicy('cancel', { active: !!active, cancelled: active?.cancelled, connected: !!connection })
+    if (!plan.cancel) return
     active.cancelled = true
     const conn = connection
-    if (!conn) return
+    if (!plan.connected) return
     try {
       for (const [id, item] of approvals) {
         removeApproval(id)
-        item.reply(false, true)
+        item.reply(plan.allow, true)
       }
       if (!conn.adapter.cancel()) return conn.close()
       active.timer = setTimeout(() => conn.close(), limits.cancelMs)

@@ -87,19 +87,31 @@ export class Workbench {
     if (process.platform !== 'win32') chmodSync(dir, 0o700)
     else requirePrivateDirectory(dir,true)
     this.accounts = new Accounts(dir,probeAccount,readModels)
+  }
+
+  // The account indicator starts before the workbench is opened. No saved
+  // transcript can be a live session or prove a provider is connected.
+  restoreBoard() {
+    if (this.projects) return
+    // The account scan may have run long before the first history read.
+    requirePrivateDirectory(this.dir, true)
+    const tabs = new Map()
     const saved = board('index', read(this.index, {version:1, projects:[], sessions:[]}))
-    this.projects = saved.projects
+    const projects = saved.projects.map(p => p.id)
     for (const id of saved.sessions) {
       const t = read(this.file(id), null)
-      const plan=runtimePolicy('restore',{id,projects:this.projects.map(p=>p.id),row:t && {
+      const plan=runtimePolicy('restore',{id,projects,row:t && {
         id:t.id,projectId:t.projectId,agent:t.agent,profile:t.profile,mode:t.mode,interrupted:t.interrupted,
         itemSizes:Array.isArray(t.items) ? t.items.map(item=>typeof item?.text==='string'?item.text.length:null) : t.items,
       }})
       if (!plan) continue
       const s = this.make(t)
       if (plan.interrupted) note(s,'status',plan.interrupted)
-      this.tabs.set(id, s)
+      tabs.set(id, s)
     }
+    // Publish only when every file has been read. Never save a partial board.
+    this.tabs = tabs
+    this.projects = saved.projects
   }
 
   make({id = randomUUID(), projectId, agent, profile = 'system', mode, title, model, acpLabel, effort, fast, readOnly, native, open = true,
@@ -155,12 +167,7 @@ export class Workbench {
   }
   release(s) {
     const old = s.runtime
-    s.generation = randomUUID()
-    s.runtime = null
-    s.verified = false
-    s.approvals.clear()
-    s.status = runtimePolicy('idle',s.mode)
-    s.releasing = true
+    applyTransition(s, policy('release', s.mode))
     const pending = Promise.resolve().then(()=>old?.dispose()).finally(()=>{
       s.releasing = false
       s.drain = null
@@ -179,20 +186,17 @@ export class Workbench {
       this.receive(s,event)
     }
     const {command,args,env} = this.accounts.bind(entry,s.profile)
-    s.verified = false
-    const options = {command,args,env,cwd,emit,...plan}
-    if (s.mode === 'chat') {
+    applyTransition(s, plan)
+    const options = {command,args,env,cwd,emit,...plan.options}
+    if (plan.mode === 'chat') {
       s.runtime = this.createChat(options)
     } else {
-      s.tail = ''
-      s.end = 0
-      s.status = 'running'
       try {
         const rt = this.createTerminal(options)
         if (s.generation === generation) s.runtime = rt
         else rt.dispose()
       } catch (e) {
-        s.status = 'error'
+        applyTransition(s, policy('failed', { mode: s.mode }))
         this.change(s,true)
         throw e
       }
@@ -256,6 +260,7 @@ export class Workbench {
       if (!this.closed) { this.agents = agents; this.serial++ }
       return true
     }
+    this.restoreBoard()
     if (method === 'modelList') return this.modelList(p)
     if (method === 'sync') return this.snapshot(p)
     if (method === 'inspect') return this.inspectProject(this.project(p.projectId).path,{action:p.action,path:p.path})
@@ -322,7 +327,12 @@ export class Workbench {
     switch (action.invoke) {
       case 'send':
         try { s.runtime.send(p.text) }
-        catch (e) { await this.release(s); s.status = 'error'; note(s,'error',e.message); this.change(s,true); throw e }
+        catch (e) {
+          await this.release(s)
+          applyTransition(s, policy('failed', { mode: s.mode, message: e.message }))
+          this.change(s, true)
+          throw e
+        }
         break
       case 'cancel': s.runtime.cancel(); break
       case 'respond': s.runtime.respond(p.requestId,p.allow); break

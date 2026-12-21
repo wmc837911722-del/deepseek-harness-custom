@@ -4,10 +4,13 @@ import { runAccountCommand } from './account-command.mjs'
 
 import { rustCall } from '../rust-core.mjs'
 
+const version = rustCall('workbench.accounts.versionPlan')
+
 // Even --version can run startup cleanup (Gemini) or create data directories
 // (OpenCode). Keep those away from the user's settings, credentials and project.
 function versionEnvironment(entry, dir) {
-  return rustCall('workbench.accounts.versionEnv', { dir, env:entry.env, windows:process.platform === 'win32' })
+  const env = Object.fromEntries(version.keys.map(key => [key, entry.env?.[key]]))
+  return rustCall('workbench.accounts.versionEnv', { dir, env, windows:process.platform === 'win32' })
 }
 
 // ACP initialize advertises available login methods even when signed out.
@@ -16,7 +19,7 @@ async function checkVersion(entry, cwd, signal) {
   const dir = await mkdtemp(join(cwd, 'acp-probe-'))
   try {
     const { code, stdout } = await runAccountCommand(
-      { ...entry, env: versionEnvironment(entry, dir) }, ['--version'], { cwd: dir, signal },
+      { ...entry, env: versionEnvironment(entry, dir) }, version.flags, { cwd: dir, signal },
     )
     return rustCall('workbench.accounts.version', { agent:entry.id, code, stdout })
   } finally {
@@ -25,7 +28,7 @@ async function checkVersion(entry, cwd, signal) {
 }
 
 export async function probeAcp(entry, { cwd, signal } = {}) {
-  const failure = { state: 'error', detail: '无法确认 CLI 版本，请检查安装或稍后重试' }
+  const failure = { ...version.failure }
   if (!rustCall('workbench.accounts.isAcp', entry.id) || !cwd || !isAbsolute(cwd) || signal?.aborted) return failure
   try {
     const result = await checkVersion(entry, cwd, signal)

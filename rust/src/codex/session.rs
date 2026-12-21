@@ -55,6 +55,70 @@ fn origin(events: &[Value]) -> Value {
     }
     json!({"legacy":false,"eligible":eligible})
 }
+// Null means the host must skip the write. Delayed telemetry can arrive after
+// the owning lane was archived, detached or replaced by another native thread.
+fn transition(event: &str, a: &Value) -> Output {
+    let mut row = a["row"].clone();
+    match event {
+        "started" => {
+            if !valid_id(&a["id"]) {
+                return Err(fault("INVALID_RESPONSE", "Codex 未返回会话 ID。"));
+            }
+            let mut binding = json!({"threadId":a["id"]});
+            if let Some(identity) = a.get("identity") {
+                binding["identity"] = identity.clone();
+            }
+            return Ok(
+                json!({"row":binding,"items":[{"type":"message","role":"developer",
+                "content":[{"type":"input_text","text":"This persistent Codex thread belongs to a DeepSeek Harness conversation."}]}]}),
+            );
+        }
+        "usage"
+            if row["threadId"] != a["threadId"] || truthy(&row["archived"]) || row.is_null() =>
+        {
+            return Ok(Value::Null)
+        }
+        "deselected" if !truthy(&row["cursor"]) => return Ok(Value::Null),
+        "archive" if row.is_null() || truthy(&row["archived"]) => return Ok(Value::Null),
+        _ => {}
+    }
+    let Some(binding) = row.as_object_mut() else {
+        return Err(fault("INVALID_CONFIG", "Missing Codex session binding."));
+    };
+    match event {
+        "sent" => {
+            binding.insert("pending".into(), a["cursor"].clone());
+        }
+        "accepted" | "usage" => {
+            if event == "accepted" {
+                binding.remove("pending");
+                binding.insert("cursor".into(), a["cursor"].clone());
+            }
+            binding.insert("hasContext".into(), json!(true));
+            if !a["usage"].is_null() {
+                binding.insert("contextUsage".into(), a["usage"].clone());
+            }
+        }
+        "compacted" => {
+            binding.remove("contextUsage");
+            binding.insert("hasContext".into(), json!(true));
+        }
+        "deselected" => {
+            binding.remove("cursor");
+        }
+        "archive" | "unarchive" => {
+            binding.insert("archived".into(), json!(event == "archive"));
+        }
+        _ => {
+            return Err(fault(
+                "INVALID_REQUEST",
+                "Unknown Codex session transition.",
+            ))
+        }
+    }
+    Ok(row)
+}
+
 pub(super) fn dispatch(a: &Value) -> Output {
     let flag = |v: &Value, key: &str| v[key] == true;
     match text(&a["op"]) {
@@ -67,20 +131,16 @@ pub(super) fn dispatch(a: &Value) -> Output {
         "continuation" => Ok(json!(
             a["status"] == "active" && !flag(a, "disabled") && flag(a, "selected")
         )),
-        "accepted" => {
-            let mut row = a["row"].clone();
-            if let Some(binding) = row.as_object_mut() {
-                binding.remove("pending");
-            } else {
-                return Err(fault("INVALID_CONFIG", "Missing Codex session binding."));
-            }
-            row["cursor"] = a["cursor"].clone();
-            row["hasContext"] = json!(true);
-            if !a["usage"].is_null() {
-                row["contextUsage"] = a["usage"].clone()
-            }
-            Ok(row)
-        }
+        "transition" => transition(text(&a["event"]), a),
+        "accepted" => transition("accepted", a),
+        "pauseOnArchive" => Ok(if a["status"] == "active" {
+            json!("paused")
+        } else {
+            Value::Null
+        }),
+        "emptyContext" => Ok(note("当前会话还没有可压缩的 Codex 上下文。")),
+        "compacted" => Ok(note("已压缩当前 Codex 会话的上下文。")),
+        "selectionError" => Ok(invalid("当前会话已切换模型，请重新执行命令。")),
         "thread" => {
             if !valid_id(&a["id"]) {
                 return Err(fault("INVALID_RESPONSE", "Codex 未返回会话 ID。"));
@@ -155,6 +215,30 @@ pub(super) fn dispatch(a: &Value) -> Output {
                 ));
             }
             Ok(Value::Null)
+        }
+        "identitySource" => {
+            // Input contains presence flags only. The host hashes the selected
+            // value locally, preserving existing thread identity digests.
+            let order: [&str; 2] = match text(&a["kind"]) {
+                "chatgpt" => ["userId", "email"],
+                "apiKey" => ["codexKey", "openaiKey"],
+                _ => {
+                    return Err(fault(
+                        "INVALID_CONFIG",
+                        "Codex is not signed in through a supported local account.",
+                    ))
+                }
+            };
+            let key = order
+                .into_iter()
+                .find(|key| a["fields"].get(*key).is_some());
+            match key {
+                Some(key) if a["fields"][key] == true => Ok(json!(key)),
+                _ => Err(fault(
+                    "INVALID_CONFIG",
+                    "Codex is not signed in through a supported local account.",
+                )),
+            }
         }
         "identity" => {
             if a["bound"] == true && a.get("saved") != a.get("current") {
@@ -291,6 +375,9 @@ fn goal(a: &Value) -> Value {
         _ => "set",
     };
     plan["action"] = json!(action);
+    if action == "clear" {
+        plan["result"] = note("已清除当前 Codex 会话的目标。");
+    }
     if action != "set" || a.get("hasPrior").is_none() {
         return plan;
     }
@@ -322,9 +409,11 @@ fn goal(a: &Value) -> Value {
             return json!({"message":invalid("Codex 目标最多可输入 4000 个字符。")});
         }
         plan["objective"] = json!(objective);
+        plan["resetProgress"] = json!(true);
     }
     if verb == "pause" {
         plan["status"] = json!("paused");
+        plan["stopContinuation"] = json!(true);
     }
     if creates || verb == "resume" {
         plan["status"] = json!("active");

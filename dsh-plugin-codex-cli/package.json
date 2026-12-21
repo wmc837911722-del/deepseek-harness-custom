@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-codex-cli",
-  "version": "0.5.0",
+  "version": "0.5.4",
   "private": true,
   "description": "Use the signed-in local Codex CLI as a DeepSeek Harness model provider.",
   "type": "module",
@@ -30,6 +30,7 @@
     "core.mjs",
     "windows.mjs",
     "dist/windows-home.mjs",
+    "dist/windows-npm.mjs",
     "dist/dsh-bridge-*.exe",
     "dist/windows-licenses.txt"
   ],

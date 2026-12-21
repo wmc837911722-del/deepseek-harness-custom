@@ -1,0 +1,45 @@
+@import './accounts.css';
+
+/* Let the first hero option sit beside the preset, leaving the trailing
+   space to Harness's other option controls. */
+[data-slot="conversation.hero.agentPreset"] + div:has(> [data-slot="conversation.hero.options"] .wb-choice){
+  margin-left:0;flex:1 1 auto;min-width:54px;
+}
+/* The legacy Codex plugin follows the workspace default, even while
+   this blank composer has a separate model directory. */
+[data-content-phase="hero"] [data-composer-seat]:has(.wb-choice) .dsc-fast-wrap{display:none!important}
+.wb-cli-fast{
+  flex:none;display:inline-grid;place-items:center;width:28px;height:28px;padding:0;
+  border:1px solid transparent;border-radius:7px;background:transparent;
+  color:var(--dsw-alias-label-secondary,CanvasText);cursor:pointer;-webkit-app-region:no-drag;
+}
+.wb-cli-fast:hover:enabled{background:var(--dsw-alias-interactive-bg-hover,#81819716)}
+.wb-cli-fast[aria-pressed=true]{
+  color:light-dark(#6632b2,#d3b8ff);background:light-dark(#f4edff,#3e3152);border-color:currentColor
+}
+.wb-cli-fast:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+.wb-cli-fast:disabled{opacity:.48;cursor:default}
+.wb-choice-anchor{min-width:54px;max-width:min(100%,180px);margin-right:auto}
+.wb-choice{
+  display:inline-flex;align-items:center;gap:4px;padding:0 8px;min-width:0;max-width:100%;min-height:28px;
+  border:none;border-radius:var(--dsw-radius-sm,6px);background:transparent;
+  color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;font-weight:500;
+  cursor:pointer;white-space:nowrap;-webkit-app-region:no-drag;
+}
+.wb-choice:hover,.wb-choice[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover,#8882)}
+.wb-choice .wb-logo,.wb-choice svg{display:inline-flex;flex:none}
+.wb-choice > span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+
+.wb-logo{display:inline-grid;place-items:center;color:inherit;flex:none}
+.wb-logo img{display:block;object-fit:contain;pointer-events:none}
+.wb-logo.wb-opencode img+img{display:none}
+@media (prefers-color-scheme:dark){
+  .wb-logo.wb-opencode img:first-child{display:none}
+  .wb-logo.wb-opencode img+img{display:block}
+}
+.wb-logo.wb-claude img{border-radius:22%}
+.wb-logo svg{color:inherit}
+
+/* Codingns owns external models and their service tiers. */
+.wb-codingns-seat{display:contents}
+[data-composer-card]:has(.codingns4dsh-model-root) .dsc-fast-wrap{display:none!important}

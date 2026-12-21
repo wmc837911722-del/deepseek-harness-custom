@@ -312,3 +312,37 @@ test('directory descriptor thresholds match JSON UTF-16 size and never reuse cha
   assert.ok(!changed.deferred.has('alpha_operation_47'))
   assert.deepEqual(changed.full.at(-1),tools.at(-1))
 })
+
+test('compact directory keeps UTF-16 thresholds and original order in both callers', async t => {
+  const { botToolDirectory } = await import('../tool-directory.mjs')
+  const tools = Array.from({ length: 16 }, (_, i) => ({
+    name: 'fixture_' + i, description: '工具', parameters: { type: 'object' },
+  }))
+  const prefix = '📁'.repeat(239) + '开'
+  tools[0].description = prefix
+  tools[1].description = prefix + '🌐'
+  tools[3].description = '线'.repeat(239) + '⚡𠮷'
+  delete tools[4].description
+  const history = [
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call1', ...call('fixture_2') }] },
+    { role: 'user', content: [{ type: 'text', text: 'fixture_11; ask fixture_7' }] },
+  ]
+  const get = () => botToolDirectory(tools, history, bot.botSkillNames)
+  tools[15].parameters.padding = ''
+  tools[15].parameters.padding = 'x'.repeat(23999 - JSON.stringify(tools).length)
+  assert.equal(get(), undefined)
+  tools[15].parameters.padding += 'x'
+  const plan = get()
+  assert.deepEqual(plan.full, [tools[2], tools[7], tools[11]])
+  assert.deepEqual(plan.directory.slice(0, 4), [
+    { name: 'fixture_0', description: prefix },
+    { name: 'fixture_1', description: prefix + '…' },
+    { name: 'fixture_3', description: '线'.repeat(239) + '⚡…' },
+    { name: 'fixture_4', description: '' },
+  ])
+  const cli = await fixture(t, [reply('done')])
+  await Array.fromAsync(cli.events(tools, { messages: history }))
+  const [input] = await cli.requests()
+  assert.deepEqual(input.tools, plan.full)
+  assert.deepEqual(input.toolDirectory, plan.directory)
+})

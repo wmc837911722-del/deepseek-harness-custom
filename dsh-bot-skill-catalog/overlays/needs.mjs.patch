@@ -1,0 +1,209 @@
+--- a/lib/needs.mjs
++++ b/lib/needs.mjs
+@@ -32,6 +32,7 @@
+  * @module @kadaliao/dsh-bots/lib/needs
+  */
+ 
++import { rustCall } from './rust-core.mjs';
+ import { randomInt } from 'node:crypto';
+ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+ import { join } from 'node:path';
+@@ -40,20 +41,17 @@
+ 
+ export const NEED_ID_RE = /^n[a-z0-9]{8}$/;
+ /** What a person sees a need as, most pressing first; `todo`: filed on the board, not handed out yet (0.12). */
+-export const NEED_STATUSES = ['waiting', 'working', 'failed', 'done', 'stopped', 'todo'];
++export const { NEED_STATUSES, MAX_AFTER, KEEP_SETTLED } = rustCall('bots.board.rules');
+ /** Longest title, in characters. */
+ export const MAX_NEED_TITLE = 80;
+ /** Longest description of a card filed on the board, in characters. */
+ export const MAX_DESCRIPTION = 20_000;
+-/** Most cards one card may wait for (0.13). */
+-export const MAX_AFTER = 10;
+ const PROJECT_ID_RE = /^pj[a-z0-9]{8}$/;
+ /** Longest piece of the person's words one need keeps. */
+ export const MAX_ASK = 2000;
+ /** The person's messages one need keeps; past this the oldest go (the first, the request itself, stays). */
+ export const KEEP_ASKS = 20;
+ /** Settled needs `prune` keeps by default. */
+-export const KEEP_SETTLED = 500;
+ 
+ const ALNUM = 'abcdefghijklmnopqrstuvwxyz0123456789';
+ 
+@@ -112,9 +110,11 @@
+ 
+ /** `after` (need ids, not its own, at most MAX_AFTER) and `startWith` (a bot id) as stored, or undefined. */
+ function afterFields(raw) {
+-  const after = [...new Set((Array.isArray(raw.after) ? raw.after : []).filter((id) => NEED_ID_RE.test(String(id)) && id !== raw.id))].slice(0, MAX_AFTER);
+-  const startWith = typeof raw.startWith === 'string' && raw.startWith.trim() ? raw.startWith.trim().slice(0, 100) : '';
+-  return { after: after.length ? after : undefined, startWith: startWith || undefined };
++  const { after, startWith } = rustCall('bots.board.after', {
++    id: raw.id, after: Array.isArray(raw.after) ? raw.after.filter(id => typeof id === 'string') : [],
++    startWith: typeof raw.startWith === 'string' ? raw.startWith.trim().slice(0, 100).toWellFormed() : '',
++  });
++  return { after, startWith };
+ }
+ 
+ /**
+@@ -190,34 +190,12 @@
+  */
+ export function needStatus(need, tasks, stageOf) {
+   const list = (Array.isArray(tasks) ? tasks : []).filter(Boolean);
+-  const stages = list.map((t) => ({ t, stage: stageOf(t) }));
+-  const count = (s) => stages.filter((x) => x.stage === s).length;
+-  const done = count('done');
+-  const failed = stages.filter((x) => x.stage === 'failed' && x.t.ended).length;
+-  const stalled = count('stalled');
+-  const waiting = stages.filter((x) => x.stage === 'question' || (x.stage === 'failed' && !x.t.ended));
+-  const open = stages.filter((x) => !x.t.ended);
+-  let status;
+-  if (need?.closed) status = need.closed.outcome === 'done' ? 'done' : 'stopped';
+-  else if (list.length === 0 && need?.todo && !need?.tickets?.length) status = 'todo';
+-  else if (list.length === 0) status = need?.snapshot?.status ?? 'working';
+-  else if (waiting.length) status = 'waiting';
+-  else if (open.length) status = 'working';
+-  else if (done) status = 'done';
+-  else if (failed) status = 'failed';
+-  else status = 'stopped';
+-  const total = list.length || need?.snapshot?.total || 0;
+-  const endedAt = list.length && open.length === 0 ? Math.max(...list.map((t) => time(t.ended?.at))) : 0;
+-  return {
+-    status,
+-    done: list.length ? done : (need?.snapshot?.done ?? 0),
+-    total,
+-    failed,
+-    stalled,
+-    ...(endedAt ? { endedAt } : {}),
+-    // The tasks waiting for the person, so the board can say what they are asked.
+-    waiting: waiting.map((x) => x.t.id),
+-  };
++  return rustCall('bots.board.status', {
++    closed: !!need?.closed, outcome: need?.closed?.outcome, todo: !!need?.todo,
++    hasTickets: !!need?.tickets?.length,
++    snapshot: { status: need?.snapshot?.status, done: need?.snapshot?.done, total: need?.snapshot?.total },
++    tasks: list.map(t => ({ id: t.id, stage: stageOf(t), ended: !!t.ended, at: time(t.ended?.at) })),
++  });
+ }
+ 
+ /**
+@@ -308,17 +286,24 @@
+     return n?.mergedInto ? undefined : n;
+   };
+ 
+-  const addAsksTo = (n, asks) => {
+-    let added = false;
+-    for (const raw of asks ?? []) {
+-      const a = normalizeAsk(raw);
+-      if (!a) continue;
+-      if (a.id ? n.asks.some((x) => x.id === a.id) : n.asks.some((x) => x.text === a.text && x.at === a.at)) continue;
+-      n.asks.push(a);
+-      added = true;
+-    }
+-    if (n.asks.length > KEEP_ASKS) n.asks = [n.asks[0], ...n.asks.slice(-(KEEP_ASKS - 1))];
+-    return added;
++  function change(n, action, params = {}) {
++    const plan = rustCall('bots.board.change', { action, hasTickets: !!n.tickets.length, at: now(), ...params });
++    Object.assign(n, plan.set);
++    for (const key of plan.unset) n[key] = undefined;
++    changed(n);
++    return n;
++  }
++
++  const addAsksTo = (n, asks, sort = false) => {
++    const all = [...n.asks, ...(asks ?? []).map(normalizeAsk).filter(Boolean)];
++    const textKeys = new Map();
++    const rows = all.map(a => {
++      if (!textKeys.has(a.text)) textKeys.set(a.text, textKeys.size);
++      return { id: a.id, at: a.at, key: textKeys.get(a.text) };
++    });
++    const plan = rustCall('bots.board.asks', { rows, before: n.asks.length, sort });
++    n.asks = plan.indices.map(i => all[i]);
++    return plan.added;
+   };
+ 
+   return {
+@@ -367,14 +352,7 @@
+       if (!n.tickets.includes(ticketId)) n.tickets.push(ticketId);
+       byTicket.set(ticketId, n.id);
+       addAsksTo(n, asks);
+-      // Work handed out again makes a dropped (or done) need live again, and a card in To do started;
+-      // one the person had archived is back on the board.
+-      n.closed = undefined;
+-      n.todo = undefined;
+-      n.archivedAt = undefined;
+-      n.updatedAt = now();
+-      changed(n);
+-      return n;
++      return change(n, 'start');
+     },
+ 
+     /** The person said more about a need (a change, a follow-up): their words join it. */
+@@ -402,15 +380,12 @@
+       const from = find(id);
+       const to = find(into);
+       if (!from || !to || from.id === to.id) return undefined;
+-      for (const t of from.tickets) {
+-        if (!to.tickets.includes(t)) to.tickets.push(t);
+-        byTicket.set(t, to.id);
+-      }
+-      addAsksTo(to, from.asks);
+-      to.asks.sort((a, b) => a.at - b.at);
+-      to.createdAt = Math.min(to.createdAt, from.createdAt);
+-      // Work moved into a card in To do starts it, and brings an archived one back to the board.
+-      if (to.tickets.length) {
++      const plan = rustCall('bots.board.merge', { from: from.tickets, to: to.tickets, first: from.createdAt, second: to.createdAt });
++      addAsksTo(to, from.asks, true);
++      to.tickets = plan.tickets;
++      for (const id of from.tickets) byTicket.set(id, to.id);
++      to.createdAt = plan.createdAt;
++      if (plan.activate) {
+         to.todo = undefined;
+         to.archivedAt = undefined;
+       }
+@@ -429,11 +404,7 @@
+     close(id, { by = 'dispatcher', outcome } = {}) {
+       const n = find(id);
+       if (!n) return undefined;
+-      n.closed = { at: now(), by: by === 'user' ? 'user' : 'dispatcher', ...(outcome === 'done' ? { outcome: 'done' } : {}) };
+-      n.todo = undefined;
+-      n.updatedAt = now();
+-      changed(n);
+-      return n;
++      return change(n, 'close', { closedAt: now(), by, outcome });
+     },
+ 
+     /**
+@@ -443,15 +414,7 @@
+     start(id, { botId } = {}) {
+       const n = find(id);
+       if (!n) return undefined;
+-      if (typeof botId === 'string' && botId) n.botId = botId;
+-      n.todo = undefined;
+-      n.closed = undefined;
+-      n.archivedAt = undefined;
+-      // With no task yet, an old status no longer says anything.
+-      if (!n.tickets.length) n.snapshot = undefined;
+-      n.updatedAt = now();
+-      changed(n);
+-      return n;
++      return change(n, 'start', { botId });
+     },
+ 
+     /**
+@@ -571,9 +534,13 @@
+      */
+     prune({ keepSettled = KEEP_SETTLED } = {}) {
+       load();
+-      const settled = data.needs.filter((n) => !n.mergedInto && !n.archivedAt && ['done', 'failed', 'stopped'].includes(n.snapshot?.status ?? (n.closed ? 'stopped' : ''))).sort((a, b) => b.updatedAt - a.updatedAt);
+-      const drop = new Set(settled.slice(keepSettled).map((n) => n.id));
+-      for (const n of data.needs) if (n.mergedInto && (drop.has(n.mergedInto) || !byId.has(n.mergedInto))) drop.add(n.id);
++      const drop = new Set(rustCall('bots.board.prune', {
++        keep: Number(keepSettled),
++        items: data.needs.map(n => ({
++          id: n.id, mergedInto: n.mergedInto, archived: !!n.archivedAt, updatedAt: n.updatedAt,
++          closed: !!n.closed, status: n.snapshot?.status,
++        })),
++      }));
+       if (drop.size === 0) return 0;
+       data.needs = data.needs.filter((n) => !drop.has(n.id));
+       byId.clear();

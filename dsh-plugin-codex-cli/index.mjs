@@ -1,19 +1,48 @@
-import { codex, policy } from './core.mjs'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { codex, failure, policy } from './core.mjs'
 import { turnTimingSink } from './timing.mjs'
-import { createCodexAppServer } from './app-server.mjs'
-import { readModelPicker } from './picker.mjs'
 import { createRoutedSessionBridge } from './session-bridge.mjs'
 import { bindingStore, connectProfileServer } from './session-storage.mjs'
 import { installSkillEvidence } from './skill-evidence.mjs'
 import { installSlashHost } from './slash-host.mjs'
-import { failure, loadRawCatalog, nativeGoalInstructions, streamCodex } from './transport.mjs'
 
-const [provider, fastProvider] = policy.providers
 export const name = 'llm-codex-cli'
 export const inject = ['llm']
 
 function requestImageTarget(image) {
   return { width: image.width, height: image.height, maxBytes: image.bytes }
+}
+
+// Drop large catalogs even when the picker is never opened again. A read
+// still checks the deadline in case the desktop slept through the timer.
+function catalogCache() {
+  let rows, expires = 0, timer, disposed = false
+  // Arm the timeout in the plugin's scope so it cannot retain a caller's
+  // async context (including the current chat) for the lifetime of the cache.
+  const expire = AsyncLocalStorage.bind(() => {
+    const remaining = expires - Date.now()
+    if (remaining > 0) {
+      timer = setTimeout(expire, Math.min(remaining, policy.catalogMs))
+      timer.unref()
+    } else {
+      rows = timer = undefined
+    }
+  })
+  return {
+    get() { return Date.now() < expires ? rows : undefined },
+    set(value) {
+      if (disposed) return
+      clearTimeout(timer)
+      rows = value
+      expires = Date.now() + policy.catalogMs
+      expire()
+    },
+    dispose() {
+      disposed = true
+      clearTimeout(timer)
+      rows = timer = undefined
+    },
+  }
 }
 
 // The current header is already stamped before the adapter is called. An
@@ -43,32 +72,35 @@ export function apply(ctx, config = {}) {
   }
   installSkillEvidence(ctx)
 
-  let snapshot, expires = 0, nextRequest = 0, cachedRequest = 0
+  const picker = catalogCache()
+  const raw = catalogCache()
+  let nextRequest = 0, cachedRequest = 0
   async function catalog(signal) {
     signal?.throwIfAborted()
-    if (Date.now() < expires) return snapshot
+    const snapshot = picker.get()
+    if (snapshot) return snapshot
     const request = ++nextRequest
+    const { readModelPicker } = await import('./picker.mjs')
     const rows = await readModelPicker(executable, signal)
     // Callers can cancel independently. Only the newest successful lookup updates the cache.
     if (codex('schedule', {op:'catalogUpdate',request,cached:cachedRequest})) {
       cachedRequest = request
-      snapshot = rows
-      expires = Date.now() + policy.catalogMs
+      picker.set(rows)
     }
     return rows
   }
 
-  let rawRows, rawExpires = 0, rawRefresh
+  let rawRefresh
   async function rawCatalog(signal) {
     signal?.throwIfAborted()
-    if (Date.now() < rawExpires) return rawRows
+    const rawRows = raw.get()
+    if (rawRows) return rawRows
     // A model picker resolves many rows at once. Both routes share one bounded
     // refresh, whose lifetime does not depend on any caller's AbortSignal.
-    rawRefresh ??= loadRawCatalog(executable).then(rows => {
-      rawRows = rows
-      rawExpires = Date.now() + policy.catalogMs
-      return rows
-    }).finally(() => { rawRefresh = undefined })
+    rawRefresh ??= import('./transport.mjs')
+      .then(({ loadRawCatalog }) => loadRawCatalog(executable))
+      .then(rows => { raw.set(rows); return rows })
+      .finally(() => { rawRefresh = undefined })
     if (!signal) return rawRefresh
 
     let cancel
@@ -100,9 +132,12 @@ export function apply(ctx, config = {}) {
   const activeAgent = sessionId => ctx.get?.('agents')?.get(sessionId)
   const bridge = createRoutedSessionBridge({
     ...storage,
-    connect: () => connectProfileServer(ctx, createCodexAppServer, { executable, turnIdleMs, loadCatalog: (_path, signal) => rawCatalog(signal) }),
+    async connect() {
+      const { createCodexAppServer } = await import('./app-server.mjs')
+      return connectProfileServer(ctx, createCodexAppServer, { executable, turnIdleMs, loadCatalog: (_path, signal) => rawCatalog(signal) })
+    },
     resolveDefault: async (route, signal) => (await lookup(route, 'default', signal)).model,
-    resolveSelection: id => activeAgent(id)?.model.current(), goalInstructions: nativeGoalInstructions,
+    resolveSelection: id => activeAgent(id)?.model.current(), goalInstructions: policy.nativeGoalInstructions,
   })
   const archiveWork = new Map()
   function finishArchive({ sessionId }) {
@@ -127,14 +162,16 @@ export function apply(ctx, config = {}) {
       : event.type === 'request/header' ? event.data.header.config : undefined
     if (selection) bridge.selectionChanged(session.id, selection)
   })
-  ctx.effect?.(() => async () => { await bridge.close(); await Promise.allSettled(archiveWork.values()); await storage.close() })
-
-  async function modelsForRoute(route, signal) {
-    return codex('model', { op: 'route', route, rows: await catalog(signal) })
-  }
+  ctx.effect?.(() => async () => {
+    picker.dispose()
+    raw.dispose()
+    await bridge.close()
+    await Promise.allSettled(archiveWork.values())
+    await storage.close()
+  })
 
   async function lookup(route, id, signal) {
-    return codex('model', { op: 'lookup', route, id, rows: await modelsForRoute(route, signal) })
+    return codex('model', { op: 'lookup', route, id, rows: await catalog(signal) })
   }
 
   function register(route, name, fast = false) {
@@ -143,14 +180,15 @@ export function apply(ctx, config = {}) {
       return codex('model', { op: 'resolve', route, id, row, prepare, entries: await rawCatalog(signal) })
     }
     async function prepare(id, signal) {
-      const { row, modelEntry, info } = await resolve(id, signal, true)
+      const { model, modelEntry, info } = await resolve(id, signal, true)
       return {
         model: info,
         async *stream(options) {
-          const run = { ...options, model: row.model, reasoningEffort: options.reasoningEffort ?? info.reasoning?.defaultEffort }
+          const { streamCodex } = await import('./transport.mjs')
+          const run = { ...options, model }
           const limits = {
             onTurnTiming: metrics => recordTiming(metrics, options.sessionId, fast),
-            executable, modelEntry, fast, turnIdleMs, inputModalities: info.inputModalities, readImage, imageHandle,
+            executable, modelEntry, fast, turnIdleMs, pickerDefault: info.reasoning?.defaultEffort, inputModalities: info.inputModalities, readImage, imageHandle,
             botSkillNames: options.sessionId ? ctx.get?.('botSkillCatalog')?.namesFor(options.sessionId) : undefined,
           }
           const agent = options.sessionId && activeAgent(options.sessionId)
@@ -165,7 +203,7 @@ export function apply(ctx, config = {}) {
             return
           }
           const events = await bridge.withTurn({ sessionId: options.sessionId,
-            selection: { provider: route, model: row.model }, messages: options.messages, signal: options.signal,
+            selection: { provider: route, model }, messages: options.messages, signal: options.signal,
             eligible: origin.eligible },
           native => Array.fromAsync(streamCodex({ ...run, messages: native.messages }, { ...limits, native })))
           options.signal?.throwIfAborted()
@@ -182,11 +220,12 @@ export function apply(ctx, config = {}) {
         return requestImageTarget(image)
       },
       async listModels() {
-        const rows = await modelsForRoute(route)
+        const rows = await catalog()
         // Preserve the CLI picker on versions without a working debug catalog.
         // It remains possible to list models even if exact execution is unavailable.
-        const needsRaw = codex('model', { op: 'needsRaw', rows })
-        const entries = needsRaw ? await rawCatalog().catch(() => []) : []
+        const direct = codex('model', { op: 'list', route, rows })
+        if (direct) return direct
+        const entries = await rawCatalog().catch(() => [])
         return codex('model', { op: 'list', route, rows, entries })
       },
       async resolveModel(_provider, id, signal) { return (await resolve(id, signal)).info },
@@ -198,8 +237,7 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  register(provider, 'Codex CLI')
-  register(fastProvider, 'Codex CLI · Fast', true)
+  for (const provider of policy.providers) register(...provider)
 }
 
 export default { name, inject, apply }

@@ -3,17 +3,18 @@ import { exchange, inspectClaude } from './account-primary.mjs'
 import { rustCall } from '../rust-core.mjs'
 
 async function codexModels(entry, options) {
-  const { codex } = rustCall('workbench.accounts.probe')
-  return exchange(entry, options, codex.flags, async request => {
-    const { config } = await request('config/read', {
-      cwd: options.workspace || options.cwd, includeLayers: false,
-    }, 2400)
-    if (!config) throw new Error()
+  return exchange(entry, options, async (request, init, spec) => {
+    const { config: raw } = await request({
+      ...spec.config, params: { ...spec.config.params, cwd: options.workspace || options.cwd },
+    })
+    if (!raw) throw new Error()
+    const { model, model_provider, model_reasoning_effort, service_tier } = raw
+    const config = { model, model_provider, model_reasoning_effort, service_tier, features: { fast_mode: raw.features?.fast_mode } }
     const pages = []
     for (;;) {
       const params = rustCall('workbench.accounts.page', { config, pages })
       if (!params) break
-      try { pages.push(await request('model/list', params, 3000)) }
+      try { pages.push(await request({ ...spec.models, params })) }
       catch { break } // A legacy CLI may still report the configured model.
     }
     return rustCall('workbench.accounts.models', { agent:entry.id, config, pages })
@@ -21,9 +22,16 @@ async function codexModels(entry, options) {
 }
 
 async function claudeModels(entry, options) {
-  return inspectClaude(entry, options, async (request, init) => {
+  return inspectClaude(entry, options, async (request, init, spec) => {
     let settings
-    try { settings = await request('get_settings', {}, 1800) }
+    try {
+      const { applied, effective } = await request(spec.settings)
+      settings = {
+        applied: { model: applied?.model, effort: applied?.effort },
+        effective: effective && typeof effective === 'object' && !Array.isArray(effective)
+          ? { fastMode: effective.fastMode, fastModePerSessionOptIn: effective.fastModePerSessionOptIn } : undefined,
+      }
+    }
     catch { /* Older versions provide the list without the selected model. */ }
     return rustCall('workbench.accounts.models', { agent:entry.id, models:init.models, settings })
   })

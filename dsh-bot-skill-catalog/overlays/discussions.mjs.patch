@@ -1,0 +1,46 @@
+--- a/lib/discussions.mjs
++++ b/lib/discussions.mjs
+@@ -38,6 +38,8 @@
+ /** Discussions kept: the most recently active win; an archived one past this is forgotten. */
+ export const KEEP_DISCUSSIONS = 2000;
+ 
++import { rustCall } from './rust-core.mjs';
++
+ const str = (v) => (v == null ? '' : String(v).trim());
+ const seqOf = (v) => (Number.isSafeInteger(Number(v)) && Number(v) >= 0 ? Number(v) : undefined);
+ 
+@@ -61,7 +63,7 @@
+  * Returns `{sessionId, seq?}`, or null when there is nothing to fork.
+  */
+ export function forkPoint({ thread, root, fallback } = {}) {
+-  return positionOf(thread) ?? positionOf(root) ?? (str(fallback) ? { sessionId: str(fallback) } : null);
++  return rustCall('bots.routing.fork', { thread: positionOf(thread), root: positionOf(root), fallback: str(fallback) });
+ }
+ 
+ /**
+@@ -79,21 +81,10 @@
+   const t = Number(at);
+   if (!Number.isFinite(t) || list.length === 0) return undefined;
+   const timeOf = (e) => (typeof e?.time === 'number' ? e.time : Date.parse(e?.time ?? '') || 0);
+-  let mine = -1;
+-  for (let i = 0; i < list.length; i += 1) {
+-    if (timeOf(list[i]) <= t + slackMs) mine = i;
+-    else break;
+-  }
+-  if (mine < 0) return undefined;
+-  if (fromPerson) {
+-    // Logged when it was sent, maybe a while before a model took it: its own event is the first
+-    // person's message from that moment on, and the end of the turn that took it counts.
+-    const own = list.findIndex((e) => e?.type === 'user/message' && timeOf(e) >= t - 50);
+-    if (own < 0) return seqOf(list[mine].seq);
+-    for (let i = own; i < list.length; i += 1) if (list[i]?.type === 'turn/end') return seqOf(list[i].seq);
+-    return seqOf(list[own].seq);
+-  }
+-  return seqOf(list[mine].seq);
++  const index = rustCall('bots.routing.sequence', {
++    at: t, person: !!fromPerson, slack: Number(slackMs), events: list.map(e => [timeOf(e), e?.type]),
++  });
++  return index == null ? undefined : seqOf(list[index]?.seq);
+ }
+ 
+ /**

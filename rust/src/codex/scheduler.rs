@@ -9,6 +9,52 @@ fn busy(reason: &str) -> Value {
     fault("BUSY", reason)
 }
 
+fn settled(a: &Value) -> Output {
+    if a["unsettled"] == true || a["uncertain"] == true {
+        return Err(busy(
+            "Codex has not confirmed that the previous turn ended.",
+        ));
+    }
+    Ok(Value::Null)
+}
+
+fn enqueue(queue: &Value, added: &Value, goal: bool) -> Value {
+    let total = count(&queue["bytes"])
+        .zip(count(added))
+        .and_then(|(b, n)| b.checked_add(n));
+    if count(&queue["count"]).is_none_or(|n| n >= MAX_PENDING * 16)
+        || total.is_none_or(|n| n > FRAME_BYTES)
+    {
+        let reason = if goal {
+            "The pending Codex goal exceeded the event buffer limit."
+        } else {
+            "The Codex turn exceeded the event buffer limit."
+        };
+        return json!({"failure":fault("INVALID_RESPONSE", reason)});
+    }
+    json!({"bytes":total})
+}
+
+// Resolve stale turns before admitting events into either bounded queue. Thread
+// status and goal updates must never consume the active turn's event budget.
+fn route(a: &Value) -> Value {
+    if a["threadEvent"] != true {
+        if a["unsettled"] == true && a["unsettledId"] == a["turnId"] {
+            return json!({"resolved":a["method"]=="turn/completed"});
+        }
+        if let Some(queue) = a.get("operation") {
+            if queue["ended"] == true {
+                return json!({});
+            }
+            return json!({"operation":enqueue(queue, &a["added"], false)});
+        }
+    }
+    if let Some(goal) = a.get("goal") {
+        return json!({"goal":enqueue(goal, &a["added"], true)});
+    }
+    json!({"background":super::rpc::background(a)})
+}
+
 pub(super) fn dispatch(a: &Value) -> Output {
     let op = text(&a["op"]);
     let flag = |key: &str| a[key] == true;
@@ -22,14 +68,7 @@ pub(super) fn dispatch(a: &Value) -> Output {
             }
             Ok(Value::Null)
         }
-        "settled" => {
-            if flag("unsettled") || flag("uncertain") {
-                return Err(busy(
-                    "Codex has not confirmed that the previous turn ended.",
-                ));
-            }
-            Ok(Value::Null)
-        }
+        "settled" => settled(a),
         "begin" => {
             if flag("occupied")
                 || flag("goal")
@@ -42,22 +81,29 @@ pub(super) fn dispatch(a: &Value) -> Output {
             }
             Ok(Value::Null)
         }
-        "enqueue" => {
-            let total = count(&a["bytes"])
-                .zip(count(&a["added"]))
-                .map(|(bytes, added)| bytes + added);
-            if count(&a["count"]).is_none_or(|n| n >= MAX_PENDING * 16)
-                || total.is_none_or(|n| n > FRAME_BYTES)
-            {
-                let reason = if flag("goal") {
-                    "The pending Codex goal exceeded the event buffer limit."
-                } else {
-                    "The Codex turn exceeded the event buffer limit."
-                };
-                return Ok(json!({"failure":fault("INVALID_RESPONSE",reason)}));
+        "route" => Ok(route(a)),
+        "allowGoal" => {
+            let Some(allowed) = a["allowed"].as_bool() else {
+                return Err(fault(
+                    "INVALID_REQUEST",
+                    "Goal continuation policy must be explicit.",
+                ));
+            };
+            if allowed {
+                settled(a)?;
             }
-            Ok(json!({"bytes":total}))
+            Ok(json!(allowed))
         }
+        "beginGoal" => {
+            if !flag("stop") {
+                settled(a)?;
+            }
+            if flag("pending") {
+                return Err(busy("A Codex goal update is pending for this thread."));
+            }
+            Ok(json!(flag("watch") && !flag("alreadyAllowed")))
+        }
+        "commitGoal" => Ok(json!(flag("current") && a["status"] == "active")),
         "release" => {
             let action = if !flag("requireTerminal") || flag("closed") || !valid_id(&a["turn"]) {
                 "done"
@@ -130,8 +176,7 @@ mod tests {
         assert!(dispatch(&json!({"op":"admit","pending":128})).is_err());
         assert!(dispatch(&json!({"op":"begin","count":2,"pendingGoal":true})).is_err());
         assert!(
-            dispatch(&json!({"op":"enqueue","bytes":FRAME_BYTES,"added":1,"count":0})).unwrap()
-                ["failure"]
+            enqueue(&json!({"bytes":FRAME_BYTES,"count":0}), &json!(1), false)["failure"]
                 .is_object()
         );
         let mut event = json!({"op":"turn","id":"other","turn":"owned","method":"turn/completed","status":"interrupted","recovering":true});

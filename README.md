@@ -6,6 +6,8 @@
 
 ## 一键安装 DeepSeek Harness 定制插件
 
+当前源码构建的候选版新增 CodingNS。下方链接指向 GitHub 上一次正式发布的版本，具体插件以所下载的清单为准。
+
 | 平台 | 下载安装包 | 解压后双击 |
 | --- | --- | --- |
 | Mac（Apple 芯片或 Intel） | [DeepSeek-Harness-Mac.zip](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/latest/download/DeepSeek-Harness-Mac.zip) | `Install.command` |
@@ -17,7 +19,7 @@
 
 ## 仓库里的两套 Harness
 
-- **DeepSeek Harness 定制**包括下表的 9 个模块，使用者自行安装官方 DeepSeek Harness 客户端。
+- **DeepSeek Harness 定制**包括下表的 10 个模块，使用者自行安装官方 DeepSeek Harness 客户端。
 - **Claude Code + Codex 验证工作流**可以单独接入 Git 项目，由 Claude Code 实现，由 Codex 审核测试证据和代码变更。包含限次修复循环、Shell 脚本、JSON Schema 和离线测试。 [工作流文档](claude-codex-workflow/README.md)
 
 ## DeepSeek Harness 定制模块
@@ -25,6 +27,7 @@
 | 目录 | 内容 |
 | --- | --- |
 | [dsh-bot-skill-catalog](dsh-bot-skill-catalog) | Bots `0.21.0` 的累计定制。含角色技能、委派、协作、事件触发、工作现场、应用目录和需求看板 |
+| [dsh-codingns](dsh-codingns) | Codingns4DSH 的会话恢复、模型选择、授权、配额和后台投递适配 |
 | [dsh-plugin-agent-workbench](dsh-plugin-agent-workbench) | 多助手、项目、账号、会话和终端，含 Windows 桥接工具 |
 | [dsh-plugin-codex-cli](dsh-plugin-codex-cli) | Codex CLI 模型适配器、模型目录和推理档位选择 |
 | [dsh-plugin-git-env](dsh-plugin-git-env) | 跨终端和子进程保留 Git 配置 |
@@ -40,14 +43,16 @@
 
 | Rust 模块 | 负责的规则 |
 | --- | --- |
+| `codingns` | 旧会话归属、模型和档位解析、委派绑定、原生授权、配额窗口、投递与句柄回收 |
 | `installer` | 两端适配范围、插件列表、升级策略、安装校验与回滚判断 |
 | `bots` | 建部与任命、部门可见性、模型继承与授权、协作、调查证据、技能匹配、附件选择和事件触发 |
 | `im` | 手机入口的来源校验、文件与图片交接、审批、回执、投递和恢复判断 |
 | `codex` | 模型目录、协议投影、命令选项、会话、重试和工具证据 |
 | `workbench` | 助手协议、账号、项目、终端、会话状态与 Git 配置 |
+| `git-env` | Git 子进程继承配置筛选，工作台共用同一份规则 |
 | `tools` | 联系人绑定、只读消息与媒体规则、Meegle 筛选及审查流程 |
 
-Harness 入口、事件订阅、数据落盘、MCP 与外部 CLI 调用、系统窗口和界面仍保留宿主适配。macOS 侧栏为样式插件。Windows 终端桥接使用 Go，macOS 原生媒体预览使用 Swift。上游 Bots 和 IM 按固定校验值重建。Bots 的 `overlays/` 每个补丁直接对应一个上游文件。
+Harness 入口、事件订阅、数据落盘、MCP 与外部 CLI 调用、系统窗口和界面仍保留宿主适配。macOS 侧栏为样式插件。Windows 终端桥接使用 Go，macOS 原生媒体预览使用 Swift。上游 Bots、IM 和 CodingNS 按固定校验值重建。部分上游业务仍由 JavaScript 执行，当前源码的迁移范围见[组合验收步骤](docs/releases.md)。Bots 的 `overlays/` 每个补丁直接对应一个上游文件。
 
 ## 手动安装与配套脚本
 
@@ -71,7 +76,7 @@ do
 done
 ```
 
-仅构建单个领域时，可以给 `scripts/build_rust.py` 传入 `bots`、`codex`、`im`、`workbench` 或 `tools`。Git 环境插件使用 `workbench`。使用 `npm pack --ignore-scripts` 之前必须显式生成 Rust 文件。独立部署工具时，连同生成的 `rust_core.py` 和目标平台的 `dsh-tools` 一起复制。工作流只需复制构建后的整个 `workflow/` 目录。
+仅构建单个领域时，可以给 `scripts/build_rust.py` 传入上表中的领域名。单独构建 Git 环境插件时运行 `python3 scripts/build_rust.py git-env`。使用 `npm pack --ignore-scripts` 之前必须显式生成 Rust 文件。独立部署工具时，连同生成的 `rust_core.py` 和目标平台的 `dsh-tools` 一起复制。工作流只需复制构建后的整个 `workflow/` 目录。
 
 Bots 构建脚本校验上游 tarball 的 SHA-256。脚本最后输出生成的包位置。可以在 Harness 的「插件」面板中按绝对路径安装，或使用 `dsh plugin --profile desktop add /absolute/path/to/plugin.tgz --ignore-scripts`。替换已经运行的桌面插件前先结束手头任务，安装后打开 Harness 核对插件版本。
 
@@ -101,4 +106,4 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSe
 
 Bots 目录的 `test/` 包含按客户端文件或解包路径执行的独立测试。原始上游版权和许可证随对应目录的声明保留。
 
-构建六个插件并在临时 Desktop 配置中做离线安装和回归，请参见[组合验收步骤](docs/releases.md)。
+构建七个插件并在临时 Desktop 配置中做离线安装和回归，请参见[组合验收步骤](docs/releases.md)。

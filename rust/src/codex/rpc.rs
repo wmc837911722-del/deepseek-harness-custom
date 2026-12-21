@@ -239,7 +239,7 @@ fn decode(frame: &str) -> Output {
     Ok(json!({"threadEvent":thread,"event":pick(&message,&["method","params"])}))
 }
 
-fn background(a: &Value) -> Value {
+pub(super) fn background(a: &Value) -> Value {
     let method = text(&a["method"]);
     let allowed = a["allowed"] == true;
     if thread_event(method) {

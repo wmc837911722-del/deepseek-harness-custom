@@ -1,3 +1,4 @@
+import policy from './renderer-policy.js'
 import {useSyncExternalStore} from 'react'
 
 const blank={providers:[],results:{},loading:false,error:'',selected:null}
@@ -5,7 +6,7 @@ export const accountKey=(agent,profile)=>agent+'/'+profile
 export const statusFor=(data,p,id=p.active)=>data.results[accountKey(p.id,id)]||{state:'pending'}
 export function isConnected(data,p){
   const status=statusFor(data,p)
-  return p.available&&!p.blocked&&status.state==='connected'&&(!status.expiresAt||status.expiresAt>Date.now())
+  return p.available&&!p.blocked&&status.state===policy.accounts.ready&&(!status.expiresAt||status.expiresAt>Date.now())
 }
 
 // One short-lived store per plugin instance. All three surfaces see the same
@@ -16,7 +17,7 @@ export function accountStore({rpc,allowed,observeHost}){
   let running=0
   const queue=[]
   function pump(){
-    while(queue.length&&running<4){
+    while(queue.length&&running<policy.accounts.concurrency){
       const job=queue.shift()
       running++
       void job().finally(()=>{running--;pump()})
@@ -28,6 +29,7 @@ export function accountStore({rpc,allowed,observeHost}){
   }
   function reset(){
     generation++
+    queue.length=0
     tickets.clear()
     expanded=undefined
     updated=0
@@ -52,7 +54,7 @@ export function accountStore({rpc,allowed,observeHost}){
   }
   async function refresh(force=false){
     if(!allowed())return reset()
-    if(!force && (state.loading||Date.now()-updated<60000))return
+    if(!force && (state.loading||Date.now()-updated<policy.accounts.refreshMs))return
     const rev=++generation
     queue.length=0
     tickets.clear()
@@ -107,18 +109,25 @@ export function accountStore({rpc,allowed,observeHost}){
   function subscribe(fn){
     listeners.add(fn)
     if(listeners.size===1){
-      const focus=()=>{if(!allowed())reset();else if(!document.hidden)void refresh()}
+      let timer
+      const focus=()=>{
+        window.clearTimeout(timer)
+        // Always revoke stale evidence on sign-out, even while minimized.
+        if(!allowed())return reset()
+        if(document.visibilityState==='hidden')return
+        timer=window.setTimeout(focus,policy.accounts.focusMs)
+        void refresh()
+      }
       const observer=observeHost(focus)
-      const timer=window.setInterval(focus,120000)
       window.addEventListener('focus',focus)
       document.addEventListener('visibilitychange',focus)
       dispose=()=>{
         observer()
-        window.clearInterval(timer)
+        window.clearTimeout(timer)
         window.removeEventListener('focus',focus)
         document.removeEventListener('visibilitychange',focus)
       }
-      void refresh()
+      focus()
     }
     return ()=>{
       listeners.delete(fn)

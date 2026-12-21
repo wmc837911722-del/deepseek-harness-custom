@@ -18,7 +18,7 @@ export async function resolveWeixinAtlasHome({
   state, harness, key, ownerUserId, signal,
   home = process.env.DSH_HOME || join(homedir(), '.dsh'),
 }) {
-  if (!ownerUserId || key !== `p2p:${ownerUserId}` || typeof state.atlasHomeFor !== 'function') return null;
+  if (typeof state.atlasHomeFor !== 'function' || !rustCall('im.atlasOwner', { owner: ownerUserId, key })) return null;
   const previous = state.sessionFor(key);
   const workspace = harness.currentConversationWorkspace?.(key);
   if (!previous || typeof workspace !== 'string' || !isAbsolute(workspace)) return null;

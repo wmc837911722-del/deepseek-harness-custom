@@ -26,7 +26,39 @@ fn allowed(path: &str, windows: bool) -> bool {
     len(path) <= 4096 && path.split('/').all(|k| visible(k, windows))
 }
 
-fn status(data: &str, windows: bool) -> V {
+const MAX_ITEMS: usize = 1000;
+const BATCH: usize = 64;
+const TEXT_BYTES: usize = 256 * 1024;
+
+// Return indices so host dirents and locale-aware sorting stay outside Wasm.
+// A hidden entry past the limit must not reveal itself through the "more" flag.
+fn entries(a: &V, windows: bool) -> Answer {
+    let names = list(&a["names"]);
+    let count = a["count"]
+        .as_u64()
+        .filter(|n| *n <= MAX_ITEMS as u64)
+        .ok_or("Invalid project entry count")? as usize;
+    require(names.len() <= BATCH, "Too many directory entries")?;
+    let mut indices = Vec::new();
+    let mut limited = false;
+    for (index, name) in names.iter().enumerate() {
+        if !visible(strval(name), windows) {
+            continue;
+        }
+        if count + indices.len() >= MAX_ITEMS {
+            limited = true;
+            break;
+        }
+        indices.push(index);
+    }
+    Ok(json!({"indices":indices,"limited":limited}))
+}
+
+fn status(a: &V, windows: bool) -> V {
+    let data = strval(&a["result"]);
+    let requested = a["rel"].as_str();
+    let canonical = a["canonical"].as_str();
+    let mut seen = HashSet::new();
     let mut rows = data.split('\0');
     let first = rows.next().unwrap_or("");
     let branch = first.strip_prefix("## ").unwrap_or(first);
@@ -40,6 +72,18 @@ fn status(data: &str, windows: bool) -> V {
             hidden += 1;
             continue;
         };
+        // Retain only requested rows for a diff, including paths beyond the
+        // summary cap. Count unique paths without cloning long paths twice.
+        if let Some(requested) = requested {
+            if path != requested && (!windows || Some(path) != canonical) {
+                continue;
+            }
+        } else {
+            seen.insert(path);
+            if changes.len() >= MAX_ITEMS && !changes.contains_key(path) {
+                continue;
+            }
+        }
         let entry = changes.entry(path).or_insert_with(|| json!({"path":path}));
         if row.starts_with("??") {
             entry["untracked"] = json!(true)
@@ -48,7 +92,28 @@ fn status(data: &str, windows: bool) -> V {
             entry["modified"] = json!(row.get(1..2).unwrap_or("").trim());
         }
     }
-    json!({"branch":initial.unwrap_or(branch),"changes":changes,"hidden":hidden,"unborn":initial.is_some()})
+    if let Some(requested) = requested {
+        return changes
+            .remove(requested)
+            .or_else(|| canonical.and_then(|path| changes.remove(path)))
+            .unwrap_or_default();
+    }
+    let rows: Vec<_> = changes.into_iter().map(|(_, entry)| entry).collect();
+    let mut result = json!({"branch":initial.unwrap_or(branch),"hidden":hidden,"count":seen.len(),"unborn":initial.is_some()});
+    if windows {
+        let mut parents = serde_json::Map::new();
+        for (index, row) in rows.iter().enumerate() {
+            if let Some((parent, _)) = strval(&row["path"]).rsplit_once('/') {
+                let indices = parents.entry(parent).or_insert_with(|| json!([]));
+                if let Some(indices) = indices.as_array_mut() {
+                    indices.push(json!(index));
+                }
+            }
+        }
+        result["parents"] = V::Object(parents);
+    }
+    result["changes"] = V::Array(rows);
+    result
 }
 
 fn filters(keys: &str) -> V {
@@ -71,11 +136,20 @@ fn filters(keys: &str) -> V {
 pub(super) fn dispatch(op: &str, a: &V) -> Answer {
     let windows = a["windows"] == true;
     Ok(match op {
+        "limits" => json!({"batch":BATCH,"text":TEXT_BYTES,"section":TEXT_BYTES*2,"pointer":8192}),
+        "entries" => return entries(a, windows),
+        "gitPointer" => {
+            let raw = strval(a).trim();
+            json!(raw
+                .strip_prefix("gitdir: ")
+                .filter(|s| !s.is_empty() && !s.contains(['\r', '\n', '\u{2028}', '\u{2029}'])))
+        }
         "component" => json!(component(&strval(a).nfkc().collect::<String>())),
         "windows" => json!(windows_project(strval(a))),
         "visible" => json!(visible(strval(&a["name"]), windows)),
         "allowed" => json!(allowed(strval(&a["rel"]), windows)),
         "git" => json!({
+            "timeout":6000,"maxBuffer":4*1024*1024,
             "options":["--no-pager","--no-optional-locks","--literal-pathspecs","-c","core.fsmonitor=false",
                 "-c","core.hooksPath=/dev/null","-c","log.showSignature=false","-c","status.submoduleSummary=false",
                 "-c","core.quotePath=false","-c","core.untrackedCache=false"],
@@ -87,7 +161,7 @@ pub(super) fn dispatch(op: &str, a: &V) -> Answer {
             "log":["log","-6","--no-show-signature","--format=%h%x00%s","--"]
         }),
         "filters" => filters(strval(a)),
-        "status" => status(strval(&a["result"]), windows),
+        "status" => status(a, windows),
         "commits" => json!(strval(a)
             .trim_end()
             .lines()

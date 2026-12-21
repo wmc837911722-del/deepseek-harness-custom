@@ -115,7 +115,11 @@ pub(super) fn dispatch(op: &str, mut a: V) -> Answer {
                 !truth(&a["resumeId"]) || valid_session(&a["resumeId"]),
                 "无法识别会话编号",
             )?;
-            Ok(V::Null)
+            Ok(json!(if primary(&a["agent"]) {
+                strval(&a["agent"])
+            } else {
+                "acp"
+            }))
         }
         "flags" => flags(&a["options"], &a["session"]),
         "session" => {

@@ -9,7 +9,7 @@
 
 安装器复用 Desktop 自带的 Node 和插件管理器，不需要管理员权限、Rust 或自行编译。首次安装可能联网获取 npm 依赖。若系统弹出安全提示，先核对下载来源及发布页的 `SHA256SUMS`。安装脚本和 Windows 辅助程序未做商业签名，无需关闭系统安全保护。
 
-**两端共有** Bots、IM、Codex CLI、Git 环境和多助手工作台。Mac 另含侧栏插件。Codex 和其他助手需要各自的 CLI 及登录，微信等消息渠道需单独授权。Windows 包含 x64 和 ARM64 辅助程序，按 Desktop 进程架构选择。已适配的 Windows 官方客户端为 x64，ARM64 辅助程序不代表已验证原生 ARM64 客户端。macOS 窗口及原生操作能力依赖系统授权。
+**当前候选版两端共有** Bots、IM、Codex CLI、Git 环境、多助手工作台和 CodingNS。上方的公开下载链接仍以 GitHub 实际发布的清单为准。Mac 另含侧栏插件。Codex 和其他助手需要各自的 CLI 及登录，微信等消息渠道需单独授权。Windows 包含 x64 和 ARM64 辅助程序，按 Desktop 进程架构选择。已适配的 Windows 官方客户端为 x64，ARM64 辅助程序不代表已验证原生 ARM64 客户端。macOS 窗口及原生操作能力依赖系统授权。
 
 ## 维护
 

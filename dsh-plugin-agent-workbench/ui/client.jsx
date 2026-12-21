@@ -4,8 +4,6 @@ import { withCatalog } from './catalog.js'
 import { accountStore } from './account-store.js'
 import { registerAccounts } from './Accounts.jsx'
 import { createChoice } from './AssistantChoice.jsx'
-import { Workbench } from './Workbench.jsx'
-import './style.css'
 
 const key = 'agent-workbench'
 
@@ -43,7 +41,14 @@ function observeHost(resume){
   return ()=>observer.disconnect()
 }
 
-export function plugin(css,Menu,FishLogo) {
+// esbuild turns this literal require into a local, one-time initializer.
+// A native conversation or the account settings never needs the panel.
+function Panel(props){
+  const {Workbench}=require('./Workbench.jsx')
+  return <Workbench {...props}/>
+}
+
+export function plugin(css,Menu,FishLogo,styles={}) {
   setHarnessLogo(FishLogo)
   return {inject:['slots'],apply(ctx) {
     const service = name => ctx.get?.(name)
@@ -102,7 +107,7 @@ export function plugin(css,Menu,FishLogo) {
     function Main(){
       if(React.useSyncExternalStore(observeHost,hostBlocked))return null
       return <Boundary exit={()=>leave()}>
-        <Workbench exit={()=>leave()} draftStore={draftStore} rpc={rpc} picker={picker} requests={requests} workspaces={workspaces}
+        <Panel styles={styles} exit={()=>leave()} draftStore={draftStore} rpc={rpc} picker={picker} requests={requests} workspaces={workspaces}
           resolveWorkspace={available}/>
       </Boundary>
     }

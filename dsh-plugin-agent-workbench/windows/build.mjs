@@ -36,3 +36,4 @@ for (const name of ['dsh-bridge-x64.exe','dsh-bridge-arm64.exe','windows-license
   copyFileSync(join(dist,name), join(codexDist,name))
 }
 copyFileSync(new URL('setup/home.mjs',import.meta.url),join(codexDist,'windows-home.mjs'))
+copyFileSync(new URL('../terminal/windows-npm.mjs',import.meta.url),join(codexDist,'windows-npm.mjs'))

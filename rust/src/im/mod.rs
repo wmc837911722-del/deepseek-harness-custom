@@ -1,4 +1,4 @@
-//! Policies for the Weixin IM adapter. All external effects are owned by the
+//! Shared IM and Weixin channel policies. All external effects are owned by the
 //! synchronous SQLite driver or the async Harness channel in the host.
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
@@ -12,15 +12,42 @@ macro_rules! re {
 }
 
 mod approval;
+mod channel;
+mod conversation;
+mod interaction;
 mod ledger;
 mod media;
+mod mobile;
 mod reports;
 mod routing;
 mod text;
+mod workspace;
 
 pub fn dispatch(op: &str, args: V) -> Result<V, String> {
     let a = &args;
     Ok(match op {
+        "modelCommand" => workspace::command(a),
+        "modelRoute" => json!(workspace::route(a)),
+        "modelTarget" => workspace::target(a),
+        "modelMatches" => json!(workspace::selection(a)),
+        "workspaceMutation" => workspace::mutation(a),
+        "approvalFailure" => interaction::failure(a),
+        "replyTransition" => interaction::reply(a),
+        "localCommand" => json!(conversation::command(a)),
+        "questionAnswer" => conversation::answer(a),
+        "navigate" => conversation::navigate(a),
+        "restoreRing" => conversation::restore(a),
+        "access" => json!(interaction::access(a)),
+        "harnessDecision" => json!(interaction::decision(s(&a["text"]))),
+        "validApproval" => json!(interaction::valid(a)),
+        "claimApproval" => interaction::claim(a),
+        "submitApproval" => json!(interaction::submit(a)),
+        "ticketRoute" => json!(interaction::route(a)),
+        "batch" => channel::batch(a),
+        "pendingApproval" => channel::pending(a).unwrap_or_default(),
+        "approvalResponse" => channel::response(a),
+        "approvalCurrent" => json!(approval::source(a).is_some_and(|active| active == a["source"])),
+        "reconcile" => json!(channel::reconcile(a)),
         "answer" => json!(text::answer(s(&a["answer"]))),
         "receipt" => json!(text::receipt(s(&a["text"]), rows(&a["recipients"]))),
         "approvalCommand" => approval::command(s(&a["text"])).unwrap_or_default(),
@@ -30,6 +57,20 @@ pub fn dispatch(op: &str, args: V) -> Result<V, String> {
         "approvalOffer" => json!(approval::offer(a)),
         "approvalBinding" => json!(approval::bound(a)),
         "approvalLive" => json!(approval::live(a)),
+        "approvalCommit" => json!(a["valid"] == true && approval::live(a) && approval::bound(a)),
+        "atlasOwner" => {
+            json!(present(&a["owner"]) && a["key"] == format!("p2p:{}", s(&a["owner"])))
+        }
+        "mobilePlan" => mobile::plan(a),
+        "visibleAnswer" => mobile::visible(a),
+        "mobileRetry" => mobile::retry(a),
+        "artifactError" => mobile::artifact(a),
+        "messageTime" => json!(mobile::timestamp(&a["id"], &a["now"])),
+        "mobileOrder" => mobile::order(a),
+        "newerContext" => json!(mobile::newer(a)),
+        "mobileSession" => mobile::session(a),
+        "mobileHistory" => mobile::recent(a),
+        "mobileSplit" => mobile::split(a)?,
         "media" => media::sources(rows(&a["items"])),
         "inbound" => media::inbound(a),
         "atlas" => routing::atlas(a).unwrap_or_default(),
