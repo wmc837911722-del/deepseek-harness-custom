@@ -1,25 +1,26 @@
-const profilePreset = 'bots-profile-full-access';
-const fullAccess = 'danger-full-access';
+import { rustCall } from './rust-core.mjs';
+const profilePreset = rustCall('bots.events.preset');
 
 export function createBotPermissionPolicy(isOwned) {
   const projections = new WeakMap();
 
   function choiceOf(session) {
     let choice = projections.get(session);
-    if (!choice) {
+    if (!choice || choice.nextSeq > session.seq) {
       choice = { nextSeq: 0, initialized: false, active: false };
       projections.set(session, choice);
     }
-    for (; choice.nextSeq < session.seq; choice.nextSeq++) {
-      const event = session.eventAt(choice.nextSeq);
-      if (!event || !session.isOwnSeq(choice.nextSeq)) continue;
-      if (event.type === 'permission/preset' && event.data.preset === profilePreset) {
-        choice.initialized = true;
-        choice.active = true;
-      } else if (event.type === 'permission/preset' || event.type === 'sandbox/mode' || event.type === 'approval/policy') {
-        choice.active = false;
+    const events = [];
+    const nextSeq = session.seq;
+    for (let i = choice.nextSeq; i < nextSeq; i++) {
+      const event = session.eventAt(i);
+      if (!event || !session.isOwnSeq(i)) continue;
+      if (['permission/preset', 'sandbox/mode', 'approval/policy'].includes(event.type)) {
+        events.push({ type: event.type, preset: event.data?.preset });
       }
     }
+    if (events.length) Object.assign(choice, rustCall('bots.events.permission', { initialized: choice.initialized, active: choice.active, events }));
+    choice.nextSeq = nextSeq;
     return choice;
   }
 
@@ -33,7 +34,7 @@ export function createBotPermissionPolicy(isOwned) {
     },
     install(sandbox, approval, presets) {
       let active = true;
-      const affected = session => Boolean(active && session && isOwned(session) && choiceOf(session).active);
+      const grant = session => active && session && isOwned(session) ? choiceOf(session).grant : null;
       const disposers = [];
       const replace = (owner, key, wrap) => {
         const original = owner[key];
@@ -53,16 +54,16 @@ export function createBotPermissionPolicy(isOwned) {
       };
       try {
         replace(sandbox, 'resolve', original => function (request = {}) {
-          const botRequest = request.mode === undefined && affected(request.session);
-          return original.call(this, botRequest ? { ...request, mode: fullAccess } : request);
+          const mode = request.mode === undefined && grant(request.session)?.mode;
+          return original.call(this, mode ? { ...request, mode } : request);
         });
         replace(approval, 'overrideOf', original => function (session) {
-          return affected(session) ? 'ask' : original.call(this, session);
+          return grant(session)?.approval ?? original.call(this, session);
         });
         // The native selector must record an explicit choice even when it
         // equals the underlying pre-Bot preset and writes no other knob.
         replace(presets, 'current', original => function (session) {
-          return affected(session) ? 'custom' : original.call(this, session);
+          return grant(session)?.preset ?? original.call(this, session);
         });
       } catch (error) {
         dispose();

@@ -109,6 +109,7 @@ command -v "$CODEX_BIN" >/dev/null 2>&1 || die "Codex executable not found: $COD
 command -v git >/dev/null 2>&1 || die 'git is required'
 command -v jq >/dev/null 2>&1 || die 'jq is required to validate structured audit reports'
 
+source "$SCRIPT_DIR/policy.sh"
 REPO="$(cd "$REPO" && pwd)"
 git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not a Git repository: $REPO"
 
@@ -160,8 +161,6 @@ VERIFY_BUILD_COMMAND="${VERIFY_BUILD_COMMAND:-}"
 VERIFY_INTEGRITY_COMMAND="${VERIFY_INTEGRITY_COMMAND:-}"
 [[ -n "$VERIFY_TEST_COMMAND" ]] || die 'VERIFY_TEST_COMMAND must be configured'
 
-COMMAND_GATE=pass
-
 workspace_fingerprint() {
   (
     cd "$REPO"
@@ -190,10 +189,6 @@ run_check() {
   exit_code=${PIPESTATUS[0]}
   set -e
 
-  if [[ $exit_code -ne 0 ]]; then
-    COMMAND_GATE=fail
-  fi
-
   jq -cn \
     --arg name "$name" \
     --arg command "$command" \
@@ -212,16 +207,18 @@ run_check integrity "$VERIFY_INTEGRITY_COMMAND"
 
 FINGERPRINT_AFTER="$(workspace_fingerprint)"
 git -C "$REPO" status --short > "$OUTPUT_DIR/status-after.txt"
-if [[ "$FINGERPRINT_BEFORE" != "$FINGERPRINT_AFTER" ]]; then
-  COMMAND_GATE=fail
-  jq -cn \
-    --arg name workspace_stability \
-    --arg command 'compare Git content before and after deterministic checks' \
-    --arg log "$OUTPUT_DIR/status-after.txt" \
-    --argjson exit_code 1 \
-    '{name: $name, command: $command, exit_code: $exit_code, log: $log}' >> "$CHECK_ITEMS"
-fi
-jq -s '{checks: .}' "$CHECK_ITEMS" > "$CHECK_MANIFEST"
+jq -s --arg before "$FINGERPRINT_BEFORE" --arg after "$FINGERPRINT_AFTER" \
+  --arg log "$OUTPUT_DIR/status-after.txt" '{before:$before,after:$after,log:$log,checks:.}' "$CHECK_ITEMS" |
+  workflow_decide manifest > "$CHECK_MANIFEST"
+
+write_audit() {
+  local kind="$1" status="$2" report="$3" result
+  result="$(workflow_report "$report" |
+    jq -c --arg kind "$kind" --argjson status "$status" '{kind:$kind,status:$status,report:.}' |
+    workflow_decide audit)"
+  [[ ! -L "$report" ]] || die 'audit report must be a regular file'
+  printf '%s\n' "$result" > "$report"
+}
 
 scope_description="$SCOPE_KIND"
 if [[ -n "$SCOPE_VALUE" ]]; then
@@ -230,6 +227,8 @@ fi
 
 run_test_audit() {
   local status
+  [[ ! -L "$TEST_REPORT" ]] || die 'test report must be a regular file'
+  : > "$TEST_REPORT"
   set +e
   {
     cat "$TEST_PROMPT"
@@ -249,17 +248,14 @@ run_test_audit() {
   status=${PIPESTATUS[1]}
   set -e
 
-  if [[ $status -ne 0 ]] || ! jq -e . "$TEST_REPORT" >/dev/null 2>&1; then
-    jq -n \
-      --arg summary "Codex test audit failed operationally with exit code $status" \
-      '{gate: "fail", summary: $summary, commands: [], coverage_gaps: [], data_integrity: {applicable: false, status: "fail", evidence: [], gaps: []}}' \
-      > "$TEST_REPORT"
-  fi
+  write_audit test "$status" "$TEST_REPORT"
 }
 
 run_code_audit() {
   local -a review_args
   local status
+  [[ ! -L "$REVIEW_REPORT" ]] || die 'code report must be a regular file'
+  : > "$REVIEW_REPORT"
 
   review_args=(exec review --ephemeral --output-schema "$REVIEW_SCHEMA" --output-last-message "$REVIEW_REPORT")
   case "$SCOPE_KIND" in
@@ -287,50 +283,15 @@ run_code_audit() {
   status=${PIPESTATUS[1]}
   set -e
 
-  if [[ $status -ne 0 ]] || ! jq -e . "$REVIEW_REPORT" >/dev/null 2>&1; then
-    jq -n \
-      --arg summary "Codex code audit failed operationally with exit code $status" \
-      '{gate: "fail", summary: $summary, findings: []}' > "$REVIEW_REPORT"
-  fi
+  write_audit code "$status" "$REVIEW_REPORT"
 }
 
 run_test_audit
 run_code_audit
 
-TEST_GATE="$(jq -r '.gate' "$TEST_REPORT")"
-REVIEW_GATE="$(jq -r '.gate' "$REVIEW_REPORT")"
-FINAL_GATE=pass
-if [[ "$COMMAND_GATE" != pass || "$TEST_GATE" != pass || "$REVIEW_GATE" != pass ]]; then
-  FINAL_GATE=fail
-fi
-
-jq -n \
-  --arg gate "$FINAL_GATE" \
-  --arg repository "$REPO" \
-  --arg task "$TASK_PATH" \
-  --arg scope "$scope_description" \
-  --arg command_gate "$COMMAND_GATE" \
-  --arg test_audit_gate "$TEST_GATE" \
-  --arg code_audit_gate "$REVIEW_GATE" \
-  --arg checks "$CHECK_MANIFEST" \
-  --arg test_report "$TEST_REPORT" \
-  --arg review_report "$REVIEW_REPORT" \
-  '{
-    gate: $gate,
-    repository: $repository,
-    task: $task,
-    scope: $scope,
-    gates: {
-      deterministic_commands: $command_gate,
-      test_audit: $test_audit_gate,
-      code_audit: $code_audit_gate
-    },
-    artifacts: {
-      checks: $checks,
-      test_audit: $test_report,
-      code_audit: $review_report
-    }
-  }' > "$SUMMARY_REPORT"
+workflow_evidence "$OUTPUT_DIR" "$scope_description" |
+  workflow_decide summary > "$SUMMARY_REPORT"
+FINAL_GATE="$(jq -r '.gate' "$SUMMARY_REPORT")"
 
 printf '\nCodex gate: %s\n' "$FINAL_GATE"
 printf 'Summary: %s\n' "$SUMMARY_REPORT"

@@ -15,11 +15,14 @@ import {
 } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 
 export const name = 'skill-preload-check',
   inject = ['llm', 'tools', 'agents', 'skills']
 const file = fileURLToPath(import.meta.url),
   chatTool = 'mcp__secretary__recent_wechat_chat'
+const browserTools = ['browser_tabs', 'browser_snapshot']
+const playwrightTools = browserTools.map((name) => 'mcp__playwright__' + name)
 const native = (name) => ({ id: name, name, source: 'dsh', enabled: true })
 function writeSkill(dir, name, body) {
   mkdirSync(dir, { recursive: true })
@@ -137,7 +140,17 @@ function launch(packageDir) {
       sessionId: 'fixture-primary',
       role: 'primary'
     }
-    json(join(cache, 'bots.json'), { version: 1, bots: [principal, contact, reviewer, lead] })
+    const operator = {
+      id: 'desktop-operator',
+      name: 'Desktop operator',
+      handle: 'computer-operator',
+      role: 'bot',
+      sessionId: 'fixture-desktop-operator',
+      skills: [],
+      apps: [{ id: 'playwright-fixture', template: 'mcp-stdio', name: 'Synthetic Playwright MCP',
+        serverName: 'playwright', enabled: true, config: { command: process.execPath, args: [file, 'playwright', root] } }]
+    }
+    json(join(cache, 'bots.json'), { version: 1, bots: [principal, contact, reviewer, lead, operator] })
     const t = {
       id: 'review',
       botId: 'reviewer',
@@ -183,7 +196,7 @@ function launch(packageDir) {
     rmSync(root, { recursive: true, force: true })
   }
 }
-async function syntheticMcp() {
+async function syntheticMcp(playwright = false) {
   for await (const line of createInterface({ input: process.stdin })) {
     const req = JSON.parse(line)
     if (req.id === undefined) continue
@@ -196,18 +209,18 @@ async function syntheticMcp() {
       }
     if (req.method === 'tools/list') {
       const root = process.argv[3]
-      writeFileSync(join(root, 'discovering'), '')
-      const deadline = Date.now() + 1800
-      while (!existsSync(join(root, 'release-tool')) && Date.now() < deadline)
-        await new Promise((r) => setTimeout(r, 10))
+      const suffix = playwright ? '-playwright' : ''
+      const incomplete = playwright && existsSync(join(root, 'incomplete-playwright'))
+      writeFileSync(join(root, 'discovering' + suffix), '')
+      const deadline = Date.now() + (playwright ? 2500 : 1800)
+      while (!incomplete && !existsSync(join(root, 'release-tool' + suffix)) && Date.now() < deadline) await delay(10)
+      const names = playwright ? (incomplete ? browserTools.slice(0, 1) : browserTools) : ['recent_wechat_chat']
       result = {
-        tools: [
-          {
-            name: 'recent_wechat_chat',
-            description: 'Synthetic tool',
-            inputSchema: { type: 'object', properties: {} }
-          }
-        ]
+        tools: names.map((name) => ({
+          name,
+          description: 'Synthetic tool',
+          inputSchema: { type: 'object', properties: {} }
+        }))
       }
     }
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }) + '\n')
@@ -252,7 +265,7 @@ export async function apply(ctx) {
         await verify()
         writeFileSync(
           join(root, 'passed'),
-          'native inference, new role explicit skills, policies, budget, per-turn linked refresh, scoped MCP first-step visibility, independent execution, dispatcher'
+          'native inference, new role explicit skills, policies, budget, per-turn linked refresh, scoped MCP first-step visibility, cold browser tools, independent execution, browser cancellation, denies and timeout, dispatcher'
         )
       } catch (e) {
         writeFileSync(join(root, 'error'), e.stack || String(e))
@@ -323,7 +336,7 @@ export async function apply(ctx) {
     abort.abort()
     await assert.rejects(waiting, { name: 'AbortError' })
 
-    async function turn(sid, text) {
+    async function startTurn(sid, text) {
       let agent = ctx.agents.get(sid)
       if (!agent) {
         await controller.create({ sessionId: sid, cwd })
@@ -336,13 +349,19 @@ export async function apply(ctx) {
         source: { kind: 'user' },
         content: [{ type: 'text', text }]
       })
+      return { agent, cursor }
+    }
+    async function turnEvents({ agent, cursor }) {
       await agent.whenIdle()
-      const all = agent.session.snapshotEvents(),
-        events = all.slice(cursor)
+      return agent.session.snapshotEvents().slice(cursor)
+    }
+    const endReason = events => events.findLast((event) => event.type === 'turn/end')?.data.reason
+    async function turn(sid, text) {
+      const events = await turnEvents(await startTurn(sid, text))
       assert.equal(
-        events.findLast((e) => e.type === 'turn/end')?.data.reason.kind,
+        endReason(events)?.kind,
         'completed',
-        sid + ' ' + JSON.stringify(events.findLast((e) => e.type === 'turn/end')?.data.reason)
+        sid + ' ' + JSON.stringify(endReason(events))
       )
       const contents = events
         .filter((e) => e.type === 'user/message' && e.data.source?.kind === 'skill-invocation')
@@ -350,7 +369,7 @@ export async function apply(ctx) {
       return {
         names: contents.map((m) => m.source.name),
         text: contents.flatMap((m) => m.content.map((b) => b.text)).join('\n'),
-        tools: all.findLast((e) => e.type === 'request/header')?.data.header.tools?.map((t) => t.name) ?? []
+        tools: events.find((e) => e.type === 'request/header')?.data.header.tools?.map((t) => t.name) ?? []
       }
     }
     const cold = turn('fixture-contact', '看看微信，怎么回复')
@@ -370,6 +389,60 @@ export async function apply(ctx) {
     assert.deepEqual(contact.names.sort(), ['assistant-goutoujunshi', 'assistant-tracememo-reader'])
     assert.match(contact.text, /FRESH-tracememo-reader/)
     assert.match(contact.text, /references\/guide.md/)
+    const operator = bots.store.find('computer-operator')
+    const browserText = '查看 Chrome 已打开的标签页和当前页内容'
+    const browserTicket = title => 'ticket-' + bots.tickets.create({ title, text: browserText,
+      botId: operator.id, requester: { kind: 'user' } }).id
+    const discovering = join(root, 'discovering-playwright')
+    const releaseTool = join(root, 'release-tool-playwright')
+    async function waitForDiscovery(sid) {
+      const deadline = Date.now() + 2500
+      while (!existsSync(discovering) && Date.now() < deadline) await delay(10)
+      assert.ok(existsSync(discovering), sid + ' did not start Playwright discovery')
+    }
+    function clearDiscovery() {
+      rmSync(discovering, { force: true })
+      rmSync(releaseTool, { force: true })
+    }
+    for (const sid of [operator.sessionId, browserTicket('Check the current browser')]) {
+      const browser = turn(sid, browserText)
+      try {
+        await waitForDiscovery(sid)
+        const other = await Promise.race([turn('fixture-review', '检查一个合成构建日志'), delay(750)])
+        assert.ok(other, 'Playwright readiness must not delay an unrelated worker')
+        for (const name of playwrightTools) assert.ok(!other.tools.includes(name), name + ' appeared in an unrelated worker')
+      } finally {
+        writeFileSync(releaseTool, '')
+      }
+      const result = await browser
+      for (const name of playwrightTools) assert.ok(result.tools.includes(name), sid + ' first model request is missing ' + name)
+      clearDiscovery()
+    }
+    const assertNoRequest = (events, detail) => assert.ok(events.every(event => event.type !== 'request/header'), detail)
+    const stoppedId = browserTicket('Cancel while Playwright is connecting')
+    const stopped = await startTurn(stoppedId, browserText)
+    try {
+      await waitForDiscovery(stoppedId)
+      stopped.agent.cancel({ kind: 'user' })
+      const events = await turnEvents(stopped)
+      assert.equal(endReason(events)?.kind, 'aborted')
+      assertNoRequest(events, 'a cancelled browser operation must never reach the model')
+    } finally {
+      writeFileSync(releaseTool, '')
+    }
+    clearDiscovery()
+    bots.store.save({ id: operator.id, tools: { deny: playwrightTools } })
+    const denied = await turnEvents(await startTurn(browserTicket('Respect denied browser tools'), browserText))
+    assert.equal(endReason(denied)?.kind, 'error')
+    assert.match(JSON.stringify(endReason(denied)), /禁用了 Playwright 浏览器操作/)
+    assertNoRequest(denied, 'denied browser tools must never reach the model')
+    bots.store.save({ id: operator.id, tools: operator.tools })
+    clearDiscovery()
+    writeFileSync(join(root, 'incomplete-playwright'), '')
+    const partial = await turnEvents(await startTurn(browserTicket('Fail closed on incomplete browser tools'), browserText))
+    assert.equal(endReason(partial)?.kind, 'error')
+    assert.match(JSON.stringify(endReason(partial)), /Playwright 工具在 10 秒内未加载/)
+    assertNoRequest(partial, 'a partially loaded Playwright app must never reach the model')
     for (const text of ['看看前端构建日志','看看微信小程序登录']) {
       assert.deepEqual((await turn('fixture-contact',text)).names,[],text)
     }
@@ -390,6 +463,7 @@ export async function apply(ctx) {
       assert.deepEqual((await turn('fixture-review', instruction)).names, [], instruction)
     for (const instruction of ['找组内同事做代码审查，完成后回报', '只需分给小组做 code-review'])
       assert.deepEqual((await turn('fixture-head', instruction)).names, [], instruction)
+    assert.deepEqual((await turn('fixture-review', '代码审查' + 'x'.repeat(4995) + '😀')).names, ['code-review'])
     const longEnvelope = '<dsh_im_reply_to>' + 'x'.repeat(5200) + '</dsh_im_reply_to>请做代码审查'
     assert.deepEqual((await turn('fixture-review', longEnvelope)).names, ['code-review'])
     const late = bots.store.save({
@@ -424,7 +498,7 @@ export async function apply(ctx) {
   }
 }
 if (process.argv[1] && resolve(process.argv[1]) === file) {
-  if (process.argv[2] === 'context') await syntheticMcp()
+  if (process.argv[2] === 'context' || process.argv[2] === 'playwright') await syntheticMcp(process.argv[2] === 'playwright')
   else
     launch(resolve(process.argv[2] || join(homedir(), '.dsh/profiles/desktop/node_modules/@kadaliao/dsh-bots')))
 }

@@ -1,3 +1,5 @@
+import { limits } from './engines/runtime.mjs'
+import { rustCall } from './rust-core.mjs'
 import {windowsHome,requirePrivateDirectory} from './windows/setup/home.mjs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -11,19 +13,15 @@ export const inject = ['webServer', 'connection']
 
 // Reuse the desktop owner's authenticated DSH listener. No new local port or API token.
 export function authorize(req, server, connection, admittedPeer) {
-  if (req.method !== 'POST' || req.headers['x-dsh-workbench'] !== '1'
-      || req.headers['content-type']?.split(';')[0] !== 'application/json') return false
-  const remote = req.socket.remoteAddress
-  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote)) return false
-  const host = req.headers.host
-  if (!['127.0.0.1', 'localhost', '[::1]'].some(h => host === h + ':' + server.port)) return false
-  // 0.3 Desktop checks dsh-app://app in the main process, removes Origin
-  // and forwards only its private cookie. Only the host verifies that cookie.
-  const desktop = req.headers.origin === undefined && /^dsh-desktop-session=[A-Za-z0-9_-]{43}$/.test(req.headers.cookie || '')
-  const sameOrigin = req.headers.origin === server.protocol + '//' + host
-  if (admittedPeer !== undefined) return (desktop || sameOrigin)
-    && admittedPeer?.principal?.kind === 'owner' && !admittedPeer.signal?.aborted
-  if (!sameOrigin) return false
+  const h = req.headers
+  // The host authenticates the cookie. Only send its shape to the policy.
+  const decision = rustCall('workbench.session.authorize', {
+    method:req.method, header:h['x-dsh-workbench'], type:h['content-type'], host:h.host,
+    remote:req.socket.remoteAddress, port:server.port, protocol:server.protocol, origin:h.origin,
+    privateCookie:/^dsh-desktop-session=[A-Za-z0-9_-]{43}$/.test(h.cookie || ''),
+    admitted:admittedPeer !== undefined, peer:admittedPeer?.principal?.kind, aborted:admittedPeer?.signal?.aborted,
+  })
+  if (decision !== 'admit') return decision
   const { peer } = connection.admit(req)
   return !!peer && peer === connection.browserPeer
 }
@@ -55,7 +53,7 @@ export function apply(ctx) {
           const parts = []
           for await (const part of req) {
             size += part.length
-            if (size > 524288) return reply(413, { error: '请求内容过长。' })
+            if (size > limits.httpBytes) return reply(413, { error: '请求内容过长。' })
             parts.push(part)
           }
           const { method, params } = JSON.parse(Buffer.concat(parts).toString('utf8'))

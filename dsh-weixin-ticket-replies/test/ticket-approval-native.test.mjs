@@ -1,13 +1,14 @@
+import { imPackage } from './candidate.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 async function fixture(t, operationArgs = '{"file_path":"fixture-report.txt","content":"private fixture file contents"}') {
-  const pkg = process.env.DSH_IM_PACKAGE || join(homedir(), '.dsh/profiles/desktop/node_modules/@xmanrui/dsh-im');
+  const pkg = imPackage;
   const [{ modernHarnessApi }, { installTicketReplies }, { openLedger }] = await Promise.all([
     import(pathToFileURL(join(pkg, 'plugin-src/host/modern-harness-api.mjs'))),
     import(pathToFileURL(join(pkg, 'plugin-src/host/weixin-ticket-replies/install.mjs'))),

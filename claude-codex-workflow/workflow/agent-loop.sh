@@ -99,16 +99,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ "$MAX_ITERATIONS" =~ ^[1-9][0-9]*$ ]] || die '--max-iterations must be a positive integer'
-case "$CLAUDE_EFFORT" in
-  low|medium|high|xhigh|max) ;;
-  *) die '--effort must be low, medium, high, xhigh, or max' ;;
-esac
-
 command -v "$CLAUDE_BIN" >/dev/null 2>&1 || die "Claude executable not found: $CLAUDE_BIN"
 command -v "$CODEX_GATE_BIN" >/dev/null 2>&1 || die "Codex gate executable not found: $CODEX_GATE_BIN"
 command -v git >/dev/null 2>&1 || die 'git is required'
 command -v jq >/dev/null 2>&1 || die 'jq is required'
+
+source "$SCRIPT_DIR/policy.sh"
+jq -cn --arg max "$MAX_ITERATIONS" --arg effort "$CLAUDE_EFFORT" '{max:$max,effort:$effort}' |
+  workflow_decide validate >/dev/null || exit 2
 
 REPO="$(cd "$REPO" && pwd)"
 git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not a Git repository: $REPO"
@@ -135,7 +133,6 @@ LOOP_SUMMARY="$OUTPUT_DIR/loop-summary.json"
 CLAUDE_CALLS=0
 GATE_ATTEMPTS=0
 LATEST_GATE_SUMMARY=""
-CLAUDE_FAILURE_REASON=claude_failed
 
 workspace_fingerprint() {
   (
@@ -245,6 +242,8 @@ run_claude() {
   local protected_after
   local head_before
   local head_after
+  local before="" after=""
+  if [[ "$phase" == repair ]]; then before="$(workspace_fingerprint)"; fi
   local status
 
   [[ "$phase" == implement ]] || prompt_file="$REPAIR_PROMPT"
@@ -279,20 +278,11 @@ run_claude() {
 
   head_after="$(git -C "$REPO" rev-parse HEAD)"
   protected_after="$(protected_fingerprint)"
-  if [[ "$head_before" != "$head_after" ]]; then
-    CLAUDE_FAILURE_REASON=repository_history_changed
-    return 43
-  fi
-
-  if [[ "$protected_before" != "$protected_after" ]]; then
-    CLAUDE_FAILURE_REASON=protected_files_changed
-    return 42
-  fi
-
-  if [[ $status -ne 0 ]]; then
-    CLAUDE_FAILURE_REASON=claude_failed
-    return "$status"
-  fi
+  if [[ "$phase" == repair ]]; then after="$(workspace_fingerprint)"; fi
+  decision="$(jq -cn --arg phase "$phase" --arg before "$before" --arg after "$after" \
+    --arg headBefore "$head_before" --arg headAfter "$head_after" \
+    --arg protectedBefore "$protected_before" --arg protectedAfter "$protected_after" \
+    --argjson status "$status" '$ARGS.named' | workflow_decide turn)"
 }
 
 run_gate() {
@@ -301,7 +291,12 @@ run_gate() {
   local log_path="$OUTPUT_DIR/gate-$iteration.log"
   local status
 
-  mkdir -p "$gate_dir"
+  # A repeated --output-dir must never reuse an earlier gate's reports.
+  if [[ -e "$gate_dir" || -L "$gate_dir" ]]; then
+    gate_dir="$(mktemp -d "$gate_dir.XXXXXX")"
+  else
+    mkdir "$gate_dir"
+  fi
   GATE_ATTEMPTS=$((GATE_ATTEMPTS + 1))
   printf '\n==> Codex gate attempt %s of %s\n' "$iteration" "$MAX_ITERATIONS"
 
@@ -316,69 +311,26 @@ run_gate() {
   set -e
 
   LATEST_GATE_SUMMARY="$gate_dir/summary.json"
-  if [[ ! -f "$LATEST_GATE_SUMMARY" ]] || ! jq -e . "$LATEST_GATE_SUMMARY" >/dev/null 2>&1; then
-    return 2
-  fi
-
-  if [[ $status -eq 0 ]] && [[ "$(jq -r '.gate' "$LATEST_GATE_SUMMARY")" == pass ]]; then
-    return 0
-  fi
-  return 1
+  decision="$(workflow_evidence "$gate_dir" uncommitted verify |
+    jq -c --argjson status "$status" --argjson iteration "$iteration" --argjson max "$MAX_ITERATIONS" '. + $ARGS.named' |
+    workflow_decide next)" || decision=gate_operational_failure
 }
 
-if run_claude implement 0; then
-  claude_status=0
-else
-  claude_status=$?
-fi
-if [[ $claude_status -ne 0 ]]; then
-  finish_failed "$CLAUDE_FAILURE_REASON"
-fi
-
-for ((iteration = 1; iteration <= MAX_ITERATIONS; iteration++)); do
-  if run_gate "$iteration"; then
-    gate_status=0
-  else
-    gate_status=$?
-  fi
-
-  if [[ $gate_status -eq 0 ]]; then
-    write_loop_summary passed gate_passed
-    printf '\nClaude-Codex loop: passed\n'
-    printf 'Summary: %s\n' "$LOOP_SUMMARY"
-    exit 0
-  fi
-
-  if [[ $gate_status -eq 2 ]]; then
-    finish_failed gate_operational_failure
-  fi
-
-  test_report="$(jq -r '.artifacts.test_audit // empty' "$LATEST_GATE_SUMMARY")"
-  code_report="$(jq -r '.artifacts.code_audit // empty' "$LATEST_GATE_SUMMARY")"
-  if { [[ -f "$test_report" ]] && grep -q 'failed operationally' "$test_report"; } || \
-     { [[ -f "$code_report" ]] && grep -q 'failed operationally' "$code_report"; }; then
-    finish_failed gate_operational_failure
-  fi
-
-  if [[ $iteration -ge $MAX_ITERATIONS ]]; then
-    finish_failed max_iterations
-  fi
-
-  fingerprint_before="$(workspace_fingerprint)"
-  gate_dir="$(dirname "$LATEST_GATE_SUMMARY")"
-  if run_claude repair "$iteration" "$gate_dir"; then
-    claude_status=0
-  else
-    claude_status=$?
-  fi
-  if [[ $claude_status -ne 0 ]]; then
-    finish_failed "$CLAUDE_FAILURE_REASON"
-  fi
-
-  fingerprint_after="$(workspace_fingerprint)"
-  if [[ "$fingerprint_before" == "$fingerprint_after" ]]; then
-    finish_failed no_progress
-  fi
+run_claude implement 0
+iteration=0
+while true; do
+  case "$decision" in
+    gate)
+      iteration=$((iteration + 1))
+      run_gate "$iteration"
+      ;;
+    repair) run_claude repair "$iteration" "$(dirname "$LATEST_GATE_SUMMARY")" ;;
+    gate_passed)
+      write_loop_summary passed "$decision"
+      printf '\nClaude-Codex loop: passed\n'
+      printf 'Summary: %s\n' "$LOOP_SUMMARY"
+      exit 0
+      ;;
+    *) finish_failed "$decision" ;;
+  esac
 done
-
-finish_failed max_iterations

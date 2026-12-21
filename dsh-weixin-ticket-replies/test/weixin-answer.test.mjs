@@ -1,11 +1,12 @@
+import { imPackage } from './candidate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const pkg = process.env.DSH_IM_PACKAGE || join(homedir(), '.dsh/profiles/desktop/node_modules/@xmanrui/dsh-im');
+const pkg = imPackage;
 const { WeixinHarnessBridge } = await import(pathToFileURL(join(pkg, 'src/channels/weixin/weixin-bridge.mjs')));
 
 async function exchange(answer, { confirmed = true, sender = 'owner', artifact = false, offline = false } = {}) {

@@ -20,7 +20,8 @@ with tarfile.open(tgz) as archive:
         if not entry.isfile() or ".." in path.parts or str(path) in files:
             raise ValueError(entry.name)
         files[str(path)] = sha256(archive.extractfile(entry).read()).hexdigest()
-for required in ("dist/dsh-bridge-x64.exe", "dist/dsh-bridge-arm64.exe",
+for required in ("dsh_core.wasm", "rust-core.mjs", "engines/protocol.mjs",
+                 "dist/dsh-bridge-x64.exe", "dist/dsh-bridge-arm64.exe",
                  "windows/selfcheck.mjs", "dist/client.js", "dist/windows-licenses.txt"):
     if required not in files:
         raise ValueError("Missing " + required)
@@ -30,7 +31,7 @@ target = out / ("DeepSeek-Harness-Workbench-Windows-" + version + ".zip")
 with ZipFile(target, "w", ZIP_DEFLATED) as z:
     z.write(tgz, tgz.name)
     z.writestr("manifest.json", json.dumps(manifest, indent=2))
-    for name in ("setup.cmd", "setup.mjs", "home.mjs", "README.txt"):
+    for name in ("setup.cmd", "setup.mjs", "home.mjs", "upgrade.mjs", "versions.json", "README.txt"):
         text = (src / "setup" / name).read_text(encoding="utf-8")
         z.writestr(name, text.replace("\n", "\r\n").encode("utf-8"))
 with ZipFile(target) as z:

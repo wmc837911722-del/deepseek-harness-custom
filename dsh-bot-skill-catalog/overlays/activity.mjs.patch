@@ -1,0 +1,27 @@
+--- a/lib/activity.mjs
++++ b/lib/activity.mjs
+@@ -76,6 +76,11 @@
+ const FIND = new Set(['grep', 'glob', 'ls', 'find', 'search_files', 'list_files', 'list_directory', 'ripgrep']);
+ const SEARCH = new Set(['web_search', 'search', 'websearch', 'tavily_search', 'exa_search', 'brave_search', 'google_search']);
+ const FETCH = new Set(['web_fetch', 'fetch', 'webfetch', 'browse', 'open_url']);
++const DESKTOP_ACTIONS = new Set(['observe', 'click', 'type', 'key', 'scroll', 'drag']);
++const DESKTOP_APP_LABELS = new Map([
++  ['com.google.chrome', 'chrome'],
++  ['com.apple.calculator', 'calculator'],
++]);
+ 
+ /**
+  * A tool call as the panel shows it: `{tool, detail}`, `tool` the call's name (clipped) and
+@@ -91,6 +96,12 @@
+ export function summarizeCall(name, rawArgs, opts = {}) {
+   const tool = clipLine(String(name ?? 'tool'), 60) || 'tool';
+   const args = argsOf(rawArgs);
++  if (name === 'codex_desktop_use') {
++    if (!DESKTOP_ACTIONS.has(args.action)) return { tool };
++    const app = typeof args.app === 'string' ? DESKTOP_APP_LABELS.get(args.app.toLowerCase()) : undefined;
++    // Publish action and app categories only, never the original desktop tool arguments.
++    return { tool, detail: `${args.action}:${app ?? 'app'}` };
++  }
+   const short = tool.toLowerCase().split('__').pop();
+   let detail = '';
+   if (SHELL.has(short)) detail = firstLine(first(args, ['command', 'cmd', 'script', 'commands']));

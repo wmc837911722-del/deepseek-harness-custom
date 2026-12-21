@@ -72,7 +72,7 @@ assert.equal(buildTiming(editing.form).rrule, rule);
 editor().attrs.onChange({ ...editing, title: 'Updated title' });
 editor().attrs.onSave();
 assert.deepEqual(requests[0], {
-  url: '/__dsh_bots/schedules/save', body: { botId: 'bot', id: task.id, title: 'Updated title', prompt: task.prompt },
+  url: '/__dsh_bots/schedules/save', body: { botId: 'bot', id: task.id, title: 'Updated title' },
 });
 
 const editorTree = () => { const node = editor(); return flatten(node.tag(node.attrs)); };
@@ -80,4 +80,34 @@ assert.ok(editorTree().some((node) => node.tag === ScheduleTiming && node.attrs.
 editorTree().find((node) => node.attrs['data-dsh-bots-mode'] === 'daily').attrs.onClick();
 editor().attrs.onSave();
 assert.equal(requests[1].body.timing.kind, 'daily');
-console.log('Schedule summaries, rule disclosure, wrap-safe task actions, and RRULE-preserving edits verified.');
+
+function editTiming(initial, update = null) {
+  task.timing = initial;
+  page().find(node => node.attrs.className === 'dshb-schedule-actions').children[2].attrs.onClick();
+  const draft = editor().attrs.value;
+  const start = requests.length;
+  editor().attrs.onChange(update ? { ...draft, form: { ...draft.form, ...update } } : { ...draft, prompt: 'Revised prompt' });
+  editor().attrs.onSave();
+  assert.equal(requests.length, start + 1);
+  const patch = requests.at(-1).body;
+  if (!update) assert.deepEqual(patch, { botId: 'bot', id: task.id, prompt: 'Revised prompt' });
+  return { draft, patch };
+}
+
+const ninety = { kind: 'every', every_seconds: 90 };
+assert.equal(ScheduleTiming({ t, task: { timing: ninety } }).children[0], 'timingEverySeconds:90');
+const { draft } = editTiming(ninety);
+assert.equal(draft.form.everyN, 90);
+assert.equal(draft.form.everyUnit, 'seconds');
+assert.equal(buildTiming(draft.form).every_seconds, 90);
+assert.equal(editTiming(ninety, { everyN: 91 }).patch.timing.every_seconds, 91);
+assert.equal(buildTiming({ ...draft.form, everyN: 59 }).error, 'errEvery');
+const at = { kind: 'at', at: '2030-04-13T10:12:13.500Z' };
+assert.equal(buildTiming(editTiming(at).draft.form).at, at.at);
+const daily = { kind: 'daily', daily: { time: '10:12:13', time_zone: 'Asia/Shanghai' } };
+assert.equal(buildTiming(editTiming(daily).draft.form).daily.time, '10:12:13');
+assert.deepEqual(editTiming(daily, { tz: 'America/New_York' }).patch.timing.daily, { time: '10:12:13', time_zone: 'America/New_York' });
+editTiming({ kind: 'weekly', weekly: { weekdays: [1, 3], time: '20:37:06', time_zone: 'Europe/Berlin' } });
+editTiming({ kind: 'cron', cron: { expression: '0 8 * * 1', time_zone: 'UTC' } });
+editTiming({ kind: 'rrule', rrule: rule });
+console.log('Verified schedule partial updates, exact seconds, zones, RRULE and deliberate edits.');

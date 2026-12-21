@@ -1,3 +1,4 @@
+import { rustCall } from '../rust-core.mjs'
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { win32 } from 'node:path'
@@ -9,11 +10,7 @@ const { basename, dirname, join, normalize } = win32
 // Never let a relative, UNC, device or PATH-list value turn into a search
 // directory. All candidates are installation locations, never the project.
 function local(path) {
-  if (typeof path !== 'string' || !/^[A-Za-z]:[\\/]/.test(path)) return ''
-  if (/[:;*?"<>|\x00-\x1f]/.test(path.slice(2))) return ''
-  const parts = path.slice(3).split(/[\\/]/)
-  if (parts.some(p => /[. ]$/.test(p))) return ''
-  return normalize(path)
+  return rustCall('workbench.terminal.local', path ?? null) ? normalize(path) : ''
 }
 
 function file(path) {
@@ -85,11 +82,8 @@ function npmEntry({ prefixes, node, isExe, hasFile, read }, id, pkg, entries) {
     if (!manifest) continue
     let data
     try { data = JSON.parse(manifest) } catch { continue }
-    if (data?.name !== pkg) continue
-    const declared = typeof data.bin === 'string' ? data.bin : data.bin?.[id]
-    for (const entry of entries) {
-      // Never interpret arbitrary bin paths, shell wrappers or package scripts.
-      if (declared !== entry && declared !== './' + entry) continue
+    const entry = rustCall('workbench.windows.npm', {manifest:data, package:pkg, id, entries})
+    if (entry) {
       const script = join(dir, entry)
       if (entry.endsWith('.exe')) {
         if (isExe(script)) return { command: script }
@@ -103,22 +97,13 @@ export function windowsCatalog({
   arch = process.arch, bridge = bridgePath(arch), isExe = executable, hasFile = file, read = metadata,
 } = {}) {
   const source = Object.fromEntries(Object.entries(env).map(([key, value]) => [key.toUpperCase(), value]))
-  const user = local(home)
-  const windows = local(source.SYSTEMROOT) || local(source.WINDIR) || 'C:\\Windows'
-  const system = join(windows, 'System32')
-  const program = local(source.PROGRAMFILES) || join(windows.slice(0, 3), 'Program Files')
-  const app = local(source.APPDATA) || (user && join(user, 'AppData/Roaming'))
-  const data = local(source.LOCALAPPDATA) || (user && join(user, 'AppData/Local'))
-  const apps = [program, data && join(data, 'Programs')].filter(Boolean)
+  const roots = {user:home, systemRoot:source.SYSTEMROOT, windir:source.WINDIR, programFiles:source.PROGRAMFILES,
+    appData:source.APPDATA, localAppData:source.LOCALAPPDATA}
+  const {user,windows,program,app,data,apps,prefixes,bins} = rustCall('workbench.windows.layout',roots)
+  const system = join(windows,'System32')
   const dsh = desktop({ execPath, resourcesPath, apps, isExe, hasFile, read })
-  const managed = data && join(data, 'dsh/agent-workbench/bin')
-  const prefixes = [managed, app && join(app, 'npm'), data && join(data, 'npm'),
-    ...apps.map(dir => join(dir, 'nodejs'))].filter(Boolean)
-  const bins = [...new Set([managed, user && join(user, '.local/bin'), user && join(user, '.bun/bin'),
-    user && join(user, 'scoop/shims'), ...prefixes].filter(Boolean))]
-  const node = [...apps.map(dir => join(dir, 'nodejs/node.exe')),
-    dsh && join(dsh.resources, 'runtime/primary-runtime/dependencies/node/bin/node.exe'),
-    ...bins.map(dir => join(dir, 'node.exe'))].find(path => path && isExe(path))
+  const {nodes} = rustCall('workbench.windows.layout',{...roots,resources:dsh?.resources})
+  const node = nodes.find(isExe)
   const find = (id, pkg, entries) => {
     const command = bins.map(dir => join(dir, id + '.exe')).find(isExe)
     if (command) return { command }
@@ -142,24 +127,22 @@ export function windowsCatalog({
   })
   if (app) base.APPDATA = app
   if (data) base.LOCALAPPDATA = data
-  for (const key of ['TEMP', 'TMP', 'PROGRAMDATA', 'PROGRAMFILES(X86)', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS']) {
+  const policy = rustCall('workbench.terminal.windows')
+  for (const key of policy.pathKeys) {
     if (local(source[key])) base[key] = local(source[key])
   }
-  for (const key of ['USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'TZ', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY']) {
+  for (const key of policy.envKeys) {
     if (source[key]) base[key] = source[key]
   }
 
   const entries = [
-    { id: 'codex', name: 'Codex', ...find('codex', '@openai/codex', ['bin/codex.js']) },
-    { id: 'claude', name: 'Claude Code', ...find('claude', '@anthropic-ai/claude-code', ['bin/claude.exe', 'cli.js']) },
-    { id: 'dsh', name: 'DeepSeek Harness', ...(dsh || find('dsh', '@deepseek-ai/dsh', ['lib/bin.js'])) },
-    { id: 'gemini', name: 'Gemini CLI', ...find('gemini', '@google/gemini-cli', ['bundle/gemini.js', 'dist/index.js']) },
-    { id: 'opencode', name: 'OpenCode', ...find('opencode', 'opencode-ai', ['bin/opencode.exe', 'bin/opencode']) },
-    { id: 'codebuddy', name: '腾讯 CodeBuddy CLI', ...find('codebuddy', '@tencent-ai/codebuddy-code', ['bin/codebuddy']) },
+    ...policy.tools.map(([id, name, pkg, paths]) => ({
+      id, name, ...(id === 'dsh' && dsh || find(id, pkg, paths))
+    })),
     { id: 'workbuddy', name: 'WorkBuddy' },
     { id: 'shell', name: '本机终端', command: shell, args: ['-NoLogo', '-NoProfile'] },
   ]
-  const ready = ['x64', 'arm64'].includes(arch) && !!local(bridge) && isExe(bridge)
+  const ready = !!bridgePath(arch) && !!local(bridge) && isExe(bridge)
   const agents = entries.map(({ id, name, command = '', args = [] }) => {
     const env = { ...base }
     if (id === 'shell') {
@@ -168,20 +151,15 @@ export function windowsCatalog({
       const cli=dsh && join(dsh.resources,'runtime/cli/bin')
       env.PATH=[...new Set([...env.PATH.split(';'),cli,...bins].filter(Boolean))].join(';')
     }
-    const config = { codex: 'CODEX_HOME', claude: 'CLAUDE_CONFIG_DIR', dsh: 'DSH_HOME' }[id]
+    const config = policy.profiles[id]
     if (config && local(source[config])) env[config] = local(source[config])
     if (id === 'claude' && bash && isExe(bash)) env.CLAUDE_CODE_GIT_BASH_PATH = bash
     if (id === 'dsh') {
       env.DSH_HOME=windowsHome(source.DSH_HOME,user)
       if (dsh) env.ELECTRON_RUN_AS_NODE = '1'
     }
-    let reason = ''
-    if (!ready) reason = '缺少本机 Windows 工作台组件，需要 x64 或 ARM64 安装包'
-    else if (id === 'workbuddy') reason = '办公版暂无已验证的独立会话入口。可另选腾讯 CodeBuddy CLI'
-    else if (!command) reason = id === 'shell' ? '未检测到 PowerShell' : '未检测到 ' + name + ' 可执行文件或受支持的 npm 安装'
-    else if (id === 'dsh') reason = 'Windows 版支持 ACP 聊天，终端可另开 PowerShell'
-    const available = ready && !!command
-    return { id, name, command, args, env, chat: available && id !== 'shell', terminal: available && id !== 'dsh', reason }
+    const entry = { id, name, command }
+    return { ...entry, args, env, ...rustCall('workbench.terminal.available', { entry, ready, windows:true }) }
   })
   return { python: '', tui: '', agents }
 }

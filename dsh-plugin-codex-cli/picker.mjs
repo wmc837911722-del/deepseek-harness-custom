@@ -1,17 +1,9 @@
+import { codex, policy } from './core.mjs'
 import { tmpdir } from 'node:os'
 import { createInterface } from 'node:readline'
 import { cliPath, cliEnvironment, closeCliPipes, startCli, failure } from './transport.mjs'
 
-const DRAIN_MS = 250
-
-function validModel(row) {
-  return typeof row?.model === 'string' && row.model.length > 0 &&
-    typeof row.displayName === 'string' &&
-    (row.defaultReasoningEffort == null || typeof row.defaultReasoningEffort === 'string') &&
-    Array.isArray(row.supportedReasoningEfforts) &&
-    row.supportedReasoningEfforts.every(effort => typeof effort?.reasoningEffort === 'string' && effort.reasoningEffort.length > 0) &&
-    (row.serviceTiers == null || (Array.isArray(row.serviceTiers) && row.serviceTiers.every(tier => typeof tier?.id === 'string')))
-}
+const DRAIN_MS = policy.drainMs
 
 // This is the same provider-scoped, paginated picker the Codex CLI uses.
 export async function readModelPicker(configuredExecutable, signal) {
@@ -32,11 +24,11 @@ export async function readModelPicker(configuredExecutable, signal) {
   child.once('exit', drainSoon)
   child.stdout.once('end', drainSoon)
   signal?.addEventListener('abort', stop, { once: true })
-  const timer = setTimeout(() => { timedOut = true; stop() }, 15_000)
+  const timer = setTimeout(() => { timedOut = true; stop() }, policy.requestMs)
   child.stderr.resume()
   child.stdout.on('data', chunk => {
     bytes += chunk.length
-    if (bytes > 16 * 1024 * 1024 && !oversized) { oversized = true; stop() }
+    if (bytes > policy.frameBytes && !oversized) { oversized = true; stop() }
   })
   const send = message => child.stdin.write(JSON.stringify(message) + '\n')
   const nextPage = cursor => send({
@@ -49,34 +41,17 @@ export async function readModelPicker(configuredExecutable, signal) {
     for await (const line of lines) {
       signal?.throwIfAborted()
       if (oversized || timedOut) break
-      let message
-      try { message = JSON.parse(line) } catch {
-        throw failure('INVALID_CATALOG', 'Codex model picker returned an invalid JSON frame.')
-      }
-      if (message == null || typeof message !== 'object' || Array.isArray(message)) {
-        throw failure('INVALID_CATALOG', 'Codex model picker returned an invalid message.')
-      }
-      if (message.id !== requestId || message.method) continue
-      if (message.error) {
-        const code = Number.isSafeInteger(message.error.code) ? ` (code ${message.error.code})` : ''
-        throw failure('INVALID_CATALOG', `Codex model picker reported a JSON-RPC error${code}.`)
-      }
-      if (requestId === 1) {
+      const page = codex('model', { op: 'page', line, id: requestId, cursors: [...cursors] })
+      if (!page) continue
+      if (page.initialized) {
         send({ method: 'initialized' })
         nextPage()
         continue
       }
-      const page = message.result
-      if (!Array.isArray(page?.data)) throw failure('INVALID_CATALOG', 'Codex returned an invalid model list.')
-      const visible = page.data.filter(model => !model?.hidden)
-      if (!visible.every(validModel)) throw failure('INVALID_CATALOG', 'Codex returned invalid metadata for a visible model.')
-      models.push(...visible)
-      if (page.nextCursor == null) return models
-      if (typeof page.nextCursor !== 'string' || !page.nextCursor || cursors.has(page.nextCursor)) {
-        throw failure('INVALID_CATALOG', 'Codex returned an invalid pagination cursor.')
-      }
-      cursors.add(page.nextCursor)
-      nextPage(page.nextCursor)
+      models.push(...page.models)
+      if (!page.next) return models
+      cursors.add(page.next)
+      nextPage(page.next)
     }
     signal?.throwIfAborted()
     if (timedOut) throw failure('TIMEOUT', 'Timed out reading the Codex model picker.')

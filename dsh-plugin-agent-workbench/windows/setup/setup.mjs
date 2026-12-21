@@ -1,4 +1,5 @@
 import {windowsHome,requirePrivateDirectory} from './home.mjs'
+import {canUpgrade} from './upgrade.mjs'
 import {createHash} from 'node:crypto'
 import {existsSync,readFileSync,writeFileSync,mkdirSync,copyFileSync,constants} from 'node:fs'
 import {dirname,join,isAbsolute} from 'node:path'
@@ -85,7 +86,7 @@ async function main(){
     const meta=join(installed,'package.json')
     if(existsSync(meta)){
       const old=json(meta)
-      check(old.name===plugin&&['1.0.0','1.1.0','1.2.0','1.3.0','1.4.0','1.5.0','1.5.1','1.6.0','1.6.1','1.7.0','1.7.1','1.8.0',manifest.version].includes(old.version),'已有其他版本，已停止以免覆盖。')
+      check(canUpgrade(old,plugin,manifest.version),'已有其他版本，已停止以免覆盖。')
       if(old.version===manifest.version){verify();return}
     }
     mkdirSync(dirname(archive),{recursive:true})

@@ -1,0 +1,118 @@
+name: Desktop installers
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: dsh-plugin-agent-workbench/windows/bridge/go.sum
+      - name: Build pinned plugins and both launchers
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          rustup target add wasm32-unknown-unknown x86_64-apple-darwin aarch64-apple-darwin
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          npm ci --prefix dsh-plugin-agent-workbench --ignore-scripts --include=dev
+          npm pack @kadaliao/dsh-bots@0.21.0 --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --proto '=https' -o "$RUNNER_TEMP/im.tgz" 'https://github.com/wmc837911722-del/deepseek-harness-custom/releases/download/v1.0.0/xmanrui-dsh-im-5.11.0%2Blocal.weixintickets.7.tgz'
+          python3 -B scripts/release.py dist --bots "$RUNNER_TEMP/kadaliao-dsh-bots-0.21.0.tgz" --im "$RUNNER_TEMP/im.tgz"
+          node --test installer/test/manager.test.mjs
+          node --test dsh-plugin-codex-cli/test/*.test.mjs
+          python3 -B dsh-meegle-scm/test_meegle.py
+          python3 -B -m unittest discover -s dsh-secretary
+          python3 -B -m unittest discover -s dsh-bot-skill-catalog/desktop
+          bash claude-codex-workflow/tests/test-codex-gate.sh
+          bash claude-codex-workflow/tests/test-agent-loop.sh
+          python3 -B scripts/test_archives.py dist
+      - name: Build optional Intel and Apple Silicon tools
+        run: |
+          cargo build --locked --release --no-default-features --features tools --bin dsh-tools --target aarch64-apple-darwin --target x86_64-apple-darwin
+          lipo -create target/*-apple-darwin/release/dsh-tools -output "$RUNNER_TEMP/dsh-tools"
+          codesign --force --sign - "$RUNNER_TEMP/dsh-tools"
+          python3 -B scripts/release.py dist --system Mac --executable "$RUNNER_TEMP/dsh-tools"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop
+          path: dist/*.zip
+          if-no-files-found: error
+
+  windows:
+    needs: packages
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop
+          path: dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify the Windows ZIP with the actual Desktop CLI
+        shell: pwsh
+        run: ./scripts/windows-smoke.ps1
+      - name: Build optional Windows helpers
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+          cargo build --locked --release --no-default-features --features tools --bin dsh-tools --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc
+          python scripts/release.py dist --system Windows-x64 --executable target/x86_64-pc-windows-msvc/release/dsh-tools.exe
+          python scripts/release.py dist --system Windows-arm64 --executable target/aarch64-pc-windows-msvc/release/dsh-tools.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-tools
+          path: dist/Harness-Tools-Windows-*.zip
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [packages, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish verified packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(cat dsh-bot-skill-catalog/VERSION)"
+          cd dist
+          test "$(find . -maxdepth 1 -name '*.zip' | wc -l)" -eq 5
+          sha256sum *.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "DeepSeek Harness $GITHUB_REF_NAME" --notes-file ../docs/one-click.md *.zip SHA256SUMS

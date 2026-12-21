@@ -29,10 +29,17 @@ function agent(id) {
   agents.set(id, instance);
   return instance;
 }
+let rejectNewTask = false;
 const services = { agents: { get: id => agents.get(id), list: () => [...agents.values()] },
   sessionController: {
-    resolveAgent: async id => ({ agent: agent(id) }),
-    create: async ({ sessionId }) => ({ sessionId: agent(sessionId).session.id }),
+    resolveAgent: async id => {
+      if (rejectNewTask && id.startsWith('ticket-')) throw new Error('fixture: worker unavailable');
+      return { agent: agent(id) };
+    },
+    create: async ({ sessionId }) => {
+      if (rejectNewTask && sessionId.startsWith('ticket-')) throw new Error('fixture: worker startup failed');
+      return { sessionId: agent(sessionId).session.id };
+    },
   } };
 const ctx = { get: name => services[name], on(name, fn) {
   if (!hooks.has(name)) hooks.set(name, []);
@@ -202,5 +209,41 @@ try {
   await submit({ status: 'done', text: '研发交付修复方案，只读核对完成。' }, worker);
   assert.ok(api.store.messages({ bot: feishu.id, roots: false }).some(row => row.ticket === firstJob.id
     && row.thread === reportThread && row.text === '研发交付修复方案，只读核对完成。'));
+
+  await api.panelSend(api.store.get(router.id), '查本地索引状态。', { directPanel: true });
+  const original = await submit({ to: dev.handle, text: '读本地索引状态。' + '旧任务背景。'.repeat(350), report_to: 'me' });
+  const prior = api.tickets.get(original.ticket.id);
+  await submit({ status: 'done', text: '第一次已核对。' }, agent(prior.sessionId));
+  const nextSession = await api.newTopic(api.store.get(router.id), 'manual');
+  for (const fn of hooks.get('session/event') ?? []) fn(agent(nextSession).session, { type: 'turn/start', seq: 1 });
+  const current = await api.panelSend(api.store.get(router.id), '再看看，现在变了没有？', { directPanel: true });
+  assert.notEqual(current.sessionId, home.session.id);
+  const recheck = await submit({ ticket: prior.id, text: '重读本地索引并报告现在的值。', report_to: 'me' }, agent(current.sessionId));
+  const fresh = api.tickets.get(recheck.ticket.id);
+  assert.notEqual(fresh.id, prior.id, 'a new Panel topic must receive the recheck in its own task');
+  assert.equal(fresh.requester.sessionId, current.sessionId);
+  assert.equal(fresh.botId, dev.id);
+  assert.equal(fresh.origin.threadKey, 'panel:' + current.sessionId);
+  assert.ok(fresh.text.indexOf('不授权重做旧操作') < fresh.text.indexOf('旧任务背景'));
+  assert.ok(fresh.text.length < 800);
+  assert.equal(api.tickets.get(prior.id).ended.outcome, 'done');
+  assert.equal((await submit({ ticket: prior.id, text: '重试同一条当前追问。' }, agent(current.sessionId))).ticket.id, fresh.id);
+  assert.equal(fresh.relay, true);
+  await submit({ status: 'done', text: '新主题查到的新值。' }, agent(fresh.sessionId));
+  assert.ok(agent(current.sessionId).session.snapshotEvents().some(event =>
+    event.data.content.some(block => block.text.includes('新主题查到的新值。'))));
+  assert.equal(api.tickets.get(prior.id).reports.length, 1);
+
+  const nextCheck = await api.newTopic(api.store.get(router.id), 'manual');
+  for (const fn of hooks.get('session/event') ?? []) fn(agent(nextCheck).session, { type: 'turn/start', seq: 1 });
+  await api.panelSend(api.store.get(router.id), '重新核对索引。', { directPanel: true });
+  rejectNewTask = true;
+  const originalFailure = await submit({ ticket: prior.id, text: '读状态。' }, agent(nextCheck));
+  const repeatFailure = await submit({ ticket: prior.id, text: '再试这条。' }, agent(nextCheck));
+  assert.equal(originalFailure.stage, 'failed');
+  assert.equal(repeatFailure.ticket.id, originalFailure.ticket.id);
+  assert.equal(repeatFailure.ok, false);
+  assert.match(repeatFailure.text, /could not start/);
+
   console.log('Verified department-head routing and discovery, delegation, legacy tickets, schedules, management and report scope.');
 } finally { rmSync(dir, { recursive: true, force: true }); }

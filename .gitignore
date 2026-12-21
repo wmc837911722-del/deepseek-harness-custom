@@ -17,3 +17,20 @@ build/
 sessions/
 storages/
 attachments/
+
+# Rust artifacts. Source and lockfile are tracked.
+/target/
+/dsh-*/rust-core.mjs
+/dsh-*/dsh_core.wasm
+/dsh-*/dsh-tools
+/dsh-*/dsh-tools.exe
+/dsh-*/rust_core.py
+/claude-codex-workflow/workflow/dsh-tools
+/claude-codex-workflow/workflow/dsh-tools.exe
+
+/installer/rust-core.mjs
+/installer/dsh_core.wasm
+/dsh-meegle-scm/config.json
+/dsh-secretary/config.json
+/dsh-bot-skill-catalog/desktop/dsh-tools*
+/dsh-bot-skill-catalog/desktop/rust_core.py

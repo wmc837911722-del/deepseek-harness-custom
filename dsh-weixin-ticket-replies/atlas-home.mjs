@@ -1,3 +1,4 @@
+import { rustCall } from './rust-core.mjs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -27,34 +28,20 @@ export async function resolveWeixinAtlasHome({
     readJson(join(home, 'storages/workspace.json')),
   ]);
   signal?.throwIfAborted();
-  if (!Array.isArray(roster?.bots) || !Array.isArray(registry?.global?.archivedSessionIds)) return null;
-  const primaries = roster.bots.filter(bot => bot?.role === 'primary');
-  const bot = primaries[0];
-  if (primaries.length !== 1 || !bot.id || !bot.sessionId) return null;
-  const topic = topics?.bots?.[bot.id];
-  const enrolledBotId = state.atlasHomeFor(key);
-  // A verified enrollment names one Bot. Changing the dispatcher never
-  // transfers it to another Bot; manual session binding clears the stamp.
-  if (enrolledBotId && enrolledBotId !== bot.id) return null;
-  const ownsPrevious = enrolledBotId === bot.id
-    || topic?.current?.sessionId === previous
-    || (Array.isArray(topic?.history) && topic.history.some(item => item?.sessionId === previous));
-  if (!ownsPrevious) return null;
-  if (state.sessionFor(key) !== previous || harness.currentConversationWorkspace(key) !== workspace) {
-    throw Object.assign(new Error('微信会话绑定已变更。'), { code: 'workspace-session-stale' });
-  }
-  const archived = registry.global.archivedSessionIds;
-  const next = bot.sessionId;
-  // Bot store, workspace registry and topic history commit separately during a
-  // rotation. Keep the old binding while the new topic is being published.
-  if (topic?.current?.sessionId !== next || archived.includes(next)) return previous;
-  const spaces = Object.values(registry.tables?.workspaces ?? {});
-  const owners = spaces.filter(space => Array.isArray(space?.sessionIds) && space.sessionIds.includes(next));
-  if (owners.length !== 1 || typeof owners[0].path !== 'string' || !isAbsolute(owners[0].path)
-    || resolve(owners[0].path) !== resolve(workspace)) return null;
-  // A concurrent /new, /go or workspace switch must win. The persisted stamp
-  // only applies to this exact binding, even after Bots trims its 50-topic history.
-  const saved = await state.setSession(key, next, { expectedSessionId: previous, atlasBotId: bot.id, title: bot.name });
+  const decision = rustCall('im.atlas', {
+    bots: roster?.bots, topics: topics?.bots, archived: registry?.global?.archivedSessionIds,
+    spaces: Object.values(registry?.tables?.workspaces ?? {}).map(space => ({
+      sessionIds: space?.sessionIds, path: typeof space?.path === 'string' && isAbsolute(space.path) ? resolve(space.path) : null,
+    })),
+    previous, workspace: resolve(workspace), enrolled: state.atlasHomeFor(key),
+    stale: state.sessionFor(key) !== previous || harness.currentConversationWorkspace(key) !== workspace,
+  });
+  if (!decision) return null;
+  if (decision.stale) throw Object.assign(new Error('微信会话绑定已变更。'), { code: 'workspace-session-stale' });
+  if (decision.keep) return previous;
+  const saved = await state.setSession(key, decision.session, {
+    expectedSessionId: previous, atlasBotId: decision.id, title: decision.title ?? undefined,
+  });
   if (saved === false) throw Object.assign(new Error('微信会话绑定已变更。'), { code: 'workspace-session-stale' });
-  return next;
+  return decision.session;
 }

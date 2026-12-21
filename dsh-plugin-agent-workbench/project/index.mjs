@@ -4,30 +4,22 @@ import { constants } from 'node:fs'
 import { lstat, open, opendir, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { isWindowsComponent, isWindowsProject, matchesWindowsEntry, windowsGit, windowsPointer } from './windows.mjs'
+import { isWindowsProject, matchesWindowsEntry, windowsGit, windowsPointer } from './windows.mjs'
 
 const run = promisify(execFile)
 const windows = process.platform === 'win32'
 const names = new Intl.Collator('zh-CN', { numeric: true })
 const MAX_ITEMS = 1000
 const MAX_TEXT = 256 * 1024
-const denied = /^(?:\.git|\.DS_Store|\.env(?:rc)?(?:[._-].*)?|\.(?:aws|ssh|gnupg|kube|docker|claude|codex|dsh|netrc|gitconfig|yarnrc(?:\.yml)?|npmrc|pypirc|git-credentials|config|gcloud|azure|password-store|bash_history|zsh_history)|id_(?:rsa|ed25519|ecdsa|dsa).*|.*\.(?:pem|p12|pfx|key|keystore|jks|kdbx))$/i
-const secretFile = /^(?:\.|.*[._-])?(?:auth|credentials?|secrets?|tokens?|private[._-]?key)(?:\.(?:json|ya?ml|toml|xml|plist|txt|ini|env|properties|cfg|bak)(?:\..*)?)?$/i
-const unsafe = /[\\\p{Cc}\p{Cf}\uFFFD]/u
+import { rustCall } from '../rust-core.mjs'
+const policy = (op, args) => rustCall('workbench.project.' + op, args)
 const blocked = '只能读取项目内的普通文件和目录，敏感路径及链接已隐藏'
 const tooLarge = '内容超过预览上限，请在编辑器中打开'
 
 class InspectionError extends Error {}
 
-function visible(name) {
-  const key = name.normalize('NFKC')
-  return key && key !== '.' && key !== '..' && !key.includes('/') && !unsafe.test(key) &&
-    (!windows || isWindowsComponent(key)) && !denied.test(key) && !secretFile.test(key)
-}
-
-function allowed(rel) {
-  return typeof rel === 'string' && rel.length <= 4096 && rel.split('/').every(visible)
-}
+const visible = name => policy('visible', { name, windows })
+const allowed = rel => policy('allowed', { rel, windows })
 
 // Review each component before opening. Even in-tree symlinks can point at a
 // sensitive file under an innocuous display name.
@@ -124,17 +116,9 @@ async function gitDir(root) {
 async function reader(root, git) {
   const runtime = windows ? await windowsGit() : { command: '/usr/bin/git', env: { PATH: '/usr/bin:/bin' } }
   if (!runtime) throw new InspectionError('未找到 Git for Windows，请确认已安装在默认目录')
-  const options = [
-    '--no-pager', '--no-optional-locks', '--literal-pathspecs',
-    '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
-    '-c', 'log.showSignature=false', '-c', 'status.submoduleSummary=false',
-    '-c', 'core.quotePath=false', '-c', 'core.untrackedCache=false',
-  ]
-  const env = {
-    ...runtime.env, LC_ALL: 'C', HOME: '/dev/null', GIT_DIR: git, GIT_WORK_TREE: root,
-    GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1', GIT_ATTR_NOSYSTEM: '1',
-  }
+  const plan = policy('git', { root, git })
+  const { options } = plan
+  const env = { ...runtime.env, ...plan.env }
   async function invoke(...args) {
     try {
       const { stdout } = await run(runtime.command, [...options, ...args], {
@@ -147,42 +131,19 @@ async function reader(root, git) {
     }
   }
   // Even read-only status/diff can run clean/process filters from .git/config.
-  const keys = await invoke('config', '--null', '--name-only', '--list')
-  for (const key of new Set(keys.split('\0'))) {
-    if (/^filter\..+\.(clean|smudge|process)$/is.test(key)) options.push('-c', key + '=')
-    if (/^filter\..+\.required$/is.test(key)) options.push('-c', key + '=false')
-  }
-  return invoke
+  options.push(...policy('filters', await invoke(...plan.config)))
+  return { invoke, plan }
 }
 
-async function status(git) {
-  const result = await git('status', '--porcelain=v1', '-b', '-z', '--no-renames', '--ignore-submodules=all', '-uall')
-  const [head, ...rows] = result.split('\0')
-  const branch = head.replace(/^## (?:No commits yet on |Initial commit on )?/, '')
-  const changes = new Map()
-  let hidden = 0
-  for (const row of rows) {
-    if (!row) continue
-    const path = row.slice(3)
-    if (!allowed(path)) { hidden++; continue }
-    const item = changes.get(path) ?? { path }
-    if (row.startsWith('??')) item.untracked = true
-    else {
-      item.staged = row[0].trim()
-      item.modified = row[1].trim()
-    }
-    changes.set(path, item)
-  }
-  return { branch, changes, hidden, unborn: /^## (No commits yet on |Initial commit on )/.test(head) }
+async function status({ invoke, plan }) {
+  const result = await invoke(...plan.status)
+  const data = policy('status', { result, windows })
+  return { ...data, changes: new Map(Object.entries(data.changes)) }
 }
 
 async function summary(root, git) {
   const { branch, changes, hidden, unborn } = await status(git)
-  const log = unborn ? '' : await git('log', '-6', '--no-show-signature', '--format=%h%x00%s', '--')
-  const commits = log.trimEnd().split('\n').filter(Boolean).map(row => {
-    const [hash, subject] = row.split('\0')
-    return { hash, subject: subject?.slice(0, 256) }
-  })
+  const commits = unborn ? [] : policy('commits', await git.invoke(...git.plan.log))
   const rows = [...changes.values()].slice(0, MAX_ITEMS)
   // Some Windows git versions can enumerate untracked files inside junctions.
   // Keep those names out of the inspector as well as blocking the preview.
@@ -210,13 +171,10 @@ async function diff(root, git, rel) {
   if (windows && path && !changes.has(rel)) rel = relative(root, path).replaceAll('\\', '/')
   const entry = changes.get(rel)
   if (!entry) throw new InspectionError('这项变更已不存在，请刷新列表')
-  const args = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--ignore-submodules=all', '--', rel]
   const sections = []
-  if (entry.staged) sections.push({ title: '已暂存', text: await git('diff', '--cached', ...args) })
-  if (entry.modified) sections.push({ title: '未暂存', text: await git('diff', ...args) })
-  if (entry.untracked && path) {
-    const body = await readText(path)
-    sections.push({ title: '未跟踪', text: body ? '+' + body.replace(/\n$/, '').replaceAll('\n', '\n+') : '' })
+  for (const { title, args } of policy('diff', { entry, rel, windows, exists: !!path })) {
+    const text = args ? await git.invoke(...args) : policy('untracked', await readText(path))
+    sections.push({ title, text })
   }
   if (sections.some(s => s.text.length > MAX_TEXT * 2)) throw new InspectionError(tooLarge)
   return { sections }

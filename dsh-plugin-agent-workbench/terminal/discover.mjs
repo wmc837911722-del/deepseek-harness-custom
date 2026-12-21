@@ -1,3 +1,4 @@
+import { rustCall } from '../rust-core.mjs'
 import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -54,13 +55,7 @@ function environment({ folders }, command, id) {
   // Each agent authenticates via its own CLI. Never pass the desktop host's
   // IPC endpoints, startup flags, access tokens or other agents' API keys.
   const env = { HOME: homedir(), LANG: process.env.LANG || 'en_US.UTF-8' }
-  for (const name of [
-    'USER', 'LOGNAME', 'TMPDIR', 'TZ', 'LC_ALL', 'LC_CTYPE', 'SHELL', 'SSH_AUTH_SOCK',
-    'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy',
-    'no_proxy', 'all_proxy', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'XDG_CONFIG_HOME',
-    'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME',
-    ...({ codex: ['CODEX_HOME'], claude: ['CLAUDE_CONFIG_DIR'], dsh: ['DSH_HOME'] }[id] || []),
-  ]) {
+  for (const name of rustCall('workbench.terminal.envKeys', id)) {
     if (process.env[name]) env[name] = process.env[name]
   }
   // For npm bin links prefer their own node version. Do not shadow e.g. git
@@ -147,11 +142,8 @@ export function catalog() {
   ]
   const agents = entries.map(({ id, name, command, args = [], chat = true, terminal = true, reason, extra }) => {
     const env = { ...environment(search, command, id), ...extra }
-    return {
-      id, name, command, args, env, chat: !!command && chat,
-      terminal: !!(command && python && terminal),
-      reason: (command && terminal && !python) ? '本机终端需要 Python 3' : reason || (command ? '' : '未检测到 ' + name),
-    }
+    const entry = { id, name, command, chat, terminal, reason }
+    return { id, name, command, args, env, ...rustCall('workbench.terminal.available', { entry, ready:!!python }) }
   })
   return { python, tui, agents }
 }

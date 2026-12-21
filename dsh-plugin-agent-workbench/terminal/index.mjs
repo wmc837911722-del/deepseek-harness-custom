@@ -1,33 +1,18 @@
+import { limits } from '../engines/runtime.mjs'
 import { spawn } from 'node:child_process'
 import { dirname, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { validModel } from '../engines/model.mjs'
+import { rustCall } from '../rust-core.mjs'
 import { windowsLaunch, terminalData, terminalSize } from './windows-bridge.mjs'
 import { catalog } from './discover.mjs'
 
 export { discoverAgents } from './discover.mjs'
 
 const bridge = fileURLToPath(new URL('./pty.py', import.meta.url))
-const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
-const sizes = (cols, rows) => {
-  if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || cols > 1000 || rows < 1 || rows > 1000) {
-    throw new Error('终端尺寸无效')
-  }
-  return [cols, rows]
-}
+const sizes = (cols, rows) => rustCall('workbench.terminal.size', { cols, rows })
 
 export function launchArgs(id, model, resumeId) {
-  if (resumeId && (typeof resumeId !== 'string' || !uuid.test(resumeId))) throw new Error('原生会话 ID 无效')
-  if (model && !resumeId && !validModel(model)) throw new Error('模型名称无效')
-  const modelArgs = model && !resumeId ? ['--model', model] : []
-  if (id === 'codex') {
-    return ['-a', 'on-request', '-s', 'workspace-write', ...modelArgs, ...(resumeId ? ['resume', resumeId] : [])]
-  }
-  if (id === 'claude') {
-    return ['--permission-mode', 'default', ...modelArgs, ...(resumeId ? ['--resume', resumeId] : [])]
-  }
-  if (resumeId) throw new Error('该助手不支持从聊天恢复终端')
-  return []
+  return rustCall('workbench.terminal.args', { id, model, resumeId })
 }
 
 export function createTerminal({ agent, cwd, command, env:profileEnv, args = [], cols = 100, rows = 30, emit, resumeId, model }) {
@@ -35,15 +20,11 @@ export function createTerminal({ agent, cwd, command, env:profileEnv, args = [],
   if (typeof emit !== 'function') throw new Error('缺少终端事件处理器')
   const { python, tui, agents } = catalog()
   const target = agents.find(a => a.id === agent)
-  if (!target?.terminal) throw new Error(target?.reason || '终端不可用')
-  if (command !== target.command || !Array.isArray(args) || args.length !== target.args.length
-      || target.args.some((value, i) => value !== args[i])) throw new Error('助手安装路径已变化，请刷新后再试')
-  const program = agent === 'dsh' ? tui : target.command
-  const argv = [...target.args, ...launchArgs(agent, model, resumeId)]
-  // The program and arguments never go through a shell. -I -S keeps imports
-  // independent of untrusted local Python modules or sitecustomize.py.
-  const env = { ...target.env, TERM: 'xterm-256color', COLORTERM: 'truecolor', PWD: cwd }
-  const root=agent==='codex'?'CODEX_HOME':agent==='claude'?'CLAUDE_CONFIG_DIR':null
+  const { program, argv, root, extra } = rustCall('workbench.terminal.launch', {
+    target: target && { command:target.command, args:target.args, terminal:target.terminal, reason:target.reason },
+    id:agent, command, args, cwd, model, resumeId, tui,
+  })
+  const env = { ...target.env, ...extra }
   if(root && profileEnv?.[root])env[root]=profileEnv[root]
   if (agent === 'dsh') env.PATH = dirname(target.command) + ':' + env.PATH
   const windows = process.platform === 'win32'
@@ -79,7 +60,7 @@ export function createTerminal({ agent, cwd, command, env:profileEnv, args = [],
   })
   function push(pipe, data) {
     if (closed || closing || !pipe.writable) throw new Error('终端已关闭')
-    if (pipe.writableLength + Buffer.byteLength(data) > 1024 * 1024) throw new Error('终端输入过快，请稍后再试')
+    if (pipe.writableLength + Buffer.byteLength(data) > limits.terminalBytes) throw new Error('终端输入过快，请稍后再试')
     pipe.write(data)
   }
   return {

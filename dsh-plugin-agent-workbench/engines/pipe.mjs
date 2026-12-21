@@ -1,8 +1,10 @@
+import { limits } from './runtime.mjs'
+import { rustCall } from '../rust-core.mjs'
 import { windowsLaunch } from '../terminal/windows-bridge.mjs'
 import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 
-const LIMIT = 16 * 1024 * 1024
+const LIMIT = limits.pipeBytes
 
 // Each tab owns exactly one local CLI process group. Never invoke a shell or
 // write a prompt, a permission reply or a credential into the command line.
@@ -58,11 +60,7 @@ export function openPipe({ command, cwd, env, args = [] }, flags, receive, faile
   // Never echo stderr: a CLI may print login URLs, env vars or request headers.
   child.stderr.on('data', chunk => {
     const line = chunk.toString()
-    if (/not (?:logged|signed) in|unauthorized|authentication required|please log in|未登录/i.test(line)) {
-      hint = '请先在原生终端中登录'
-    } else if (/unknown (?:option|argument)|unrecognized flag|unexpected argument/i.test(line)) {
-      hint = '当前版本不支持此启动参数，请更新 CLI 或使用终端'
-    }
+    hint = rustCall('workbench.protocol.hint', line) || hint
   })
   child.stdout.on('data', chunk => {
     if (closed) return

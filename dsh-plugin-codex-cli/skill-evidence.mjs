@@ -1,13 +1,8 @@
+import { codex } from './core.mjs'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 
 const nativeSkillPlugin = '@deepseek-ai/dsh-tool-skill'
-
-function alreadyLoaded(contexts, name) {
-  return contexts?.some(message => message.role === 'user' &&
-    message.source?.kind === 'skill-invocation' && message.source.form === 'instructions' &&
-    message.source.name === name)
-}
 
 export function installSkillEvidence(ctx) {
   if (typeof ctx.on !== 'function') return
@@ -39,19 +34,26 @@ export function installSkillEvidence(ctx) {
     const decision = await next()
     const definition = observed.get(exec)
     observed.delete(exec)
-    if (!definition || exec.signal?.aborted || result.isError !== false ||
-        decision.kind !== 'accept' || Object.hasOwn(decision, 'content') || Object.hasOwn(decision, 'value')) return decision
+    if (!definition || exec.signal?.aborted) return decision
     try {
       const { name, provider, content, resourceBase } = definition
       const skills = ctx.get?.('botSkillCatalog')?.namesFor(exec.agent.session?.id)
       const value = result.value
-      if (!skills?.has(name) || value?.name !== name || value.provider !== provider || value.content !== content ||
-          JSON.stringify(value.resourceBase) !== JSON.stringify(resourceBase) ||
-          alreadyLoaded(result.additionalContexts, name) || alreadyLoaded(decision.additionalContexts, name)) return decision
+      const context = codex('skillEvidence', {
+        name, assigned: !!skills?.has(name), isError: result.isError, kind: decision.kind,
+        // Object identity and property presence are lost when crossing a JSON boundary.
+        sameName: value?.name === name, sameProvider: value?.provider === provider, sameContent: value?.content === content,
+        sameBase: JSON.stringify(value?.resourceBase) === JSON.stringify(resourceBase),
+        modified: Object.hasOwn(decision, 'content') || Object.hasOwn(decision, 'value'),
+        blocks: result.content?.map(block => block.type),
+        contexts: [...(result.additionalContexts ?? []), ...(decision.additionalContexts ?? [])]
+          .map(({ role, source }) => ({ role, source: { kind: source?.kind, form: source?.form, name: source?.name } })),
+      })
+      if (!context) return decision
       const tool = exec.toolSet
         ? exec.toolSet.view(exec.agent).get('skill')
         : ctx.get?.('tools')?.get('skill', exec.agent)
-      if (!tool || result.content?.length !== 1 || result.content[0]?.type !== 'text') return decision
+      if (!tool) return decision
       const [original] = tool.output.render(exec.arguments, value)
       if (!original || original.type !== 'text' || !original.text || original.text !== result.content[0].text) return decision
       return {
@@ -60,8 +62,7 @@ export function installSkillEvidence(ctx) {
           ...(decision.additionalContexts ?? []),
           {
             id: randomUUID(),
-            role: 'user',
-            source: { kind: 'skill-invocation', form: 'instructions', name },
+            ...context,
             content: [original],
           },
         ],

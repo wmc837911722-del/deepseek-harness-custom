@@ -1,0 +1,75 @@
+--- a/lib/teams.mjs
++++ b/lib/teams.mjs
+@@ -1,3 +1,6 @@
++import { developmentTeam } from './development-team.mjs';
++export { teamIdFor, namesBot, departmentHead, visibleColleagues, isContactOfficeLead, turnNamesBot } from './team-policy.mjs';
++
+ /**
+  * Ready-made bot teams for the situations people reach for a bot team in:
+  * a one-person company (OPC) that needs a whole staff, and work that is
+@@ -45,7 +48,7 @@
+ export const ADDED_LEADS = Object.freeze(['opc']);
+ 
+ /** @type {Team[]} */
+-export const TEAMS = [
++export const MIGRATION_TEAMS = [
+   {
+     id: 'opc',
+     lead: 'ops',
+@@ -290,6 +293,9 @@
+     ],
+   },
+ ];
++
++// Keep legacy migrations on their original snapshots. Only new hires use the five-role profile.
++export const TEAMS = MIGRATION_TEAMS.map(team => team.id === 'dev' ? developmentTeam : team);
+ 
+ /** A team as the page sees it, with which of its skills and apps this Harness has; `lead`: its lead's key; `desk`: what the dispatcher gets. */
+ export function teamView(team, { dshSkillNames, appIds }) {
+@@ -307,6 +313,7 @@
+       handle: b.handle,
+       name: b.name,
+       color: b.color,
++      ...(b.picture ? { picture: b.picture } : {}),
+       bio: b.bio,
+       skills: [
+         ...(b.dshSkills ?? []).map((n) => ({ name: n, source: 'dsh', available: dshSkillNames.has(n) })),
+@@ -343,38 +350,6 @@
+   };
+ }
+ 
+-/** A new team's id from its name: lowercase letters, digits and dashes, not one of `taken` (`team` when the name has none). */
+-export function teamIdFor(name, taken) {
+-  const base =
+-    String(name ?? '')
+-      .toLowerCase()
+-      .normalize('NFKD')
+-      .replace(/[\u0300-\u036f]/g, '')
+-      .replace(/[^a-z0-9]+/g, '-')
+-      .replace(/^-+|-+$/g, '')
+-      .slice(0, 32)
+-      .replace(/-+$/, '') || 'team';
+-  const word = base.length < 2 ? `team-${base}` : base;
+-  if (!taken.has(word)) return word;
+-  let n = 2;
+-  while (taken.has(`${word}-${n}`)) n += 1;
+-  return `${word}-${n}`;
+-}
+-
+-const escapeRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+-
+-/**
+- * Whether the person names `bot` in `text` (Bots 0.15): its @handle, or the first word of its name
+- * ("Tester" of "Tester 测试", 3 characters or more), as a word of its own, in any case.
+- */
+-export function namesBot(text, bot) {
+-  const t = String(text ?? '');
+-  const word = (w) => new RegExp(`(^|[^A-Za-z0-9_-])${escapeRe(w)}(?![A-Za-z0-9_-])`, 'i').test(t);
+-  if (bot?.handle && word(`@${bot.handle}`)) return true;
+-  const first = String(bot?.name ?? '').trim().split(/\s+/)[0] ?? '';
+-  return first.length >= 3 && /^[A-Za-z0-9_-]+$/.test(first) && word(first);
+-}
+-
+ /** `daily HH:MM` / `weekly 1,3 HH:MM` → a Schedule timing in `zone`. */
+ export function teamTiming(when, zone) {
+   const m = /^(daily|weekly)\s+(?:([\d,]+)\s+)?(\d{1,2}):(\d{2})$/.exec(String(when).trim());

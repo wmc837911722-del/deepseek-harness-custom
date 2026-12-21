@@ -1,6 +1,7 @@
+import { imHostModule } from './candidate.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { captureTickets } from '../capture.mjs';
+const { captureTickets } = await import(imHostModule('capture.mjs'));
 
 const owner = { channel: 'weixin', sender: 'viewer', botId: 'wx', isOwner: true, sessionId: 'session-atlas', rpcId: 'wx-rpc' };
 function harness(overrides = {}) {
@@ -94,8 +95,8 @@ test('an explicit dispatch to the current main panel retains its verified source
 });
 
 test('attachment origins bind the authenticated sender to the admitted message, before or after capture', async () => {
-  const {createMediaOrigins} = await import('../capture.mjs');
-  const {openLedger} = await import('../ledger.mjs');
+  const {createMediaOrigins} = await import(imHostModule('capture.mjs'));
+  const {openLedger} = await import(imHostModule('ledger.mjs'));
   const {mkdtempSync, rmSync} = await import('node:fs');
   const {tmpdir} = await import('node:os');
   const {join} = await import('node:path');

@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-codex-cli",
-  "version": "0.4.6",
+  "version": "0.5.0",
   "private": true,
   "description": "Use the signed-in local Codex CLI as a DeepSeek Harness model provider.",
   "type": "module",
@@ -24,7 +24,14 @@
     "timing.mjs",
     "cli-backoff.mjs",
     "picker.mjs",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "rust-core.mjs",
+    "dsh_core.wasm",
+    "core.mjs",
+    "windows.mjs",
+    "dist/windows-home.mjs",
+    "dist/dsh-bridge-*.exe",
+    "dist/windows-licenses.txt"
   ],
   "engines": {
     "dsh": "0.2.2-rc.5 || 0.3.0-rc.4"
@@ -32,10 +39,18 @@
   "dsh": {
     "client": {
       "platform": "web",
-      "inject": ["@deepseek-ai/dsh-client-ui-model-selection", "@deepseek-ai/dsh-client-ui-commands"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-commands"
+      ]
     },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "scripts": {
+    "pretest": "python3 -B ../scripts/build_rust.py codex && node ../dsh-plugin-agent-workbench/windows/build.mjs",
+    "prepack": "python3 -B ../scripts/build_rust.py codex && node ../dsh-plugin-agent-workbench/windows/build.mjs",
+    "test": "node --test test/*.test.mjs"
   }
 }

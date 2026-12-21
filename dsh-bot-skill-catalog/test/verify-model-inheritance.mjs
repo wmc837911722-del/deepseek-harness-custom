@@ -20,7 +20,6 @@ export const inject = ['agents', 'tools', 'llm', 'sessions']
 const standard = { provider: 'codex-cli', model: 'gpt-6.2-astra', reasoningEffort: 'low' }
 const fast = { provider: 'codex-cli-fast', model: 'gpt-6.2-sol', reasoningEffort: 'high' }
 const standardSol = { provider: 'codex-cli', model: 'gpt-6.2-sol', reasoningEffort: 'high' }
-const standardAstra = { ...standard, reasoningEffort: 'high' }
 const self = fileURLToPath(import.meta.url)
 
 function launch(packageDir) {
@@ -97,6 +96,8 @@ function launch(packageDir) {
       version: 1,
       bots: [
         primary,
+        { ...primary, id: 'reset-offline', name: 'Reset offline', handle: 'reset-offline',
+          role: 'bot', sessionId: 'fixture-reset', model: fast },
         {
           ...primary,
           id: 'unconfigured',
@@ -135,7 +136,7 @@ function launch(packageDir) {
     write(join(cache, 'discussions.json'), { items: { [discussion.key]: discussion } })
     const cli =
       process.env.DSH_CLI || '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
-    for (const phase of ['seed', 'check']) {
+    for (const phase of ['seed', 'reset', 'check']) {
       const run = spawnSync(
         cli,
         [
@@ -174,7 +175,7 @@ function launch(packageDir) {
       assert.ok(existsSync(join(work, phase + '-ok')), phase + ' did not run')
     }
     console.log(
-      'PASS model inheritance, restored and external prompts, request header and provider, dynamic configuration, deduplication, and topic rotation'
+      'PASS model inheritance, restored and external prompts, request header and provider, profile and Bot tool reconfiguration, deduplication, and topic rotation'
     )
   } finally {
     rmSync(work, { recursive: true, force: true })
@@ -190,6 +191,7 @@ export async function apply(ctx) {
   let bots,
     checking = false
   const observed = new Map()
+  const scheduledModelCalls = new Map()
   const forSession = id => observed.get(id) ?? []
   const businessCalls = id => forSession(id).filter(call => call.purpose === 'chat').length
   const productionAdapters = new Map()
@@ -228,6 +230,15 @@ export async function apply(ctx) {
           throw e
         }
       }
+      const call = purpose === 'chat' ? scheduledModelCalls.get(o.sessionId) : undefined
+      if (call) {
+        scheduledModelCalls.delete(o.sessionId)
+        yield { type: 'block-start', index: 0, blockType: call.type }
+        yield { type: 'tool-call-delta', index: 0, id: call.id, name: call.name, argumentsDelta: call.arguments }
+        yield { type: 'block-end', index: 0, block: call }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: 'OK' }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: 'OK' } }
@@ -264,7 +275,7 @@ export async function apply(ctx) {
     }
   }
   const { apply: mount } = await import(pathToFileURL(join(process.env.DSH_INHERITANCE_PACKAGE, 'index.js')))
-  if (phase === 'check') bots = mount(ctx, { enabled: true, workdir: cwd }, { prices: false })
+  if (phase !== 'seed') bots = mount(ctx, { enabled: true, workdir: cwd }, { prices: false })
   async function verify() {
     const controller = ctx.get('sessionController'),
       ids = [
@@ -300,15 +311,28 @@ export async function apply(ctx) {
         agent.session.id + ' business adapter invocation: ' + JSON.stringify(calls))
     }
     if (phase === 'seed') {
-      for (const id of ids) {
+      for (const id of [...ids, 'fixture-reset']) {
         await controller.create({ sessionId: id, cwd })
         const agent = await load(id)
-        agent.model.select(standard)
-        await turn(agent, standard)
+        const initial = id === 'fixture-reset' ? fast : standard
+        agent.model.select(initial)
+        await turn(agent, initial)
         await ctx.sessions.flush(agent.session)
       }
       return
     }
+    if (phase === 'reset') {
+      assert.ok(!ctx.agents.get('fixture-reset'))
+      const saved = await bots.routes.save.post({ bot: { id: 'reset-offline', model: null } })
+      assert.equal(saved.pending, true)
+      assert.equal(saved.bot.model, null)
+      return
+    }
+    const restored = await load('fixture-reset')
+    await turn(restored, standard)
+    assert.deepEqual(bots.store.pendingModelResets('reset-offline'), [])
+    restored.model.select(fast)
+    await turn(restored, fast) // The reset was consumed once.
     for (const id of ids) {
       const agent = await load(id)
       const assigned = [
@@ -342,8 +366,9 @@ export async function apply(ctx) {
     const team = await bots.routes['teams/hire'].post({ id: 'research', lang: 'en' })
     assert.ok(team.ok)
     const lead = team.bots.find(bot => bot.lead)
-    for (const [bot, expected] of [[ordinary, standardSol], [architect, standardAstra], [lead, fast]]) {
-      assert.deepEqual(bot.model, expected, bot.handle + ' creation default')
+    for (const bot of [ordinary, architect, lead]) {
+      const expected = standard
+      assert.equal(bot.model, null, bot.handle + ' inherits without storing a role preset')
       const opened = await bots.routes.open.post({ id: bot.id })
       assert.ok(opened.sessionId, bot.handle + ' opened')
       await turn(await load(opened.sessionId), expected)
@@ -378,7 +403,8 @@ export async function apply(ctx) {
           throw Error('model request did not reach the barrier')
         })
       ])
-      bots.store.patch('fixture-dispatcher', { model: standard })
+      const saved = await bots.routes.save.post({ bot: { id: 'fixture-dispatcher', model: standard } })
+      assert.deepEqual(saved.bot.model, standard, 'the Bot profile saves the selected model')
     } finally {
       release()
       remove()
@@ -395,17 +421,59 @@ export async function apply(ctx) {
     bots.store.patch('fixture-dispatcher', { model: fast })
     const next = await bots.newTopic(bots.store.get('fixture-dispatcher'), 'manual')
     assert.notEqual(next, router.session.id)
-    await turn(await load(next), fast)
+    const dispatcher = await load(next)
+    await turn(dispatcher, fast)
+    const target = await load(bots.store.get(ordinary.id).sessionId)
+    await turn(target, standard)
+    const override = await bots.routes.save.post({ bot: { id: ordinary.id, model: standardSol } })
+    assert.deepEqual(override.bot.model, standardSol)
+    await turn(target, standardSol)
+
+    async function configureFromPanel(model, isError) {
+      const call = {
+        type: 'tool-call',
+        id: 'c' + randomUUID(),
+        name: 'bot_model',
+        arguments: JSON.stringify({ bot: ordinary.handle, model })
+      }
+      scheduledModelCalls.set(dispatcher.session.id, call)
+      const sent = await bots.routes.send.post({
+        to: 'fixture-dispatcher',
+        text: 'Change the fixture worker model using the specified Codex route, speed and reasoning effort.'
+      })
+      assert.equal(sent.sessionId, dispatcher.session.id)
+      await dispatcher.whenIdle()
+      const result = dispatcher.session.snapshotEvents().find(event =>
+        event.type === 'tool/result' && event.data.message?.toolCallId === call.id)
+      assert.ok(result, 'Harness dispatched the real registered bot_model tool')
+      assert.equal(result.data.message.isError, isError, JSON.stringify(result.data.message))
+      if (isError) assert.match(JSON.stringify(result.data.message), /不支持推理档位.*stale-effort/)
+    }
+
+    // The provider tier and reasoning change while the exact model stays the same.
+    const fastLow = { ...fast, reasoningEffort: 'low' }
+    await configureFromPanel({ ...standardSol, speed: 'fast', reasoningEffort: 'low' }, false)
+    assert.deepEqual(bots.store.get(ordinary.id).model, fastLow, 'tool saves the effective route and requested effort')
+    await turn(target, fastLow)
+
+    // A stale effort from a different model or catalog must not overwrite the working configuration.
+    await configureFromPanel({ ...standardSol, speed: 'fast', reasoningEffort: 'stale-effort' }, true)
+    assert.deepEqual(bots.store.get(ordinary.id).model, fastLow, 'unsupported effort leaves the current tuple intact')
+    await turn(target, fastLow)
+
     const appointment = await bots.routes.primary.post({ id: ordinary.id })
     assert.equal(appointment.ok, true)
     const newPrimary = bots.store.get(ordinary.id)
     assert.equal(newPrimary.role, 'primary')
-    assert.deepEqual(newPrimary.model, fast)
+    assert.deepEqual(newPrimary.model, fastLow)
     const priorPrimaryTopic = newPrimary.sessionId
-    await turn(await load(priorPrimaryTopic), fast)
+    await turn(await load(priorPrimaryTopic), fastLow)
     const newPrimaryTopic = await bots.newTopic(newPrimary, 'manual')
     assert.ok(newPrimaryTopic && newPrimaryTopic !== priorPrimaryTopic)
-    await turn(await load(newPrimaryTopic), fast)
+    await turn(await load(newPrimaryTopic), fastLow)
+    const reset = await bots.routes.save.post({ bot: { id: ordinary.id, model: null } })
+    assert.equal(reset.bot.model, null)
+    await turn(await load(newPrimaryTopic), standard)
   }
 }
 

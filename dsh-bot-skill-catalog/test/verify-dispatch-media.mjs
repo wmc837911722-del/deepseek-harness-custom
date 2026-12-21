@@ -166,8 +166,8 @@ try {
     return t;
   }
   const wx = await rpcHandoff(worker.handle, 'fixture-weixin-handoff');
-  const { createDelivery, readBotReports } = await import('../../dsh-weixin-ticket-replies/delivery.mjs');
-  const { openLedger } = await import('../../dsh-weixin-ticket-replies/ledger.mjs');
+  const { createDelivery, readBotReports } = await import(pathToFileURL(resolve(process.argv[3], 'plugin-src/host/weixin-ticket-replies/delivery.mjs')));
+  const { openLedger } = await import(pathToFileURL(resolve(process.argv[3], 'plugin-src/host/weixin-ticket-replies/ledger.mjs')));
   const ledger = openLedger(join(root, 'fixture-ledger'));
   try {
     const sent = [];

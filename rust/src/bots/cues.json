@@ -1,0 +1,21 @@
+{
+  "code-review": "(?i)代码审查|审查.{0,8}(?:代码|合并请求)|(?-u:\\b)code review(?-u:\\b)|(?-u:\\b)review (?:the )?(?:diff|pull request)(?-u:\\b)",
+  "diagnosing-bugs": "(?i)(?:排查|定位|诊断|复现).{0,14}(?:问题|故障|异常|缺陷|超时|bug)|(?-u:\\b)(?:debug|diagnose|reproduce) (?:the |a )?(?:bug|failure|regression)(?-u:\\b)",
+  "architecture-designer": "(?i)架构(?:设计|评审|方案)|(?:设计|评估|审查).{0,8}架构|(?-u:\\b)architecture (?:design|review)(?-u:\\b)",
+  "data-integrity-testing": "(?i)数据(?:完整性|一致性).{0,8}(?:测试|验证)|(?-u:\\b)data integrity test",
+  "vue-best-practices": "(?i)(?-u:\\b)vue(?:\\.js| 3)?(?-u:\\b).{0,30}(?:组件|开发|实现|重构|component)|(?:实现|修复|重构).{0,18}(?-u:\\b)vue(?-u:\\b)",
+  "python-pro": "(?i)(?-u:\\b)python(?-u:\\b).{0,24}(?:开发|实现|重构|模块|后端|代码)|(?:实现|修复|重构).{0,12}(?-u:\\b)python(?-u:\\b)",
+  "meegle": "(?i)飞书项目|(?:查询|流转|更新).{0,12}飞书.{0,5}(?:需求|缺陷|工作项)|(?-u:\\b)meegle(?-u:\\b)",
+  "goutoujunshi": "(?:相亲|暧昧|恋爱).{0,12}(?:聊天|进展|分析|回复|怎么)|(?:回复|分析).{0,10}(?:暧昧|相亲)",
+  "project-e2e": "(?i)(?:端到端|E2E|全链路测试)",
+  "project-qa": "(?i)(?:回归测试|测试用例|验收测试)",
+  "tdd": "(?i)测试驱动开发|红绿重构|(?-u:\\b)test.driven development(?-u:\\b)",
+  "verification-before-completion": "(?i)(?:完成前|交付前).{0,10}(?:验证|核验)|(?-u:\\b)verify before completion(?-u:\\b)",
+  "agent-architect": "(?i)(?:智能体|多智能体|多代理|agent).{0,12}(?:架构|编排设计|orchestration)",
+  "spring-boot-standards": "(?i)spring\\s*boot.{0,26}(?:接口|服务|开发|实现|controller|endpoint)",
+  "java-best-practices": "(?i)java.{0,24}(?:最佳实践|代码质量)|(?:审查|重构).{0,10}java",
+  "vercel-react-best-practices": "(?i)(?:react|next\\.js).{0,26}(?:组件|渲染|性能|component)",
+  "ui-ux-pro-max": "(?i)(?:界面|交互|UI|UX).{0,8}(?:设计|改版|体验评审)",
+  "gsap-core": "(?i)gsap.{0,12}(?:动画|animation)",
+  "project-release": "(?i)(?:项目|服务|供应链|(?-u:\\b)SCM(?-u:\\b)).{0,16}(?:发布|部署)|(?:发布|部署).{0,10}(?:项目|服务|供应链|(?-u:\\b)SCM(?-u:\\b))"
+}

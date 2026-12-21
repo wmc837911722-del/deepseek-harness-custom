@@ -1,0 +1,226 @@
+--- a/lib/tickets.mjs
++++ b/lib/tickets.mjs
+@@ -41,12 +41,15 @@
+  * @module @kadaliao/dsh-bots/lib/tickets
+  */
+ 
++import { rustCall } from './rust-core.mjs';
+ import { randomInt } from 'node:crypto';
+ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+ import { join } from 'node:path';
+-import { fileRefs } from './files.mjs';
++import { attachmentRefs, fileRefs } from './files.mjs';
+ 
+ export const STAGES = ['failed', 'question', 'stalled', 'queued', 'working', 'done', 'stopped'];
++import { normalizeInvestigation, normalizeInvestigationEvidence } from './engineering-investigation.mjs';
++
+ export const REPORT_STATUSES = ['progress', 'done', 'blocked', 'question'];
+ export const END_BY = ['worker', 'requester', 'user', 'system'];
+ export const OUTCOMES = ['done', 'stopped', 'failed'];
+@@ -152,7 +155,7 @@
+     acquire(ticketId, { human = false } = {}) {
+       if (!ticketId) return false;
+       if (held.has(ticketId)) return true;
+-      if (held.size < cap || (human && held.size < cap + 1)) {
++      if (rustCall('bots.queue.acquire', { used: held.size, max: cap, human })) {
+         held.add(ticketId);
+         return true;
+       }
+@@ -210,9 +213,19 @@
+   return out;
+ }
+ 
++function reportMedia(value) {
++  const images = imageIds(value.images);
++  const files = fileRefs(value.files);
++  const saved = attachmentRefs(value.fileAttachments);
++  return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}), ...(saved.length ? { fileAttachments: saved } : {}) };
++}
++
+ function normalizeReport(r) {
+   if (!r || !REPORT_STATUSES.includes(r.status)) return null;
+-  return { at: time(r.at), status: r.status, text: str(r.text, MAX_REPORT) };
++  const evidence = normalizeInvestigationEvidence(r.evidence);
++  return { at: time(r.at), status: r.status, text: str(r.text, MAX_REPORT), ...reportMedia(r),
++    ...(r.awaitingEvidence === true && r.status === 'question' ? { awaitingEvidence: true } : {}),
++    ...(evidence && r.status === 'done' ? { evidence } : {}) };
+ }
+ 
+ const OPTIONAL_TIMES = ['startedAt', 'lastEventAt', 'lastHumanAt', 'lastRequesterAt', 'nudgedAt', 'stalledAt', 'archivedAt'];
+@@ -226,6 +239,9 @@
+ function normalizeTicket(raw) {
+   if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || raw.id === '' || typeof raw.botId !== 'string' || raw.botId === '') return null;
+   const t = { ...raw };
++  const investigation = normalizeInvestigation(raw.investigation);
++  if (investigation) t.investigation = investigation;
++  else delete t.investigation;
+   t.title = clampTitle(raw.title) || titleFrom(raw.text);
+   t.text = str(raw.text);
+   t.sessionId = typeof raw.sessionId === 'string' && raw.sessionId !== '' ? raw.sessionId : null;
+@@ -239,6 +255,9 @@
+   const imgs = imageIds(raw.images);
+   if (imgs.length) t.images = imgs;
+   else delete t.images;
++  const saved = attachmentRefs(raw.fileAttachments);
++  if (saved.length) t.fileAttachments = saved;
++  else delete t.fileAttachments;
+   const files = fileRefs(raw.files);
+   if (files.length) t.files = files;
+   else delete t.files;
+@@ -278,9 +297,9 @@
+  * {@link touch} (a Session event), which waits for the next write or `flush()`.
+  *
+  * @param {string} dir
+- * @param {{now?: () => number}} [options] - `now`: the clock (tests).
++ * @param {{now?: () => number, retain?: (ticket: object) => boolean}} [options] - test clock and tickets pinned by an owning conversation.
+  */
+-export function createTickets(dir, { now = Date.now } = {}) {
++export function createTickets(dir, { now = Date.now, retain = () => false } = {}) {
+   const file = join(dir, 'tickets.json');
+   /** @type {{version: 1, tickets: object[], threads: object[]}|null} */
+   let data = null;
+@@ -368,8 +387,14 @@
+     }
+   };
+ 
+-  const changed = (ticket = null) => {
++  const changed = (ticket = null, creatingDispatch = false) => {
+     save();
++    if (dirty && ticket?.dispatchKey && creatingDispatch) {
++      for (const key of [...ticket.threads]) unlink(ticket, key);
++      byId.delete(ticket.id);
++      data.tickets.pop();
++      throw new Error('Could not persist the channel handoff. No worker was started.');
++    }
+     for (const fn of listeners) {
+       try {
+         fn(ticket);
+@@ -422,6 +447,13 @@
+     return typeof id === 'string' ? byId.get(id) : undefined;
+   };
+ 
++  // A managed transition and its notification share a single atomic tickets.json replacement.
++  function queueNotice(t, makeNotice) {
++    const notice = makeNotice?.(t);
++    if (notice && !t.requesterNotices?.some(item => item.key === notice.key))
++      t.requesterNotices = [...(t.requesterNotices ?? []), notice];
++  }
++
+   return {
+     file,
+ 
+@@ -438,12 +470,13 @@
+      * `files`: the workspace files its assignment references (`{path, name}` each, lib/files.mjs).
+      * @param {{title?: string, text: string, botId: string, requester?: object, parentId?: string, origin?: {threadKey?: string, via?: string, who?: string, replyTo?: string, said?: string, context?: string, ids?: {chat?: string, message?: string, root?: string}}, threads?: Array<string|{key: string}>, relay?: boolean, projectId?: string, board?: boolean, images?: string[], files?: Array<{path: string, name?: string}>}} input
+      */
+-    create({ title, text, botId, requester, parentId, origin, threads = [], relay = false, projectId = '', board = false, images = [], files = [] } = {}) {
++    create({ title, text, botId, requester, parentId, origin, threads = [], relay = false, projectId = '', board = false, images = [], files = [], fileAttachments = [], mediaScope, investigation: investigationInput } = {}, prepareDelivery) {
+       load();
+       if (typeof botId !== 'string' || botId === '') throw new Error('a ticket needs the bot that does the work');
+       const body = str(text);
+       const imgs = imageIds(images);
+       const refs = fileRefs(files);
++      const saved = attachmentRefs(fileAttachments);
+       const name = clampTitle(title) || titleFrom(body) || (imgs.length ? 'Images' : '');
+       if (name === '') throw new Error('a ticket needs a title or text');
+       let id = newTicketId();
+@@ -451,6 +484,7 @@
+       const at = now();
+       const req = normalizeRequester(requester);
+       const parent = typeof parentId === 'string' && parentId !== '' ? parentId : req.ticketId;
++      const investigation = normalizeInvestigation(investigationInput);
+       const t = {
+         id,
+         title: name,
+@@ -459,6 +493,7 @@
+         sessionId: null,
+         requester: req,
+         ...(parent ? { parentId: parent } : {}),
++        ...(investigation ? { investigation } : {}),
+         origin: normalizeOrigin(origin),
+         threads: [],
+         reports: [],
+@@ -467,10 +502,14 @@
+         ...(board ? { board: true } : {}),
+         ...(imgs.length ? { images: imgs } : {}),
+         ...(refs.length ? { files: refs } : {}),
++        ...(saved.length ? { fileAttachments: saved } : {}),
++        ...(typeof mediaScope === 'string' && mediaScope ? { mediaScope } : {}),
+         createdAt: at,
+         updatedAt: at,
+         retries: 0,
+       };
++      const dispatchKey = prepareDelivery?.(t);
++      if (dispatchKey) t.dispatchKey = dispatchKey;
+       data.tickets.push(t);
+       byId.set(id, t);
+       if (t.origin.threadKey) link(t, t.origin.threadKey);
+@@ -478,7 +517,7 @@
+         if (typeof th === 'string') link(t, th);
+         else if (th && typeof th === 'object') link(t, th.key, th);
+       }
+-      changed(t);
++      changed(t, true);
+       return t;
+     },
+ 
+@@ -577,17 +616,18 @@
+      * @param {{status: 'progress'|'done'|'blocked'|'question', text?: string}} report
+      * @param {{keepOpen?: boolean}} [options]
+      */
+-    addReport(id, { status, text } = {}, { keepOpen = false } = {}) {
++    addReport(id, { status, text, awaitingEvidence, evidence, ...media } = {}, { keepOpen = false, notice } = {}) {
+       if (!REPORT_STATUSES.includes(status)) throw new Error(`a report status is one of ${REPORT_STATUSES.join(', ')}`);
+       const t = find(id);
+       if (!t) return undefined;
+       const at = now();
+-      t.reports = [...t.reports, { at, status, text: str(text, MAX_REPORT) }].slice(-KEEP_REPORTS);
++      t.reports = [...t.reports, normalizeReport({ at, status, text, awaitingEvidence, evidence, ...media })].slice(-KEEP_REPORTS);
+       delete t.nudgedAt;
+       delete t.stalledAt;
+       t.lastEventAt = at;
+       t.updatedAt = at;
+       if (status === 'done' && !t.ended && !keepOpen) t.ended = { at, by: 'worker', outcome: 'done' };
++      queueNotice(t, notice);
+       changed(t);
+       return t;
+     },
+@@ -598,7 +638,7 @@
+      * @param {string} id
+      * @param {{by: 'worker'|'requester'|'user'|'system', outcome: 'done'|'stopped'|'failed', error?: string}} end
+      */
+-    end(id, { by, outcome, error } = {}) {
++    end(id, { by, outcome, error, notice } = {}) {
+       if (!END_BY.includes(by)) throw new Error(`a ticket is ended by one of ${END_BY.join(', ')}`);
+       if (!OUTCOMES.includes(outcome)) throw new Error(`a ticket ends as one of ${OUTCOMES.join(', ')}`);
+       const t = find(id);
+@@ -606,6 +646,7 @@
+       const at = now();
+       t.ended = { at, by, outcome };
+       if (typeof error === 'string' && error !== '') t.error = error.slice(0, MAX_REPORT);
++      queueNotice(t, notice);
+       t.updatedAt = at;
+       changed(t);
+       return t;
+@@ -734,7 +775,7 @@
+     prune({ keepEnded = KEEP_ENDED } = {}) {
+       load();
+       const keep = Number.isFinite(Number(keepEnded)) ? Math.max(0, Math.floor(Number(keepEnded))) : KEEP_ENDED;
+-      const archived = data.tickets.filter((t) => t.archivedAt).sort((a, b) => a.archivedAt - b.archivedAt || a.createdAt - b.createdAt);
++      const archived = data.tickets.filter((t) => t.archivedAt && !t.requesterNotices?.length && !retain(t)).sort((a, b) => a.archivedAt - b.archivedAt || a.createdAt - b.createdAt);
+       const drop = new Set(archived.slice(0, Math.max(0, archived.length - keep)).map((t) => t.id));
+       if (drop.size > 0) {
+         data.tickets = data.tickets.filter((t) => !drop.has(t.id));
+@@ -749,10 +790,11 @@
+       return gone;
+     },
+ 
+-    /** Write what plain touches left in memory. */
++    /** Flush pending writes; return whether the complete current state reached its backing file. */
+     flush() {
+       load();
+       if (dirty) save();
++      return !dirty;
+     },
+   };
+ }

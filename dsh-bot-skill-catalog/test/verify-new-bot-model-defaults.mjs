@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -12,11 +13,8 @@ const { apply } = await import(pathToFileURL(join(pkg, 'index.js')));
 const { createStore } = await import(pathToFileURL(join(pkg, 'lib/store.mjs')));
 const { personaText } = await import(pathToFileURL(join(pkg, 'lib/prompt.mjs')));
 
-const fastSol = { provider: 'codex-cli-fast', model: 'gpt-6.2-sol', reasoningEffort: 'high' };
-const sol = { provider: 'codex-cli', model: 'gpt-6.2-sol', reasoningEffort: 'high' };
-const astra = { provider: 'codex-cli', model: 'gpt-6.2-astra', reasoningEffort: 'high' };
-const fastAstra = { ...astra, provider: 'codex-cli-fast' };
-const custom = { ...astra, reasoningEffort: 'medium' };
+const fastChoice = { provider: 'codex-cli-fast', model: 'fixture-fast', reasoningEffort: 'high' };
+const custom = { provider: 'fixture', model: 'fixture-other', reasoningEffort: 'medium' };
 
 function fixture() {
   mkdirSync(cache, { recursive: true });
@@ -50,7 +48,7 @@ try {
   const { api, save, hire } = fixture();
   const boss = await save({ name: '软件架构师', handle: 'first' });
   assert.equal(boss.role, 'primary');
-  assert.deepEqual(boss.model, fastSol, 'implicit first dispatcher always starts Sol High Fast');
+  assert.deepEqual(boss.model, null, 'implicit first dispatcher inherits the current default');
   const assertDutyPolicy = bot => assert.equal(
     personaText(bot, [bot]).split('## 系统职责与转派规则').length - 1, 1,
     'every new bot receives exactly one shared duty policy',
@@ -58,13 +56,13 @@ try {
   assertDutyPolicy(boss);
   const group = api.routes['teams/create'].post({ name: '模型验收部', description: '培训与顾问' }).team;
   const lead = await hire(boss, { name: 'Fixture lead', handle: 'lead', team: group.id, lead: true });
-  assert.deepEqual(lead.model, fastSol, 'dispatcher-created department lead');
+  assert.deepEqual(lead.model, null, 'dispatcher-created department lead inherits');
   assertDutyPolicy(lead);
-  assert.deepEqual((await hire(lead, { name: '高级软件架构师', handle: 'fixture-architect' })).model, astra);
-  assert.deepEqual((await hire(lead, { name: '前端开发工程师', handle: 'fixture-frontend' })).model, sol);
-  assert.deepEqual((await save({ name: '软件测试工程师', handle: 'test' })).model, sol);
-  assert.deepEqual((await save({ name: '代码审查工程师', handle: 'fixture-review' })).model, astra);
-  assert.deepEqual((await save({ name: '董事长助理 · 联系人', handle: 'wx-fixture', model: fastAstra })).model, fastAstra);
+  assert.deepEqual((await hire(lead, { name: '高级软件架构师', handle: 'fixture-architect' })).model, null);
+  assert.deepEqual((await hire(lead, { name: '前端开发工程师', handle: 'fixture-frontend' })).model, null);
+  assert.deepEqual((await save({ name: '软件测试工程师', handle: 'test' })).model, null);
+  assert.deepEqual((await save({ name: '代码审查工程师', handle: 'fixture-review' })).model, null);
+  assert.deepEqual((await save({ name: '董事长助理 · 联系人', handle: 'wx-fixture', model: fastChoice })).model, fastChoice);
   assert.deepEqual((await save({ name: '软件架构师', handle: 'edited-model', model: custom })).model, custom);
   assert.equal((await save({ name: 'Default by choice', handle: 'choose-session-model', model: null })).model, null);
   assert.deepEqual((await save({ name: 'Custom lead', handle: 'custom-lead', team: group.id, lead: true, model: custom })).model, custom);
@@ -86,26 +84,25 @@ try {
     }
     const team = await api.routes['teams/hire'].post({ id: 'dev', lang });
     const template = handle => team.bots.find(bot => bot.handle === handle);
-    const specialist = { ...astra, model: 'gpt-6.3-astra' };
-    assert.deepEqual(template('builder').model, fastAstra);
-    assert.deepEqual(template('architect').model, specialist);
-    assert.deepEqual(template('frontend').model, astra);
-    assert.deepEqual(template('tester').model, astra);
-    assert.deepEqual(template('review').model, specialist);
+    const spec = JSON.parse(readFileSync(new URL('../../profiles/bot-teams/development/team.json', import.meta.url)));
+    for (const { handle, model } of spec.bots) {
+      const { provider, model: id, reasoningEffort } = model;
+      assert.deepEqual(template(handle).model, { provider, model: id, reasoningEffort });
+    }
     for (const member of team.bots) assertDutyPolicy(member);
   }
   const next = await save({ name: '软件架构师', handle: 'next-dispatcher' });
-  assert.deepEqual(next.model, astra);
+  assert.deepEqual(next.model, null);
   assert.ok(api.routes.primary.post({ id: next.id }).ok, 'desktop can appoint a freshly created dispatcher');
   assert.equal(api.store.primary().id, next.id);
-  assert.deepEqual(api.store.get(next.id).model, fastSol, 'first appointment switches the dispatcher to Sol High Fast');
+  assert.deepEqual(api.store.get(next.id).model, null, 'a promotion preserves inheritance');
   await save({ id: next.id, model: custom });
   assert.ok(api.routes.primary.post({ id: next.id }).ok);
   assert.deepEqual(api.store.get(next.id).model, custom, 'reselecting the current dispatcher preserves its custom model');
-  const viaSave = await save({ name: '代码审查工程师', handle: 'save-dispatcher' });
-  assert.deepEqual((await save({ id: viaSave.id, role: 'primary' })).model, fastSol);
+  const viaSave = await save({ name: '代码审查工程师', handle: 'save-dispatcher', model: fastChoice });
+  assert.deepEqual((await save({ id: viaSave.id, role: 'primary' })).model, fastChoice);
   assert.deepEqual(createStore(cache).get(next.id).model, custom, 'a former dispatcher retains its saved selection');
-  console.log('PASS per-role model defaults across desktop creation and appointment, dispatcher/leader tool creation and both department-template languages; explicit and legacy choices preserved');
+  console.log('PASS current model inheritance across desktop creation and appointment, dispatcher/leader tool creation and both department-template languages; explicit and legacy choices preserved');
 } finally {
   globalThis.fetch = originalFetch;
   rmSync(home, { recursive: true, force: true });

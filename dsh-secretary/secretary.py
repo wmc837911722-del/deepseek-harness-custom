@@ -1,27 +1,20 @@
 """Local Harness tools for provisioning and working with one WeChat contact per bot."""
 
 import argparse
-import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from media_preview import normalize_image
+from rust_core import harness_ports, locked_file, rust_call
 from wechat import MAX_MESSAGES, WeChatError, read_chat_with_media, resolve_contact
 
 SERVER = Path(__file__).resolve()
 COORDINATOR = os.environ.get("HARNESS_SECRETARY_COORDINATOR", "secretary-coordinator")
-MODEL = {
-    "provider": os.environ.get("HARNESS_SECRETARY_PROVIDER", "codex-cli-fast"),
-    "model": os.environ.get("HARNESS_SECRETARY_MODEL", "gpt-6.2-astra"),
-    "reasoningEffort": os.environ.get("HARNESS_SECRETARY_REASONING", "high"),
-}
 GUIDANCE_SKILL_NAME = os.environ.get("HARNESS_SECRETARY_GUIDANCE_SKILL_NAME", "contact-reply-guidance")
 SKILL_DIR = Path(os.environ.get(
     "HARNESS_SECRETARY_GUIDANCE_SKILL_DIR", str(SERVER.parent / "skills/contact-reply-guidance")
@@ -64,39 +57,37 @@ class NoRedirect(HTTPRedirectHandler):
 LOCAL_HTTP = build_opener(ProxyHandler({}), NoRedirect())
 
 
+def _policy(op, **data):
+    try:
+        return rust_call("tools.secretary." + op, {
+            "python": sys.executable, "server": str(SERVER), "coordinator": COORDINATOR, **data,
+        })
+    except UnicodeEncodeError as error:
+        raise SecretaryError("输入包含无效字符。") from error
+    except (RuntimeError, ValueError) as error:
+        raise SecretaryError(str(error)) from error
+
+
+def _identity(bot, persona=False):
+    fields = ("id", "handle", "team", "lead", "role") + (("persona",) if persona else ())
+    return {**{key: bot.get(key) for key in fields}, "apps": [
+        {**{key: item.get(key) for key in ("enabled", "serverName", "template")},
+         "config": {key: (item.get("config") or {}).get(key) for key in ("command", "args")}}
+        for item in bot.get("apps") or () if item.get("serverName") == "secretary"
+    ]}
+
+
 def secretary_arguments(bot):
-    for item in bot.get("apps") or ():
-        config = item.get("config") or {}
-        args = config.get("args")
-        if (item.get("enabled") and item.get("serverName") == "secretary"
-                and item.get("template") == "mcp-stdio" and config.get("command") == sys.executable
-                and isinstance(args, list) and args and args[0] == str(SERVER)):
-            return args[1:]
-    return None
+    return _policy("args", bot=_identity(bot))
 
 
 def bound_contact(bot):
-    args = secretary_arguments(bot)
-    if (args and len(args) == 2 and args[0] == "context" and isinstance(args[1], str)
-            and args[1] and bot.get("handle") == contact_handle(args[1])):
-        return args[1]
-    return None
+    return _policy("bound", bot=_identity(bot))
 
 
 def office_coordinator(state):
-    teams = {team["id"]: team for team in state["teams"]}
-    staff = [bot for bot in state["bots"] if bot.get("team") in teams]
-    departments = {bot["team"] for bot in staff if bound_contact(bot)}
-    departments.update(bot["team"] for bot in staff
-                       if bot.get("handle") == COORDINATOR and secretary_arguments(bot) == ["provision"])
-    if not departments:
-        names = {"联系人助理", "Contact Assistants"}
-        departments = {key for key, team in teams.items()
-                       if isinstance(team.get("name"), dict) and any(value in names for value in team["name"].values())}
-    leads = [bot for bot in staff if bot["team"] in departments and bot.get("lead") and bot.get("role") != "primary"]
-    if len(departments) != 1 or len(leads) != 1 or secretary_arguments(leads[0]) != ["provision"]:
-        raise SecretaryError("协调员的联系人绑定工具未就绪。")
-    return leads[0]
+    index = _policy("coordinator", teams=state["teams"], bots=[_identity(b) for b in state["bots"]])
+    return state["bots"][index]
 
 
 def coordinator_team(state):
@@ -119,16 +110,9 @@ def request_bots(port, path, payload=None):
 
 def live_harness():
     try:
-        listing = subprocess.run(
-            ["/usr/sbin/lsof", "-a", "-c", "DeepSeek", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fn"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=5,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
+        ports = harness_ports(os.environ.get("HARNESS_SECRETARY_EXECUTABLE"))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         raise SecretaryError("找不到正在运行的 DeepSeek Harness。") from None
-    ports = set(re.findall(r"^n127\.0\.0\.1:(\d+)$", listing, flags=re.M))
     matches = []
     for port in ports:
         try:
@@ -197,68 +181,54 @@ def bot_persona(handle, contact_name):
 
 def reply_persona_updates(state):
     """Plan scoped edits while preserving current persona text and other settings."""
-    coordinator = office_coordinator(state)
-    team = coordinator["team"]
-    changes = {}
-    for bot in state["bots"]:
-        if bot.get("team") != team:
-            continue
-        if bot.get("id") == coordinator["id"]:
-            policy = COORDINATOR_REPLY_POLICY
-        elif bot.get("role") == "bot" and not bot.get("lead") and bound_contact(bot):
-            policy = CONTACT_REPLY_POLICY
-        else:
-            continue
-        previous = bot.get("persona") or ""
-        if policy not in previous:
-            changes[bot["id"]] = previous + ("\n\n" if previous else "") + policy
-    return changes
+    return _policy("updates", teams=state["teams"], bots=[_identity(b, persona=True) for b in state["bots"]],
+                   leadPolicy=COORDINATOR_REPLY_POLICY, contactPolicy=CONTACT_REPLY_POLICY)
 
 
 def contact_handle(contact_id):
-    return "wx-" + hashlib.sha256(contact_id.encode()).hexdigest()[:24]
+    return _policy("handle", id=contact_id)
 
 
-def verify_binding(bot, team, contact_id):
-    if bot.get("team") != team or bot.get("role") != "bot" or bot.get("lead") or bound_contact(bot) != contact_id:
-        raise SecretaryError("标识已被其他 Bot 使用，未更新现有 Bot。")
-    if bot.get("model") != MODEL:
-        raise SecretaryError("该联系人 Bot 的模型配置与岗位设置不符，请在 Bots 中核对。")
-    for name, directory in ((GUIDANCE_SKILL_NAME, SKILL_DIR), ("tracememo-reader", TRACEMEMO_SKILL_DIR)):
-        enabled = [item for item in bot.get("skills", []) if item.get("name") == name and item.get("enabled")]
-        if len(enabled) != 1 or not (
-            enabled[0].get("source") == "import"
-            and enabled[0].get("linked")
-            and enabled[0].get("dir") == str(directory)
-            and (directory / "SKILL.md").is_file()
-        ):
-            raise SecretaryError(f"该联系人 Bot 缺少可用的 {name} 技能，请在 Bots 中核对。")
+def model_overrides():
+    return {"provider": os.environ.get("HARNESS_SECRETARY_PROVIDER"),
+            "model": os.environ.get("HARNESS_SECRETARY_MODEL"),
+            "effort": os.environ.get("HARNESS_SECRETARY_REASONING")}
+
+
+def new_bot_model():
+    return _policy("model", **model_overrides())
+
+
+def verify_binding(bot, team, contact_id, requested=None):
+    required = [(GUIDANCE_SKILL_NAME, SKILL_DIR), ("tracememo-reader", TRACEMEMO_SKILL_DIR)]
+    _policy("verify", bot=_identity(bot), team=team, id=contact_id, requested=requested, actual=bot.get("model"),
+            required=[{"name": name, "dir": str(path), "present": (path / "SKILL.md").is_file()}
+                      for name, path in required],
+            skills=[{key: item.get(key) for key in ("name", "enabled", "source", "linked", "dir")}
+                    for item in bot.get("skills", [])])
 
 
 def ensure_bot(name, api, lock_path=LOCK_PATH):
     contact = resolve_contact(name)
     contact_id = contact["id"]
-    handle = contact_handle(contact_id)
-    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with locked_file(lock_path, wait=True):
         state = api("state")
-        team = coordinator_team(state)
-        bot = next((row for row in state["bots"] if row["handle"] == handle), None)
-        created = bot is None
-        if created:
-            bot = api("save", {"bot": {
-                "team": team,
-                "name": f"联系人助理 · {contact['name']}"[:60],
-                "handle": handle,
-                "role": "bot",
-                "bio": "对应微信联系人的聊天分析与回复建议",
-                "persona": bot_persona(handle, contact["name"]),
-                "model": MODEL,
-                "skills": [skill(), tracememo_skill()],
-                "apps": [app("context", contact_id)],
-            }})["bot"]
-        verify_binding(bot, team, contact_id)
-    return {"name": bot["name"], "handle": f"@{handle}", "created": created}
+        plan = _policy("provisionPlan", contact=contact, teams=state["teams"],
+                       bots=[_identity(bot) for bot in state["bots"]], **model_overrides())
+        handle = plan["handle"]
+        requested = None
+        if "create" in plan:
+            payload = plan["create"]
+            requested = payload["model"].copy() if payload["model"] is not None else None
+            payload.update(persona=bot_persona(handle, contact["name"]), skills=[skill(), tracememo_skill()],
+                           apps=[app("context", contact_id)])
+            bot = api("save", {"bot": payload})["bot"]
+        else:
+            bot = state["bots"][plan["existing"]]
+        verify_binding(bot, plan["team"], contact_id, requested)
+    return {"name": bot["name"], "handle": f"@{handle}", "created": "create" in plan}
 
 
 def text_block(value):
@@ -266,29 +236,15 @@ def text_block(value):
 
 
 def chat_content(contact_id, values):
-    limit = values.get("limit", 30)
-    with_images = values.get("include_images", True)
-    ref = values.get("media_ref", values.get("photo_ref"))
-    has_ref = "media_ref" in values or "photo_ref" in values
-    kind = values.get("media_kind")
-    if (set(values) - {"limit", "include_images", "media_ref", "photo_ref", "media_kind", "transcribe_voice"}
-            or type(limit) is not int or not 1 <= limit <= MAX_MESSAGES
-            or type(with_images) is not bool
-            or ("transcribe_voice" in values and type(values["transcribe_voice"]) is not bool)
-            or ("media_kind" in values and kind not in ("video", "voice"))
-            or ("media_ref" in values and "photo_ref" in values)
-            or ("photo_ref" in values and not with_images)
-            or (has_ref and (kind or not isinstance(ref, str) or not 1 <= len(ref) <= 1024))):
-        raise SecretaryError("请指定 1 到 50 条记录。可按 video 或 voice 筛选，或用本会话的 mediaRef 单独取一条媒体。")
-    chat, images = read_chat_with_media(contact_id, limit, include_images=with_images, photo_ref=ref,
-                                        media_kind=kind, transcribe_voice=values.get("transcribe_voice"))
+    options = _policy("context", args=values)
+    chat, images = read_chat_with_media(contact_id, options.pop("limit"), **options)
     attachments = []
-    for message in chat["messages"]:
-        idx = message.pop("imageIndex", None)
-        if idx is None:
-            continue
-        block = images[idx - 1]
-        if message.get("messageType") != "video" and not message.get("videoFile"):
+    rows = [{k: row.get(k) for k in ("imageIndex", "messageType", "videoFile")} for row in chat["messages"]]
+    for i, idx, normalize in _policy("attachments", messages=rows, count=len(images)):
+        message = chat["messages"][i]
+        del message["imageIndex"]
+        block = images[idx]
+        if normalize:
             block, message["visualDescription"] = normalize_image(block)
         if block is None:
             message["visualState"] = "unavailable"
@@ -321,7 +277,7 @@ def serve(tool, run):
                 result = {"tools": [tool]}
             elif method == "tools/call" and params.get("name") == tool["name"]:
                 try:
-                    arguments = params.get("arguments") or {}
+                    arguments = params.get("arguments", {})
                     result = {"content": run(arguments)}
                 except (SecretaryError, WeChatError) as exc:
                     result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
@@ -346,9 +302,7 @@ def main():
     args = parser.parse_args()
     if args.mode == "provision" and args.contact_id is None:
         def provision(values):
-            name = values.get("name")
-            if set(values) != {"name"} or not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
-                raise SecretaryError("请提供一个微信联系人的姓名、备注或微信号。")
+            name = _policy("provisionName", args=values)
             return [text_block(ensure_bot(name, live_harness()))]
 
         serve({
@@ -374,4 +328,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # MCP stdio is UTF-8 even if Windows uses a different console code page.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     main()

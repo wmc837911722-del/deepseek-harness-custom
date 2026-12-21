@@ -1,0 +1,35 @@
+[package]
+name = "dsh-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "rust/src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "dsh-tools"
+path = "rust/src/main.rs"
+
+[features]
+default = ["bots", "codex", "im", "workbench", "tools", "installer"]
+installer = []
+bots = []
+codex = []
+im = []
+workbench = []
+tools = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
+panic = "abort"

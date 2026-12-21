@@ -1,11 +1,12 @@
+import { imHostModule } from './candidate.mjs';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { linkSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
-import { openLedger } from '../ledger.mjs';
+const { openLedger } = await import(imHostModule('ledger.mjs'));
 
 const binding = { ticketId: 'ticket-a', sessionId: 'session-a', botId: 'bot-a', toUserId: 'user-a', boundAt: 1_000 };
 const report = { ticketId: 'ticket-a', messageId: 'report-a', reportedAt: 2_000 };
@@ -99,7 +100,7 @@ test('concurrent SQLite connections claim one report once', { timeout: 5_000 }, 
   ledger.bindTicket(binding);
   ledger.recordDone(report);
 
-  const moduleUrl = new URL('../ledger.mjs', import.meta.url).href;
+  const moduleUrl = imHostModule('ledger.mjs');
   const barrier = new SharedArrayBuffer(4);
   const signal = new Int32Array(barrier);
   let ready = 0;
@@ -141,10 +142,10 @@ test('the database and its parent restrict permissions and exclude report conten
   t.after(() => ledger.close());
   ledger.bindTicket(binding);
   ledger.recordDone({ ...report, text: 'never persist this fixture' });
-  assert.equal(statSync(directory).mode & 0o777, 0o700);
+  if (process.platform !== 'win32') assert.equal(statSync(directory).mode & 0o777, 0o700);
   const [file] = readdirSync(directory);
   const path = join(directory, file);
-  assert.equal(statSync(path).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600);
   const db = new DatabaseSync(path, { readOnly: true });
   t.after(() => db.close());
   assert.deepEqual(Object.values(db.prepare('SELECT * FROM deliveries').get()).includes('never persist this fixture'), false);
@@ -188,4 +189,15 @@ test('receipt claims across restart cannot reorder or duplicate a combined resul
   const final = restarted.claim(report.messageId, ['ticket-a', 'ticket-b']);
   assert.equal(restarted.markSent(report.messageId, final.claimToken), true);
   assert.equal(restarted.claim(report.messageId, ['ticket-a', 'ticket-b']), null);
+});
+
+
+test('ledger refuses an alias of an unrelated file before opening SQLite', t => {
+  const { directory, open } = fixture(t);
+  mkdirSync(directory, { mode: 0o700 });
+  const other = join(directory, 'other');
+  writeFileSync(other, 'fixture', {mode: 0o600});
+  linkSync(other, join(directory, 'deliveries.sqlite3'));
+  assert.throws(open, /Invalid ticket reply ledger file/);
+  assert.equal(statSync(other).size, 7);
 });

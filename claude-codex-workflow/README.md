@@ -18,7 +18,12 @@ The bounded repair state machine is recorded in
 
 ## Install into a repository
 
-From this template directory, replace `/path/to/repo` with the target repository:
+Build the native helper from the repository root with `python3 scripts/build_rust.py tools`.
+Use Python 3 and the Rust toolchain on the target platform for this step. The build
+places `dsh-tools` next to the scripts. Copy the complete workflow directory, including
+this executable. The installed copy runs without Cargo or the source checkout.
+
+From this template directory, replace `/path/to/repo` with the target repository.
 
 ```bash
 repo=/path/to/repo

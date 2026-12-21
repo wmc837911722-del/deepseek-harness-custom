@@ -1,17 +1,17 @@
 import { createHash } from 'node:crypto'
 
-const limit = 64
+import { codex, policy } from './core.mjs'
+const limit = policy.timingHistoryLimit
 const fingerprint = value => createHash('sha256').update(value).digest('hex').slice(0, 16)
 
 // These are CLI event timestamps. The CLI does not expose service-side queue/compute boundaries.
 export function turnTimer(start, now = () => performance.now()) {
-  let firstEventMs, firstModelItemMs, events = 0, reconnects = 0
-  let announcedMs = 0, coveredMs = 0, windowStart, windowEnd
-  let retries429 = 0, retries503 = 0
-  function closeWindow(at) {
-    if (windowStart === undefined) return
-    coveredMs += Math.max(0, Math.min(at, windowEnd) - windowStart)
-    windowStart = undefined
+  let state, events=0, reconnects=0
+  const batch=[]
+  const label = s => typeof s !== 'string' ? '' : s.length<=64 ? s : s.slice(0,64).toWellFormed()
+  function flush(op, fields) {
+    state = codex('timer',{op,start,state,batch,...fields})
+    batch.length=0
   }
   return {
     get events() { return events },
@@ -19,39 +19,19 @@ export function turnTimer(start, now = () => performance.now()) {
     reconnect() { reconnects++ },
     event(type, itemType) {
       events++
-      const at = now()
-      firstEventMs ??= Math.round(at - start)
-      if (type.startsWith('item.') || type.startsWith('item/')) {
-        if (itemType === 'agent_message' || itemType === 'agentMessage' || itemType === 'reasoning' ||
-            type.startsWith('item/agentMessage/') || type.startsWith('item/reasoning/')) {
-          firstModelItemMs ??= Math.round(at - start)
-        }
-        closeWindow(at)
-      }
-      if (type === 'turn.completed' || type === 'turn.failed' || type === 'turn/completed') closeWindow(at)
+      const at=now()
+      if (state?.track === false) return
+      // Replays of an adjacent label cannot change an earlier first-event
+      // timestamp. A retry always flushes first and starts a new window.
+      const prev=batch.at(-1)
+      if (prev && prev[1]===type && prev[2]===itemType) return
+      batch.push([at,label(type),label(itemType)])
+      if (batch.length >= 64) flush('batch')
     },
-    retry({ status, waitMs }) {
-      const at = now()
-      closeWindow(at)
-      windowStart = at
-      windowEnd = at + waitMs
-      announcedMs += waitMs
-      if (status === 429) retries429++
-      else if (status === 503) retries503++
-    },
+    retry({ status, waitMs }) { flush('retry',{at:now(),status,waitMs}) },
     finish(outcome, events, reconnects, usage) {
-      const at = now()
-      closeWindow(at)
-      const valid = value => Number.isSafeInteger(value) && value >= 0
-      const hasUsage = valid(usage?.input_tokens) && valid(usage?.output_tokens)
-      const cached = usage?.cached_input_tokens
-      return {
-        ...(hasUsage ? { totalInputTokens: usage.input_tokens, outputTokens: usage.output_tokens } : {}),
-        ...(hasUsage && valid(cached) && cached <= usage.input_tokens ? { cachedInputTokens: cached } : {}),
-        outcome, elapsedMs: Math.round(at - start), firstEventMs, firstModelItemMs,
-        events, reconnectNotices: reconnects, observed429Retries: retries429, observed503Retries: retries503,
-        announcedRetryMs: announcedMs, observedRetryWindowMs: Math.round(coveredMs),
-      }
+      const row = codex('timer', { op: 'finish', start, state, batch, at: now(), outcome, events, reconnects, usage })
+      return { firstEventMs: undefined, firstModelItemMs: undefined, ...row }
     },
   }
 }

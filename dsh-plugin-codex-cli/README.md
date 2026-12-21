@@ -4,12 +4,14 @@
 
 ## 安装与使用
 
+使用源码目录时，先在仓库根目录执行 `rustup target add wasm32-unknown-unknown` 和 `python3 scripts/build_rust.py codex`。安装已构建的压缩包可跳过这一步。
+
 1. 在终端运行 `codex login status` 确认登录。机器上尚未登录时运行 `codex login`。
 2. 打开 DeepSeek Harness 的「插件 → 添加插件」，输入本插件目录的绝对路径，点击「安装」，再点「立即启用」。请保留该目录以便本地安装持续生效。
 3. 在输入框下方点模型名，选「Codex CLI」下的型号。点模型旁的小闪电可直接开启或关闭快速模式，点亮表示已开启。档位浮层里的闪电也能切换同一状态，当前模型和推理档位继续沿用。再次点输入框下方的模型名可打开档位滑块。左右拖动或点击滑轨选档，松开时保存。键盘可用方向键微调、Home / End 选两端。浮层中的模型名打开原有模型列表，右上角回转箭头恢复该模型的默认档位。
 4. 可以用一个临时目录验证工具调用。在里面放一个只含随机文字的 `probe.txt`，然后让 Harness「使用 read 读取 probe.txt，只回复文件中的文字」。检查会话是否同时显示工具调用和正确的文字。
 
-快速模式的可用性来自 Codex CLI 模型目录。当前模型或档位无法切换时，小闪电呈禁用状态。插件 0.4.6 在 Harness `0.3.0-rc.4` 中跟随原生模型菜单，允许可继续的子会话通过小闪电、`/fast` 和 `/reasoning` 切换模式或档位。只读子会话仍不可切换。
+快速模式的可用性来自 Codex CLI 模型目录。当前模型或档位无法切换时，小闪电呈禁用状态。插件 0.5.0 在 Harness `0.3.0-rc.4` 中跟随原生模型菜单，允许可继续的子会话通过小闪电、`/fast` 和 `/reasoning` 切换模式或档位。只读子会话仍不可切换。
 
 输入 `/` 打开 Harness 指令菜单。`/goal`、`/compact`、`/archive` 和 `/reasoning` 根据当前会话的模型和能力调用对应行为。Codex 会话还可用 `/fast`、`/status` 和 `/usage`。模型列表只展示一组 Codex 型号，小闪电和 `/fast` 控制快速模式。
 
@@ -50,10 +52,16 @@ Bot 的工具目录较大时，每步优先发送常用工具、会话中已调�
 
 排查慢请求时，桌面配置通过 Harness 本地存储保留最近 64 次 CLI 采样的诊断，默认文件为 `~/.dsh/storages/codex_timing_<配置目录摘要>.json`。每次采样独立记录，`transport` 标示 `app-server` 或 `exec`，`argumentCorrection` 和 `continuation` 分别标示工具参数纠错和续答。字段 `elapsedMs` 是该次采样用时，`firstModelItemMs` 是 CLI 首次报告模型输出项目的时间，`observedRetryWindowMs` 是落在 CLI 明确通知的重试窗口内的观测时长。服务端排队和计算各占多久，CLI 未单独提供。诊断只保存计时、计数、调用类别与会话摘要，不保存对话或附件内容。
 
-- 插件支持 macOS 和 Linux。0.4.6 声明兼容 Harness `0.2.2-rc.5` 和 `0.3.0-rc.4`。macOS 默认优先使用 ChatGPT 桌面应用内置的 CLI，其次在 PATH 中查找。
+- 插件提供 macOS、Windows x64 / ARM64 和 Linux 适配，声明兼容 Harness `0.2.2-rc.5` 和 `0.3.0-rc.4`。macOS 依次检查应用目录中的 ChatGPT、Codex 内置 CLI 和 PATH。
 - 回复在每个模型步骤完成后显示。支持文本、多轮对话、工具和推理档位。支持视觉的型号可以接收用户上传的图片和读图工具返回的图片。
 - CLI 无法保证 Harness 指定的 `maxTokens` 和 `temperature`，插件会在发出请求前提示不支持。显式要求输出上限的自动标题请求也受此限制。
 - 每步在独立临时目录运行；CLI 自带工具关闭，宿主附件服务提供本步需要的图片副本，通过 CLI 的原生图片参数提交。临时图片、指令和回复文件在该步结束时一起清理。用户指令及工具审批仍由 Harness 管理。
 - 滑块按 CLI 返回的顺序排列该型号可用的档位。插件会把选定档位的原始 ID 交给 `codex exec`。Ultra 使用 Codex 自身的推理强度映射，工具调用与子任务委派仍由 Harness 管理。
 
-从项目目录运行 `node --test` 可做离线检查。
+## Windows 安装与验证
+
+Windows 版优先查找用户目录下已安装的 `codex.exe` 和系统或用户安装的 npm 包 `@openai/codex`。使用其他安装位置时，将 `executable` 配置为本机绝对路径下的 `.exe` 文件。插件通过随包分发的 Windows Job Object 桥管理整个进程树，不运行项目内的同名脚本、`.cmd` 或 PowerShell 启动器。插件不会安装 CLI 或代替用户登录。
+
+原生会话依赖受保护的个人目录和系统 Windows PowerShell 的权限检查。使用文件登录凭据时，请将 Harness 与 Codex 的用户目录放在同一个 NTFS 卷。Windows 通过受权限保护的硬链接共享本地登录，避免要求开发者模式。最后一个会话服务正常关闭时，插件只解除自己创建且仍指向同一文件的链接。登录文件被替换或退出登录后，旧链接会被拒绝。此时先关闭 Harness，检查用户登录源及当前配置下 `plugin-data/codex-cli/native-home/auth.json`，确认登录一致再连接。请勿将这些目录放到共享目录或分发包。
+
+源码开发时需要 Rust、WebAssembly 目标及 Go 工具链。先在仓库根目录运行 `python3 -B scripts/build_rust.py codex` 和 `node dsh-plugin-agent-workbench/windows/build.mjs`。macOS 在本插件目录运行 `node --test test/*.test.mjs`。Windows 可运行 `node --test test/windows.test.mjs` 覆盖原生桥、EOF 及取消回收。

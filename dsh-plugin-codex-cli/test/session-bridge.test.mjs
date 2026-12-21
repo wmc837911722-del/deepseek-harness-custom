@@ -331,3 +331,22 @@ test('a model change during alias lookup prevents stale goal creation', async ()
   assert.equal(m.started.length, 0)
   await m.bridge.close()
 })
+
+test('cancelling a queued caller returns before its predecessor without letting a third write overtake', {timeout:3000}, async () => {
+  const {bridge} = fixture()
+  const entered=Promise.withResolvers(), release=Promise.withResolvers(), controller=new AbortController()
+  const request={sessionId:'ticket-queue',selection:normal,messages:[user('one')]}
+  const order=[]
+  const running=bridge.withTurn(request,async()=>{ entered.resolve(); await release.promise; order.push('first') })
+  await entered.promise
+  const waiting=bridge.withTurn({...request,signal:controller.signal},async()=>order.push('cancelled'))
+  const third=bridge.withTurn(request,async()=>order.push('last'))
+  controller.abort()
+  try {
+    await assert.rejects(waiting,{name:'AbortError'})
+    assert.deepEqual(order,[])
+  } finally { release.resolve() }
+  await Promise.all([running,third])
+  await bridge.close()
+  assert.deepEqual(order,['first','last'])
+})

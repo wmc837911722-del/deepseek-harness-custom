@@ -1,12 +1,13 @@
+import { imPackage } from './candidate.mjs';
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, rename, symlink } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 
-const root = process.env.DSH_IM_PACKAGE || join(homedir(),'.dsh/profiles/desktop/node_modules/@xmanrui/dsh-im')
+const root = imPackage
 const { createHarnessSessionExecutors } = await import(pathToFileURL(join(root,'plugin-src/host/harness-session-coordinator.mjs')))
 const { appendInboundFilesToPrompt } = await import(pathToFileURL(join(root,'src/channels/shared/inbound-file.mjs')))
 

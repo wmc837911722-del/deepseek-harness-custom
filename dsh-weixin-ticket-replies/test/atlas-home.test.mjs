@@ -1,11 +1,12 @@
+import { imPackage } from './candidate.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-const pkg = process.env.DSH_IM_PACKAGE || join(homedir(), '.dsh/profiles/desktop/node_modules/@xmanrui/dsh-im');
+const pkg = imPackage;
 const moduleUrl = path => pathToFileURL(join(pkg, 'src/channels', path));
 const { resolveWeixinAtlasHome } = await import(moduleUrl('weixin/atlas-home.mjs'));
 const { WeixinStateStore } = await import(moduleUrl('weixin/state-store.mjs'));

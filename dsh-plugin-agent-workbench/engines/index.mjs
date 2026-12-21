@@ -1,22 +1,19 @@
+import { runtimePolicy, limits } from './runtime.mjs'
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
-import { validModel } from './model.mjs'
+import { rustCall } from '../rust-core.mjs'
 import { openPipe } from './pipe.mjs'
 import { codex } from './codex.mjs'
 import { claude } from './claude.mjs'
 import { acp } from './acp.mjs'
 
 const adapters = { codex, claude, dsh: acp, gemini: acp, opencode: acp, codebuddy: acp, workbuddy: acp }
-const validId = id => typeof id === 'string' && /^[a-zA-Z0-9_][\w.:-]{0,255}$/.test(id)
-
-
 // The host supplies the command, environment, directory and saved native id.
 // All session identifiers shown to the renderer are opaque, never argv fragments.
 export function createChat(options) {
   const { agent, cwd, command, emit } = options
   if (!Object.hasOwn(adapters, agent) || !isAbsolute(command) || !isAbsolute(cwd)) throw new Error('助手或工作目录不正确')
-  if (options.model && !validModel(options.model)) throw new Error('请使用有效模型 ID')
-  if (options.resumeId && !validId(options.resumeId)) throw new Error('无法识别会话编号')
+  rustCall('workbench.protocol.validate', { agent, model: options.model, resumeId: options.resumeId })
   let sessionId = options.resumeId || null
   let connection, active, disposed = false
   const approvals = new Map()
@@ -75,42 +72,35 @@ export function createChat(options) {
       const id = ++seq
       pending = { id, method, callback }
       if (!longRunning) {
-        pending.timer = setTimeout(() => close(new Error('等待助手响应超时：' + method)), 60000)
+        pending.timer = setTimeout(() => close(new Error('等待助手响应超时：' + method)), limits.requestMs)
         pending.timer.unref()
       }
       if (agent === 'claude') write({ type: 'control_request', request_id: String(id), request: { subtype: method, ...params } })
       else write({ jsonrpc: '2.0', id, method, params })
     }
     function receive(frame) {
-      if (!active) {
-        // A live ACP session may announce a changed model between turns.
-        if (conn.adapter.models && frame.id === undefined && frame.method === 'session/update' &&
-            frame.params?.update?.sessionUpdate === 'config_option_update') conn.adapter.receive(frame)
-        return
-      }
-      if (agent === 'claude' && frame.type === 'control_response') {
+      const route=runtimePolicy('reply',{agent,active:!!active,cancelled:active?.cancelled,
+        models:!!conn.adapter.models, pending:pending?.id, method:frame.method,id:frame.id,
+        kind:frame.type,requestId:frame.response?.request_id,update:frame.params?.update?.sessionUpdate})
+      if (route==='ignore') return
+      if (route==='event') return conn.adapter.receive(frame)
+      if (route==='close') return close()
+      if (route==='control') {
         const r = frame.response
-        if (!pending || String(pending.id) !== r?.request_id) return
         frame = { id: pending.id, result: r.response, error: r.subtype === 'success' ? undefined : { message: r.error || '初始化失败' } }
       }
-      if (pending && frame.id === pending.id && !frame.method) {
-        const job = pending
-        pending = null
-        clearTimeout(job.timer)
-        if (frame.error) throw new Error(job.method + '：' + (frame.error.message || '请求失败'))
-        if (!Object.hasOwn(frame, 'result')) throw new Error('助手响应缺少结果：' + job.method)
-        if (active.cancelled) return close()
-        job.callback(frame.result)
-        return
-      }
-      conn.adapter.receive(frame)
+      const job = pending
+      pending = null
+      clearTimeout(job.timer)
+      if (frame.error) throw new Error(job.method + '：' + (frame.error.message || '请求失败'))
+      if (!Object.hasOwn(frame, 'result')) throw new Error('助手响应缺少结果：' + job.method)
+      job.callback(frame.result)
     }
     const io = {
       write, request,
       get session() { return sessionId },
       sessionReady(id) {
-        if (!validId(id) || (sessionId && sessionId !== id)) throw new Error('助手返回了不匹配的会话，已中止')
-        if (!sessionId) {
+        if (rustCall('workbench.protocol.session', { id, session: sessionId })) {
           sessionId = id
           emit({ type: 'session', id })
         }
@@ -120,20 +110,18 @@ export function createChat(options) {
       },
       ask(key, text, reply) {
         if (active.cancelled) return reply(false, true)
-        if (!(typeof key === 'string' && key) && !Number.isSafeInteger(key)) throw new Error('无效审批编号')
-        if (text.length > 10000 || /[\u202a-\u202e\u2066-\u2069]/u.test(text)) {
-          io.report('status', '审批内容过长或包含方向控制符，已拒绝。请在原生终端核对。')
+        const denied = rustCall('workbench.protocol.approval', { key, text, keys: [...approvals.values()].map(item => item.key) })
+        if (denied) {
+          io.report('status', denied)
           return reply(false, false)
         }
-        if (approvals.size >= 32) throw new Error('等待授权的请求过多')
-        for (const item of approvals.values()) if (item.key === key) throw new Error('重复的审批请求')
         const id = randomUUID()
         const timer = setTimeout(() => {
           if (connection !== conn || !approvals.has(id)) return
           removeApproval(id)
           io.report('status', '审批等待超过 10 分钟，已拒绝本次操作')
           try { reply(false, false) } catch (error) { close(error) }
-        }, 600000)
+        }, limits.approvalMs)
         timer.unref()
         approvals.set(id, { key, reply, timer })
         emit({ type: 'approval', id, text })
@@ -142,7 +130,7 @@ export function createChat(options) {
         for (const [id, item] of approvals) if (item.key === key) removeApproval(id)
       },
       done(error) {
-        if (active?.cancelled || error || pending || approvals.size) close(error)
+        if (runtimePolicy('done',{cancelled:active?.cancelled,failed:!!error,pending:!!pending,approvals:approvals.size})) close(error)
         else finish()
       },
     }
@@ -155,9 +143,7 @@ export function createChat(options) {
   }
 
   function send(text) {
-    if (disposed) throw new Error('会话已关闭')
-    if (active) throw new Error('请等待当前回复完成')
-    if (typeof text !== 'string' || !text.trim()) throw new Error('请输入消息')
+    const drain=runtimePolicy('send',{disposed,active:!!active,text,connected:!!connection,draining:drains.size})
     const turn = active = { cancelled: false }
     function launch() {
       if (active !== turn) return
@@ -167,14 +153,14 @@ export function createChat(options) {
         else start().adapter.init(text)
       } catch (error) { connection ? connection.close(error) : finish(error) }
     }
-    if (!connection && drains.size) Promise.allSettled([...drains]).then(launch)
+    if (drain) Promise.allSettled([...drains]).then(launch)
     else launch()
   }
   function respond(id, allow) {
     const item = approvals.get(id)
-    if (!item || !active || active.cancelled) throw new Error('审批已失效')
+    const approved=runtimePolicy('respond',{known:!!item,active:!!active,cancelled:active?.cancelled,allow})
     removeApproval(id, false)
-    try { item.reply(allow === true, false) }
+    try { item.reply(approved, false) }
     catch (error) { connection?.close(error); throw error }
     return true
   }
@@ -189,7 +175,7 @@ export function createChat(options) {
         item.reply(false, true)
       }
       if (!conn.adapter.cancel()) return conn.close()
-      active.timer = setTimeout(() => conn.close(), 1800)
+      active.timer = setTimeout(() => conn.close(), limits.cancelMs)
       active.timer.unref()
     } catch { conn.close() }
   }

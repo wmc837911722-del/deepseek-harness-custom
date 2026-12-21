@@ -297,3 +297,18 @@ test('per-sample timing keeps discovered input cost when expansion fails without
     ['expanded', 'failed', undefined, undefined, undefined],
   ])
 })
+
+test('directory descriptor thresholds match JSON UTF-16 size and never reuse changed definitions', async () => {
+  const {botToolDirectory}=await import('../tool-directory.mjs')
+  const tools=catalog()
+  tools[0].description='测🌞'
+  tools.at(-1).description='🎉'.repeat(241)
+  const first=botToolDirectory(tools,messages,bot.botSkillNames)
+  assert.deepEqual(first.directory.at(-1).description,'🎉'.repeat(240)+'…')
+  tools.at(-1).name='new_tool'
+  tools.at(-1).parameters={type:'number'}
+  const changed=botToolDirectory(tools,[{role:'user',content:[{type:'text',text:'new_tool'}]}],bot.botSkillNames)
+  assert.ok(!changed.deferred.has('new_tool'))
+  assert.ok(!changed.deferred.has('alpha_operation_47'))
+  assert.deepEqual(changed.full.at(-1),tools.at(-1))
+})

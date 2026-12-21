@@ -1,0 +1,23 @@
+--- a/lib/files.mjs
++++ b/lib/files.mjs
+@@ -8,6 +8,7 @@
+  */
+ import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+ import { homedir } from 'node:os';
++import { rustCall } from './rust-core.mjs';
+ import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+ 
+ /** File references one message carries at most. */
+@@ -189,3 +190,12 @@
+   const one = refs.length === 1;
+   return `[${one ? 'File referenced' : `${refs.length} files referenced`}: ${list}. The person points you to ${one ? 'this file' : 'these files'} on this computer: read ${one ? 'it' : 'them'} at ${one ? 'this full path' : 'these full paths'} (your working folder may be another one). A task or message you send a teammate from here carries ${one ? 'the reference' : 'the references'} by itself.]`;
+ }
++
++/** Native user-file references stay opaque. Only the receiving Harness resolves the saved file. */
++export function attachmentRefs(list) {
++  if (!Array.isArray(list) || !list.length) return [];
++  const rows = list.map(ref => ({
++    attachmentId: ref?.attachmentId, name: ref?.name, bytes: ref?.bytes,
++  }));
++  return rustCall('bots.delivery.attachments', rows);
++}

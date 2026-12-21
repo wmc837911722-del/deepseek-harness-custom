@@ -1,21 +1,10 @@
 import { lstat, realpath } from 'node:fs/promises'
 import { win32 } from 'node:path'
 
-const reserved = /^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|com[0-9]|lpt[0-9]) *(\.|$)/i
-const invalid = /[<>:"/\\|?*\p{Cc}\p{Cf}\uFFFD]|[. ]$|~\d+(\.|$)/u
+import { rustCall } from '../rust-core.mjs'
 
-// Reject special names before asking Win32 to resolve them. In particular,
-// "file:stream" addresses a different stream, and a short name can disguise
-// a protected path. NFKC also catches superscript digits in device names.
-export function isWindowsComponent(name) {
-  const key = name.normalize('NFKC')
-  return key.length > 0 && !invalid.test(key) && !reserved.test(key)
-}
-
-export function isWindowsProject(path) {
-  if (typeof path !== 'string' || !/^[A-Za-z]:[\\/]/.test(path)) return false
-  return path.slice(3).replace(/[\\/]$/, '').split(/[\\/]/).every(isWindowsComponent)
-}
+export const isWindowsComponent = name => rustCall('workbench.project.component', name ?? null)
+export const isWindowsProject = path => rustCall('workbench.project.windows', path ?? null)
 
 // Let NTFS resolve the requested spelling first. Only the last component
 // may differ by case. A junction or short alias must not redirect a lookup.

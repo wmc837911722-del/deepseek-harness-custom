@@ -1,3 +1,4 @@
+import { runtimePolicy, limits } from './runtime.mjs'
 import {randomUUID} from 'node:crypto'
 import {join,isAbsolute} from 'node:path'
 import {lstatSync,mkdirSync,readFileSync,renameSync,writeFileSync,rmdirSync,unlinkSync} from 'node:fs'
@@ -5,16 +6,12 @@ import {primaryModels} from './model-primary.mjs'
 import {probePrimary} from './account-primary.mjs'
 import {probeAcp} from './account-acp.mjs'
 
-const providers=new Set(['codex','claude','gemini','opencode','codebuddy','workbuddy'])
-const roots=new Map([['codex','CODEX_HOME'],['claude','CLAUDE_CONFIG_DIR']])
-const system={id:'system',name:'系统默认'}
-const keyPattern=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
-const validName=name=>typeof name==='string' && name.length>0 && name.length<=28 &&
-  /^[\p{L}\p{N} _().-]+$/u.test(name) && name===name.trim() && name!==system.name
-const fingerprint=entry=>JSON.stringify([entry.command,entry.args,!!entry.chat,entry.env?.[roots.get(entry.id)]])
+import {rustCall} from '../rust-core.mjs'
+const policy=(op,args)=>rustCall('workbench.accounts.'+op,args)
+const rootFor=agent=>policy('root',agent)
+const fingerprint=entry=>JSON.stringify([entry.command,entry.args,!!entry.chat,entry.env?.[rootFor(entry.id)]])
 const invalid=()=>{throw new Error('账户配置无效，请检查本机账户目录。')}
 const failure=()=>({state:'error',detail:'未能核实登录状态，请稍后重新检测。'})
-const validId=(key)=>typeof key==='string' && keyPattern.test(key)
 
 function privateDir(path){
   try{
@@ -28,17 +25,7 @@ function load(file){
     const st=lstatSync(file)
     if(!st.isFile()||st.size>32768)invalid()
     const data=JSON.parse(readFileSync(file,'utf8'))
-    if(data.version!==1||!Array.isArray(data.profiles)||data.profiles.length>16||
-        !data.active||typeof data.active!=='object')invalid()
-    const seen=new Set()
-    for(const p of data.profiles){
-      if(!roots.has(p.agent)||!validName(p.name)||!validId(p.id)||seen.has(p.id))invalid()
-      seen.add(p.id)
-    }
-    for(const [agent,id] of Object.entries(data.active)){
-      if(!roots.has(agent)||!(id==='system'||data.profiles.some(p=>p.agent===agent&&p.id===id)))invalid()
-    }
-    return data
+    return policy('validate',data)
   }catch(e){
     if(e.code==='ENOENT')return {version:1,profiles:[],active:{}}
     invalid()
@@ -49,33 +36,10 @@ function load(file){
 // or a user-supplied account name on the command line.
 export function loginInstruction(entry,windows=process.platform==='win32'){
   const {id,command,args=[],env}=entry
-  const hint={
-    codex:'在终端运行命令，按 Codex 指引完成登录，再刷新此页。',
-    claude:'在终端运行命令，按 Claude Code 指引登录，再刷新此页。',
-    gemini:'在终端启动 Gemini CLI，输入 /auth 完成登录。',
-    opencode:'按 OpenCode 提示选择服务商并授权。',
-    codebuddy:'在终端启动 CodeBuddy，输入 /login 完成登录。',
-    workbuddy:'请在 WorkBuddy 桌面端完成登录。'
-  }[id]
-  if(id==='workbuddy')return {hint,command:'',shell:''}
-  const flags={codex:['login'],claude:['auth','login'],opencode:['auth','login']}[id]||[]
-  const variable=roots.get(id)
+  const variable=rootFor(id)
   const home=variable&&env[variable]
   if(home&&!isAbsolute(home))invalid()
-  const quote=str=>{
-    if(typeof str!=='string'||/[\x00-\x1f\x7f\u2018\u2019\u2028\u2029]/.test(str))invalid()
-    return "'"+str.replaceAll("'",windows?"''":"'\\''")+"'"
-  }
-  const cmd=[command,...args,...flags].map(quote).join(' ')
-  let line=cmd
-  if(windows){
-    line='& '+cmd
-    if(variable){
-      const v='$env:'+variable
-      line='& { $saved = '+v+'; try { '+v+' = '+(home?quote(home):'$null')+'; '+line+' } finally { '+v+' = $saved } }'
-    }
-  }else if(variable)line='env '+(home?variable+'='+quote(home):'-u '+variable)+' '+cmd
-  return {command:line,hint,shell:windows?'PowerShell':'终端'}
+  return policy('login',{id,command,args,home,windows})
 }
 
 export class Accounts{
@@ -88,29 +52,20 @@ export class Accounts{
     this.draining=new Map()
     this.catalogs=new Map()
     this.readModels=readModels
-    this.query=probe||((entry,opts)=>roots.has(entry.id)?probePrimary(entry,opts):probeAcp(entry,opts))
+    this.query=probe||((entry,opts)=>rootFor(entry.id)?probePrimary(entry,opts):probeAcp(entry,opts))
   }
-  active(agent){return roots.has(agent)?this.data.active[agent]??'system':'system'}
-  profiles(agent){
-    return [system,...this.data.profiles.filter(p=>p.agent===agent).map(({id,name})=>({id,name}))]
-  }
+  active(agent){return policy('active',{data:this.data,agent})}
+  profiles(agent){return policy('profiles',{data:this.data,agent})}
   list(entries){
-    return {providers:entries.filter(e=>providers.has(e.id)).map(e=>({
-      id:e.id,name:e.name,installed:!!e.command,available:!!(e.chat&&e.command),
-      multiple:roots.has(e.id),active:this.active(e.id),profiles:this.profiles(e.id)
-    }))}
+    return policy('list',{data:this.data,entries:entries.map(({id,name,command,chat})=>({id,name,installed:!!command,chat}))})
   }
-  profile(agent,id){
-    const row=this.profiles(agent).find(p=>p.id===id)
-    if(!row)invalid()
-    return row
-  }
+  profile(agent,id){return policy('profile',{data:this.data,agent,id})}
   bind(entry,id){
     if(id==='system')return entry
     this.profile(entry.id,id)
     const path=join(this.dir,'account-'+id)
     privateDir(path)
-    return {...entry,env:{...entry.env,[roots.get(entry.id)]:path}}
+    return {...entry,env:{...entry.env,[rootFor(entry.id)]:path}}
   }
   persist(data){
     const tmp=this.file+'.'+randomUUID()
@@ -126,15 +81,12 @@ export class Accounts{
     this.data=data
   }
   add(agent,name){
-    if(!roots.has(agent))invalid()
-    if(!validName(name))throw new Error('名称限 1 至 28 个字，请使用文字、数字、空格或常用连接符。')
-    if(this.profiles(agent).length>=9)throw new Error('每个助手最多添加 8 个独立账户。')
-    if(this.profiles(agent).some(p=>p.name===name))throw new Error('这个名称已存在。')
     const id=randomUUID(),path=join(this.dir,'account-'+id)
+    const data=policy('add',{data:this.data,id,agent,name})
     try{mkdirSync(path,{mode:0o700})}catch{invalid()}
     try{
       privateDir(path)
-      this.persist({...this.data,profiles:[...this.data.profiles,{id,agent,name}]})
+      this.persist(data)
     }catch(e){
       // Only an empty directory made by this operation can be removed.
       try{rmdirSync(path)}catch{}
@@ -158,25 +110,26 @@ export class Accounts{
   }
   async models(original,profile,workspace){
     const agent=original.id
-    if(!roots.has(agent)||this.active(agent)!==profile)invalid()
+    const check=(phase,fields)=>runtimePolicy('models',{agent,profile,phase,active:this.active(agent),closed:this.closed,...fields})
+    check('admit')
     const entry=this.bind(original,profile)
     const result=await this.probe(entry,profile)
-    if(this.closed||this.active(agent)!==profile||result.state!=='connected')invalid()
+
     const key=agent+'/'+profile
     const signature=JSON.stringify([fingerprint(entry),workspace])
     const previous=this.catalogs.get(key)
-    if(previous?.signature===signature)return previous.task
+    if(check('probe',{state:result.state,signature,previous:previous?.signature}))return previous.task
     previous?.controller.abort()
     const controller=new AbortController()
     const {signal}=controller
     const record={controller,signature}
     this.catalogs.set(key,record)
-    const timer=setTimeout(()=>controller.abort(),10000)
+    const timer=setTimeout(()=>controller.abort(),limits.modelsMs)
     record.task=this.serialize(key,()=>{
-      if(signal.aborted||this.active(agent)!==profile)return null
+      if(!check('run',{aborted:signal.aborted}))return null
       return this.readModels(entry,{cwd:this.dir,workspace,signal})
     }).then(value=>{
-      if(!value||signal.aborted||this.active(agent)!==profile)throw new Error('暂时无法读取 CLI 模型')
+      check('accept',{result:!!value,aborted:signal.aborted})
       return value
     }).finally(()=>{
       clearTimeout(timer)
@@ -189,26 +142,23 @@ export class Accounts{
     const key=agent+'/'+profile
     const signature=fingerprint(entry)
     const cached=this.cache.get(key)
-    if(!force && cached && Date.now()-cached.result.checkedAt<60000 &&
-        cached.signature===signature && (!usage||cached.usage))return cached.result
-    if(force)this.cache.delete(key)
     const previous=this.pending.get(key)
-    if(previous){
-      if(!force && previous.signature===signature && (!usage||previous.usage))return previous.task
-      previous.controller.abort()
-    }
+    const reuse=policy('reuse',{signature,force,usage,now:Date.now(),cached,
+      previous:previous&&{signature:previous.signature,usage:previous.usage}})
+    if(reuse==='cached')return cached.result
+    if(reuse==='previous')return previous.task
+    if(force)this.cache.delete(key)
+    previous?.controller.abort()
     const controller=new AbortController()
     const {signal}=controller
     const record={controller,usage,signature}
     const run=async()=>{
       if(signal.aborted)return failure()
-      if(!entry.command||!entry.chat){
-        const unsupported=agent==='workbuddy' || !!entry.command
-        return {state:unsupported?'unsupported':'missing',detail:entry.reason||'未发现可用的 CLI。'}
-      }
+      const unavailable=policy('unavailable',{agent,installed:!!entry.command,chat:entry.chat,reason:entry.reason})
+      if(unavailable)return unavailable
       return this.query(entry,{cwd:this.dir,signal,usage})
     }
-    const timer=setTimeout(()=>controller.abort(),12000)
+    const timer=setTimeout(()=>controller.abort(),limits.probeMs)
     const cancelled=new Promise(resolve=>signal.addEventListener('abort',()=>resolve(failure()),{once:true}))
     this.pending.set(key,record)
     const drain=this.serialize(key,run)
@@ -228,7 +178,7 @@ export class Accounts{
     if(method==='accountList')return this.list(entries)
     const {agent,profile}=p
     const original=entries.find(e=>e.id===agent)
-    if(!providers.has(agent)||!original)invalid()
+    if(!original)invalid()
     if(method==='accountAdd')return this.add(agent,p.name)
     this.profile(agent,profile)
     const entry=this.bind(original,profile)
@@ -237,13 +187,10 @@ export class Accounts{
       return loginInstruction(entry)
     }
     if(method==='accountProbe')return this.probe(entry,profile,{force:p.force===true,usage:p.usage===true})
-    if(method==='accountSelect'&&roots.has(agent)){
-      if(profile!=='system'){
-        const checked=this.cache.get(agent+'/'+profile)
-        if(this.pending.has(agent+'/'+profile)||checked?.result.state!=='connected'||!entry.chat||!entry.command||checked.signature!==fingerprint(entry)||
-            Date.now()-checked.result.checkedAt>120000)throw new Error('请先登录并刷新，确认账户已连接。')
-      }
-      this.persist({...this.data,active:{...this.data.active,[agent]:profile}})
+    if(method==='accountSelect'){
+      const key=agent+'/'+profile
+      this.persist(policy('select',{data:this.data,agent,profile,pending:this.pending.has(key),
+        checked:this.cache.get(key),available:!!(entry.command&&entry.chat),signature:fingerprint(entry),now:Date.now()}))
       return true
     }
     invalid()
@@ -259,7 +206,7 @@ export class Accounts{
       let timeout
       try{
         await Promise.race([Promise.allSettled([...this.draining.values()]),
-          new Promise(resolve=>{timeout=setTimeout(resolve,3500)})])
+          new Promise(resolve=>{timeout=setTimeout(resolve,limits.accountDrainMs)})])
       }finally{clearTimeout(timeout)}
     }
   }

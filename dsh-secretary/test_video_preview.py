@@ -61,6 +61,7 @@ AUDIO = zlib.decompress(base64.b64decode(
 ))
 
 
+@unittest.skipUnless(sys.platform == "darwin", "AVFoundation fixture requires macOS")
 class VideoPreviewTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

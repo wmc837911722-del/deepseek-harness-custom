@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-agent-workbench",
-  "version": "1.9.2",
+  "version": "1.10.0",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness multi-agent desktop workspace",
@@ -26,7 +26,9 @@
     "windows/bridge/go.mod",
     "windows/bridge/go.sum",
     "dist/*.txt",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "rust-core.mjs",
+    "dsh_core.wasm"
   ],
   "engines": {
     "dsh": "0.2.2-rc.5 || 0.3.0-rc.4"
@@ -52,7 +54,8 @@
     "build": "node build.mjs",
     "test": "node --test test/*.mjs",
     "build:windows": "node windows/build.mjs",
-    "prepack": "node build.mjs && node windows/build.mjs"
+    "prepack": "python3 -B ../scripts/build_rust.py workbench && node build.mjs && node windows/build.mjs",
+    "pretest": "python3 -B ../scripts/build_rust.py workbench"
   },
   "devDependencies": {
     "@xterm/addon-fit": "0.10.0",

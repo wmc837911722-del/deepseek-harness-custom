@@ -1,6 +1,6 @@
+import { imPackage, imTicketApprovals } from './candidate.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -38,7 +38,7 @@ function nestedTicket(id, parent) {
 }
 
 test('approval provenance traces the whole worker chain to the exact original WeChat task', async () => {
-  const { ticketApprovalSource } = await import('../ticket-approvals.mjs');
+  const { ticketApprovalSource } = await import(imTicketApprovals);
   const child = nestedTicket('child-task', rootTicket);
   const grandchild = nestedTicket('grandchild-task', child);
   const expected = { ticketId, sessionId, boundAt, scope };
@@ -49,7 +49,7 @@ test('approval provenance traces the whole worker chain to the exact original We
 });
 
 test('approval provenance rejects broken lineage, closed tasks, and foreign root scopes', async () => {
-  const { ticketApprovalSource } = await import('../ticket-approvals.mjs');
+  const { ticketApprovalSource } = await import(imTicketApprovals);
   const child = nestedTicket('child-task', rootTicket);
   const source = (rootChanges = {}, childChanges = {}) =>
     ticketApprovalSource([{ ...rootTicket, ...rootChanges }, { ...child, ...childChanges }], child.sessionId);
@@ -67,7 +67,7 @@ test('approval provenance rejects broken lineage, closed tasks, and foreign root
 });
 
 async function fixture() {
-  const { createTicketApprovals } = await import('../ticket-approvals.mjs');
+  const { createTicketApprovals } = await import(imTicketApprovals);
   const lifetime = new AbortController();
   const approval = new AbortController();
   const messages = [], outcomes = [];
@@ -222,7 +222,7 @@ test('a task that closes during the owner check cannot be approved', { timeout: 
 });
 
 test('approval summaries identify the operation without forwarding file contents or typed text', async () => {
-  const { ticketApprovalText } = await import('../ticket-approvals.mjs');
+  const { ticketApprovalText } = await import(imTicketApprovals);
   const textFor = (name, args) => ticketApprovalText({ callId: 'id', toolName: name }, { callId: 'id', name, arguments: args });
   const write = textFor('write', { file_path: '/tmp/fixture.txt', content: 'sensitive file content' });
   assert.match(write, /\/tmp\/fixture\.txt/u);
@@ -296,7 +296,7 @@ test('a forged source scope or mismatched requester session never receives an ap
 const approvalCommand = '批准 #A0123456789abcdef';
 
 async function bridgeReply({ command = approvalCommand, messageItems, actor = sender, type = 1, conversationFields } = {}) {
-  const pkg = process.env.DSH_IM_PACKAGE || join(homedir(), '.dsh/profiles/desktop/node_modules/@xmanrui/dsh-im');
+  const pkg = imPackage;
   const { WeixinHarnessBridge } = await import(pathToFileURL(join(pkg, 'src/channels/weixin/weixin-bridge.mjs')));
   const replies = [], calls = [], prompts = [], seen = new Set();
   const bridge = new WeixinHarnessBridge({

@@ -17,4 +17,12 @@ validation failure, retry/idempotency, duplicate, concurrency, and async cases. 
 acceptable asynchronous assertions. If the task is data-changing and no integrity command or
 three-way evidence exists, fail the gate.
 
+For a pass, provide a nonempty summary and one commands entry per executed check. Copy each
+name and command exactly from the manifest and cite specific evidence from its log. A data-changing
+pass requires the configured integrity check, its log, and the three-way evidence above.
+If the contract declares `Data-changing operation: yes`, mark data_integrity.applicable true.
+For an applicable pass, provide separate data_integrity.evidence strings prefixed with
+`public:`, `database:`, and `events:`. Include the observed results for each, citing their
+matching correlation keys and counts.
+
 Return only JSON matching the supplied schema.

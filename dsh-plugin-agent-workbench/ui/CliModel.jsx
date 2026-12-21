@@ -1,5 +1,11 @@
 import React, { useMemo, useSyncExternalStore } from 'react'
-import { validModel, validEffort } from '../engines/model.mjs'
+import fields from './model-fields.json'
+
+// Browser form constraints use the same schema as the Rust host.
+const modelField = new RegExp(fields.model)
+const effortField = new RegExp(fields.effort)
+const validModel = id => typeof id === 'string' && modelField.test(id)
+const validEffort = id => typeof id === 'string' && effortField.test(id)
 
 const deepSeek = id => id==='deepseek-account'||id==='deepseek-official'
 const denied = message => ({ok:false,error:{code:'model',message}})

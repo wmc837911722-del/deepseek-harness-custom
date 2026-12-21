@@ -38,6 +38,7 @@ def record(id, kind):
 
 
 class MediaTests(unittest.TestCase):
+    @patch("wechat._VIDEO_SUPPORTED", True)
     def test_damaged_account_lookup_leaves_other_media_and_text_available(self):
         self.query = [item("3", "video"), item("2", "image"), item("1", "text")]
         self.chat = [dict(record("3", "image"), type="视频"), record("2", "image")]
@@ -56,6 +57,26 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(len(blocks), 1)
         self.assertEqual(video["visualState"], "video_account_unverified")
         self.assertNotIn("imageIndex", video)
+
+    def test_unsupported_history_video_uses_no_cache_or_account_probe_and_keeps_all_images(self):
+        self.query = [item("6", "video"), dict(item("5", "file"), attachment={"name":"fixture.mp4"}),
+                      item("4", "image"), item("3", "image"), item("2", "image"),
+                      dict(item("1", "text"), text="fixture text")]
+        self.chat = [record(i,"image") for i in ("2","3","4")]
+        with (patch("wechat._VIDEO_SUPPORTED", False), patch("wechat._account_for_video") as account,
+              patch("wechat.read_video_source") as source, patch("wechat.video_preview") as decode):
+            rows, blocks, fetch = self.run_read()
+        account.assert_not_called()
+        source.assert_not_called()
+        decode.assert_not_called()
+        self.assertEqual(rows[0]["text"], "fixture text")
+        self.assertEqual(len(blocks), 3)
+        self.assertEqual(fetch.call_count, 3)
+        for row in rows[-2:]:
+            self.assertEqual(row["timestamp"], NOW * 1000)
+            self.assertEqual(row["visualState"], "video_source_platform_unsupported")
+            self.assertIn("未读取", row["visualDescription"])
+            self.assertNotIn("imageIndex", row)
 
     def test_filter_does_not_hide_native_video_behind_a_more_recent_document(self):
         pdf = dict(item("2", "file"), attachment={"name": "fixture.pdf"})

@@ -1,59 +1,70 @@
-import { weixinAnswerText } from './reply-text.mjs';
+import { rustCall } from './rust-core.mjs';
 
-const present = value => typeof value === 'string' && value.trim().length > 0;
-const time = value => Number.isSafeInteger(value) && value > 0;
-const escape = value => value.replace(/%/g, '%25').replace(/:/g, '%3A');
-
-export function matchingSummary(row, evidence) {
-  const pending = row?.weixinSummaryPending;
-  return pending && Number.isSafeInteger(pending.start) && pending.start >= 0 && pending.sessionId === evidence?.sessionId &&
-    pending.fullText === evidence.fullText && Array.isArray(pending.reports) && Array.isArray(evidence.reports) &&
-    pending.reports.length === evidence.reports.length && pending.reports.every((r,i) =>
-      r?.ticketId === evidence.reports[i]?.ticketId && r?.index === evidence.reports[i]?.index && r?.at === evidence.reports[i]?.at);
+// Bots truncates previews by UTF-16 code units. Preserve an unmatched final
+// high surrogate exactly across the UTF-8 bridge, without accepting a real
+// replacement character in its place. Never trust this internal tag on input.
+function encodePreview(row) {
+  if (!row || typeof row !== 'object') return row;
+  const { __imHighSurrogate, ...clean } = row;
+  if (typeof row.text !== 'string' || row.text.isWellFormed()) return clean;
+  const last = row.text.charCodeAt(row.text.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff && row.text.slice(0, -1).isWellFormed()) {
+    clean.text = row.text.slice(0, -1);
+    clean.__imHighSurrogate = last;
+  } else clean.text = null;
+  return clean;
 }
 
-export function visibleSummary(row) {
-  const evidence = row?.weixinSummary;
-  return matchingSummary(row, evidence) && row?.kind === 'reply' && row.to === 'user' && row.from === row.chat && present(row.from) &&
-    !row.via && !row.topic && !row.patch && !row.hidden && !row.notSent && !row.error && !row.movedTo &&
-    !row.ticket && present(row.id) && time(row.at) && present(row.text) && row.text.trim() !== 'NO_REPLY' &&
-    present(evidence?.sessionId) && row.thread === 'panel:' + escape(evidence.sessionId) &&
-    Array.isArray(evidence.reports) && evidence.reports.length > 0 &&
-    evidence.reports.every(r => present(r?.ticketId) && Number.isSafeInteger(r.index) && r.index >= 0 && time(r.at));
-}
-
-/** A public manager reply can combine reports from several tickets. Every
- * report must resolve back to the same set of attested Weixin submissions. */
-export function summaryReports(messages, tickets, bindings, ledger) {
-  const tasks = new Map(tickets.map(t => [t.id, t]));
-  const routes = new Map(bindings.map(b => [b.ticketId, b]));
-  const candidates = [];
-  for (const message of messages.filter(visibleSummary)) {
-    const { sessionId, reports, fullText } = message.weixinSummary;
-    const sorted = [...reports].sort((a,b) => a.ticketId.localeCompare(b.ticketId) || a.index - b.index);
-    const binding = routes.get(sorted[0].ticketId);
-    if (!binding || binding.sessionId !== sessionId) continue;
-    const rpcIds = new Set(ledger.dispatchRpcs(binding.ticketId));
-    if (!rpcIds.size || ![...rpcIds].every(present)) continue;
-    const sameRequest = sorted.every(({ticketId, index, at}) => {
-      const task = tasks.get(ticketId), route = routes.get(ticketId);
-      if (!task || !route || at < route.boundAt || at > message.at) return false;
-      const report = task.reports?.[index];
-      const rpcs = ledger.dispatchRpcs(ticketId);
-      return task.relay === true && !task.parentId && task.requester?.kind === 'session' && !task.requester.ticketId &&
-        task.requester.sessionId === sessionId && task.requester.botId === message.from && !task.origin?.via &&
-        task.origin?.threadKey === message.thread && (!task.showIn || task.showIn === message.thread) &&
-        task.createdAt === route.boundAt && route.sessionId === sessionId &&
-        route.botId === binding.botId && route.toUserId === binding.toUserId &&
-        rpcs.length === rpcIds.size && rpcs.every(id => rpcIds.has(id)) && report?.at === at &&
-        ['done','blocked','question'].includes(report.status);
-    });
-    if (!sameRequest) continue;
-    if (fullText !== undefined && (!present(fullText) || fullText.length <= 8000 || fullText.slice(0,8000) !== message.text)) continue;
-    const text = weixinAnswerText(fullText ?? message.text);
-    if (!text) continue;
-    const reportKey = 'summary:' + JSON.stringify(sorted.map(r => [r.ticketId, r.index, r.at]));
-    candidates.push({ binding, message: { ...message, ticket: binding.ticketId }, reportKey, text });
+function decodePreview(row) {
+  if (row.__imHighSurrogate !== undefined) {
+    row.text += String.fromCharCode(row.__imHighSurrogate);
+    delete row.__imHighSurrogate;
   }
-  return candidates;
+  return row;
+}
+
+export function logMessages(raw, ids) {
+  // Keep ordinary JSONL in Rust, including visibility and patch checks.
+  if (/\\u[dD][89a-fA-F]|__imHighSurrogate/u.test(raw)) {
+    raw = raw.split('\n').map(line => {
+      try { return JSON.stringify(encodePreview(JSON.parse(line))); }
+      catch { return line; }
+    }).join('\n');
+  }
+  return rustCall('im.messages', { raw, ids }).map(decodePreview);
+}
+
+export const matchingSummary = (row, evidence) => rustCall('im.matchingSummary', { row: encodePreview(row), evidence });
+export const visibleSummary = row => rustCall('im.visibleSummary', encodePreview(row));
+
+// Collect committed facts synchronously. Preserve ICU collation from the
+// original ledger so an existing key stays stable across the upgrade.
+export function candidates(messages, tickets, bindings, ledger, mode = 'all', current = true) {
+  const ids = [...new Set(tickets.map(t => t?.id).filter(id => typeof id === 'string'))];
+  const input = { messages: messages.map(encodePreview), tickets, bindings, mode, current };
+  if (mode !== 'summary') {
+    input.assignees = Object.fromEntries(ids.map(id => [id, ledger.dispatchAssignee(id)]));
+    input.deliveries = Object.fromEntries(messages.filter(m => typeof m?.id === 'string')
+      .map(m => [m.id, ledger.getDelivery(m.id)]));
+  }
+  if (mode !== 'worker' && messages.some(m => m?.weixinSummary)) {
+    input.rpcs = Object.fromEntries(ids.map(id => [id, ledger.dispatchRpcs(id)]));
+    input.order = Object.fromEntries(ids.sort((a,b) => a.localeCompare(b)).map((id, i) => [id, i]));
+  }
+  const result = rustCall('im.candidates', input);
+  for (const row of result) decodePreview(row.message);
+  return result;
+}
+
+export const summaryReports = (messages, tickets, bindings, ledger) =>
+  candidates(messages, tickets, bindings, ledger, 'summary', false);
+
+// Only the host knows how to preserve an unmatched UTF-16 code unit. The
+// actual evidence comparison and the decision to send remain in Rust.
+export function sameCandidate(expected, current) {
+  const snapshot = ({ message, reportKey, text, binding, evidence, summaryTickets }) => ({
+    message: encodePreview({ id: message.id, at: message.at, ticket: message.ticket, text: message.text }),
+    reportKey, text, binding, evidence, summaryTickets,
+  });
+  return rustCall('im.fresh', { expected: snapshot(expected), current: current && snapshot(current) });
 }

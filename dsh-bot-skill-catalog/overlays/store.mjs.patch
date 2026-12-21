@@ -1,0 +1,321 @@
+--- a/lib/store.mjs
++++ b/lib/store.mjs
+@@ -8,7 +8,8 @@
+  * @module @kadaliao/dsh-bots/lib/store
+  */
+ 
+-import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
++import { randomUUID } from 'node:crypto';
++import { appendFileSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, renameSync } from 'node:fs';
+ import { join } from 'node:path';
+ 
+ /** Messages kept in the log; past this the file is compacted to the newest. */
+@@ -190,6 +191,12 @@
+ /** Whether an update moves a bot to another team, or out of one (0.16). */
+ const movedTeam = (input, prev) => Boolean(prev && input && 'team' in input && String(input.team ?? '') !== String(prev.team ?? ''));
+ 
++function normalizeModel(model) {
++  return model && typeof model === 'object' && str(model.provider) && str(model.model)
++    ? { provider: str(model.provider, 200), model: str(model.model, 200), ...(/^[a-z0-9_-]{1,32}$/.test(str(model.reasoningEffort)) ? { reasoningEffort: model.reasoningEffort } : {}) }
++    : null;
++}
++
+ /**
+  * One bot, normalized: every field present, unknown ones dropped. `prev` is the
+  * stored bot an update applies to.
+@@ -205,10 +212,7 @@
+   // `tools` leaves the list out (a panel that only edits `deny`) keeps the stored one.
+   const allowIn = Array.isArray(b.tools?.routerAllow) ? b.tools.routerAllow : input?.tools && typeof input.tools === 'object' && !('routerAllow' in input.tools) ? prev?.tools?.routerAllow : undefined;
+   const routerAllow = Array.isArray(allowIn) ? [...new Set(allowIn.map(String).filter(Boolean))].slice(0, 200) : [];
+-  const model =
+-    b.model && typeof b.model === 'object' && str(b.model.provider) && str(b.model.model)
+-      ? { provider: str(b.model.provider, 200), model: str(b.model.model, 200), ...(/^[a-z0-9_-]{1,32}$/.test(str(b.model.reasoningEffort)) ? { reasoningEffort: b.model.reasoningEffort } : {}) }
+-      : null;
++  const model = normalizeModel(b.model);
+   return {
+     id: prev?.id ?? (str(b.id, 40) || newId('bot', now)),
+     name,
+@@ -237,15 +241,70 @@
+ /**
+  * The store under `dir`.
+  * @param {string} dir
+- */
+-export function createStore(dir) {
++ * @param {{defaultsForNewBot?: (input: object) => object[], personaForNewBot?: (input: object) => string | undefined,
++ *   sessionsForModelReset?: (bot: object) => string[], defaultAutoApprove?: boolean}} [options]
++ * Creation defaults apply only on first save. An explicitly supplied approval setting wins.
++ */
++export function createStore(dir, { defaultsForNewBot, personaForNewBot, sessionsForModelReset, defaultAutoApprove } = {}) {
+   const file = join(dir, 'bots.json');
+   const log = join(dir, 'messages.jsonl');
++  const collaborationDir = join(dir, 'collaborations');
++  const roomId = (id) => typeof id === 'string' && /^cr-[a-f0-9-]{36}$/.test(id);
++  const messageId = (id) => typeof id === 'string' && /^cm-[a-f0-9-]{36}$/.test(id);
++
++  const readRoomFile = (file) => {
++    try {
++      return JSON.parse(readFileSync(file, 'utf8'));
++    } catch (error) {
++      if (error?.code === 'ENOENT') return null;
++      throw error;
++    }
++  };
++  const roomEntries = (folder) => {
++    try {
++      return readdirSync(folder, { withFileTypes: true });
++    } catch (error) {
++      if (error?.code === 'ENOENT') return [];
++      throw error;
++    }
++  };
++  function collaborationRecord(id, message) {
++    if (!roomId(id) || (message !== undefined && !messageId(message))) return null;
++    return readRoomFile(message === undefined ? join(collaborationDir, id, 'room.json') : join(collaborationDir, id, 'messages', message + '.json'));
++  }
++  function saveCollaboration(row) {
++    const id = row.kind === 'collaboration-room' ? row.id : row.roomId;
++    const message = row.kind === 'collaboration-message';
++    if (!roomId(id) || (message && !messageId(row.id))) throw new Error('invalid collaboration record');
++    const folder = join(collaborationDir, id, ...(message ? ['messages'] : []));
++    const file = join(folder, message ? row.id + '.json' : 'room.json');
++    const tmp = join(folder, `.pending-${randomUUID()}`);
++    mkdirSync(folder, { recursive: true, mode: 0o700 });
++    try {
++      writeFileSync(tmp, JSON.stringify(row), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
++      linkSync(tmp, file);
++      return row;
++    } catch (error) {
++      if (error?.code === 'EEXIST') return readRoomFile(file);
++      throw error;
++    } finally {
++      rmSync(tmp, { force: true });
++    }
++  }
+   let state = { version: 0, bots: [] };
+   let seen = -1;
+   let messages = null;
+   let logSeen = -1;
+   const listeners = new Set();
++  const replyListeners = new Set();
++  function replySaved(row) {
++    if (row.kind !== 'reply' || row.to !== 'user') return;
++    const ticketId = row.ticket || row.weixinSummary?.reports?.[0]?.ticketId;
++    if (!ticketId) return;
++    for (const fn of replyListeners) {
++      try { fn(ticketId); } catch { /* Delivery notifications cannot break a timeline write. */ }
++    }
++  }
+ 
+   const mtime = (p) => {
+     try {
+@@ -260,12 +319,34 @@
+     seen = now;
+     try {
+       const parsed = JSON.parse(readFileSync(file, 'utf8'));
+-      if (parsed && Array.isArray(parsed.bots)) state = { version: Number(parsed.version) || 0, bots: parsed.bots.map((b, i) => normalizeBot(b, b, i)).map((b, i) => ({ ...b, updatedAt: parsed.bots[i].updatedAt ?? b.updatedAt })) };
++      if (parsed && Array.isArray(parsed.bots)) state = {
++        version: Number(parsed.version) || 0,
++        ...(parsed.modelResets && typeof parsed.modelResets === 'object' ? { modelResets: parsed.modelResets } : {}),
++        bots: parsed.bots.map((b, i) => normalizeBot(b, b, i)).map((b, i) => ({ ...b, updatedAt: parsed.bots[i].updatedAt ?? b.updatedAt })),
++      };
+     } catch {
+       // First run.
+     }
+   }
+-  function write() {
++  // Keep the reset intent in the same atomic write as the roster. It is internal
++  // state, never supplied by a profile edit or copied to another Bot.
++  function trackReset(prev, next) {
++    if (prev?.model && !next?.model && sessionsForModelReset) {
++      const ids = sessionsForModelReset(prev);
++      if (ids.length) state.modelResets = { ...state.modelResets, [prev.id]: ids };
++    }
++  }
++  function pendingModelResets(id) {
++    reload();
++    const ids = state.modelResets?.[id];
++    return Array.isArray(ids) ? ids.slice() : [];
++  }
++  function write(notify = true) {
++    if (state.modelResets) {
++      const keep = state.bots.filter(b => !b.model && state.modelResets[b.id]?.length);
++      if (keep.length) state.modelResets = Object.fromEntries(keep.map(b => [b.id, state.modelResets[b.id]]));
++      else delete state.modelResets;
++    }
+     mkdirSync(dir, { recursive: true });
+     state.version += 1;
+     const tmp = `${file}.tmp`;
+@@ -273,6 +354,7 @@
+     writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+     renameSync(tmp, file);
+     seen = mtime(file);
++    if (!notify) return;
+     for (const fn of listeners) {
+       try {
+         fn();
+@@ -317,6 +399,23 @@
+ 
+   return {
+     dir,
++    pendingModelResets,
++    finishModelReset(id, sessionId) {
++      const ids = pendingModelResets(id);
++      if (!ids.includes(sessionId)) return;
++      const before = state;
++      state = { ...state, modelResets: { ...state.modelResets, [id]: ids.filter(s => s !== sessionId) } };
++      try {
++        write(false); // Avoid recursively reapplying live agents during reconciliation.
++      } catch (error) {
++        state = before;
++        throw error;
++      }
++    },
++    onReplySaved(fn) {
++      replyListeners.add(fn);
++      return () => replyListeners.delete(fn);
++    },
+     onChange(fn) {
+       listeners.add(fn);
+       return () => listeners.delete(fn);
+@@ -350,11 +449,19 @@
+       return state.bots.find((b) => b.role === 'primary');
+     },
+     /** Create or update; returns the stored bot. Throws a readable error on a bad value. */
+-    save(input, { createdBy } = {}) {
++    save(input, { createdBy, allowApprovalDefault = true } = {}) {
+       reload();
+       const prev = input?.id ? state.bots.find((b) => b.id === input.id) : undefined;
+       if (input?.id && !prev) throw new Error(`no bot with id ${input.id}`);
+-      const bot = normalizeBot({ ...input, ...(prev ? {} : { createdBy: createdBy ?? input?.createdBy }) }, prev, state.bots.length);
++      const draft = prev ? input : {
++        ...(defaultAutoApprove === true && allowApprovalDefault === true ? { autoApprove: true } : {}),
++        ...input, createdBy: createdBy ?? input?.createdBy,
++      };
++      // Role changes never supply a model. New bots without a selection inherit Harness settings.
++      if (state.bots.length === 0) draft.role = 'primary';
++      if (!prev && state.bots.length > 0 && personaForNewBot) draft.persona = personaForNewBot(draft);
++      if (!prev && state.bots.length > 0 && defaultsForNewBot) draft.skills = defaultsForNewBot(draft);
++      const bot = normalizeBot(draft, prev, state.bots.length);
+       if (bot.handle === '') bot.handle = slugify(bot.name);
+       if (!HANDLE_RE.test(bot.handle)) throw new Error(`handle "${bot.handle}" must be lowercase letters, digits and dashes`);
+       if (!prev && state.bots.some((b) => b.handle === bot.handle)) {
+@@ -371,6 +478,7 @@
+         if (names.has(app.serverName)) throw new Error(`two apps share the server name "${app.serverName}"`);
+         names.add(app.serverName);
+       }
++      trackReset(prev, bot);
+       if (bot.role === 'primary') for (const b of state.bots) if (b.id !== bot.id && b.role === 'primary') b.role = 'bot';
+       // One lead per team.
+       if (bot.lead) for (const b of state.bots) if (b.id !== bot.id && b.team === bot.team && b.lead) delete b.lead;
+@@ -380,21 +488,48 @@
+       write();
+       return bot;
+     },
++    /** Save prevalidated model choices together, without changing roles or reapplying defaults. */
++    saveModels(entries) {
++      reload();
++      const byId = new Map(entries.map(({ id, model }) => [id, model]));
++      const before = state;
++      const updated = [];
++      const at = Date.now();
++      const bots = state.bots.map((bot) => {
++        if (!byId.has(bot.id)) return bot;
++        const model = normalizeModel(byId.get(bot.id));
++        if (!model) throw new Error('invalid model choice');
++        const next = { ...bot, model, updatedAt: at };
++        updated.push(next);
++        return next;
++      });
++      if (updated.length !== entries.length) throw new Error('the model targets have changed');
++      state = { ...state, bots };
++      try {
++        write();
++      } catch (error) {
++        state = before;
++        throw error;
++      }
++      return updated;
++    },
+     /** Set fields without normalizing the rest (session ids, avatar urls). */
+     patch(id, fields) {
+       reload();
+       const bot = state.bots.find((b) => b.id === id);
+       if (!bot) return undefined;
++      if ('model' in fields) trackReset(bot, fields);
+       Object.assign(bot, fields, { updatedAt: Date.now() });
+       write();
+       return bot;
+     },
+     setPrimary(id) {
+       reload();
+-      if (!state.bots.some((b) => b.id === id)) return false;
++      const bot = state.bots.find((b) => b.id === id);
++      if (!bot) return false;
+       for (const b of state.bots) b.role = b.id === id ? 'primary' : 'bot';
+       // The dispatcher leads no team: it hands out the work of all of them.
+-      delete state.bots.find((b) => b.id === id).lead;
++      delete bot.lead;
+       write();
+       return true;
+     },
+@@ -408,7 +543,7 @@
+       return gone;
+     },
+     /** Append one message to the timeline. */
+-    log(message) {
++    log(message, { requireSaved = false } = {}) {
+       const m = {
+         id: newId('msg'),
+         at: Date.now(),
+@@ -427,7 +562,13 @@
+           appendFileSync(log, JSON.stringify(m) + '\n', 'utf8');
+         }
+         logSeen = mtime(log);
+-      } catch {
++        replySaved(m);
++      } catch (error) {
++        if (requireSaved) {
++          // Forget the tentative in-memory row; a replay checks what was actually saved.
++          messages = null;
++          throw error;
++        }
+         // The timeline is a convenience.
+       }
+       return m;
+@@ -436,7 +577,7 @@
+      * Change fields of a logged message (`movedTo` when it was filed under another topic, …):
+      * an appended line, merged when the log is read. Returns the message as it is now, or null.
+      */
+-    patchMessage(id, fields = {}) {
++    patchMessage(id, fields = {}, { requireSaved = false } = {}) {
+       const all = readLog();
+       const m = all.find((x) => x.id === id);
+       if (!m) return null;
+@@ -446,10 +587,26 @@
+         mkdirSync(dir, { recursive: true });
+         appendFileSync(log, JSON.stringify({ id, patch: true, ...rest }) + '\n', 'utf8');
+         logSeen = mtime(log);
+-      } catch {
++        replySaved(m);
++      } catch (error) {
++        if (requireSaved) {
++          messages = null;
++          throw error;
++        }
+         // The timeline is a convenience.
+       }
+       return { ...m };
++    },
++    /** Private room records are independent of the ordinary timeline's rolling retention. */
++    collaborationRecord,
++    saveCollaboration,
++    collaborationRows(id) {
++      if (id === undefined) return roomEntries(collaborationDir).filter((entry) => entry.isDirectory() && roomId(entry.name))
++        .map((entry) => collaborationRecord(entry.name)).filter(Boolean).sort((a, b) => a.at - b.at);
++      if (!roomId(id)) return [];
++      const folder = join(collaborationDir, id, 'messages');
++      return roomEntries(folder).filter((entry) => entry.isFile() && entry.name.endsWith('.json') && messageId(entry.name.slice(0, -5)))
++        .map((entry) => readRoomFile(join(folder, entry.name))).filter(Boolean).sort((a, b) => a.at - b.at);
+     },
+     /** One logged message by id, or undefined. */
+     message(id) {

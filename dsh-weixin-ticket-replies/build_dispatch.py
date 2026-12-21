@@ -8,6 +8,8 @@ import subprocess
 import tarfile
 import tempfile
 
+from build_from_upstream import stage_engine
+
 
 TICKETS_1_SHA256 = "efbe7b215f87721e7b60c87113a9d94c54a9b13460d258116e085d0aa101ed4e"
 TICKETS_2_SHA256 = "3e6dc9d8015720ae1453ec94a7d55d6c3e3a40b1496beb718fd5a825626ea15b"
@@ -49,6 +51,7 @@ def build(baseline, dependencies, output):
             elif base_digest == TICKETS_4_SHA256:
                 patch = source / "weixin-dispatch-answer.patch"
                 version = "5.11.0+local.weixintickets.5"
+                stage_engine(pkg)
                 ticket_source = pkg / "plugin-src/host/weixin-ticket-replies"
                 for filename in ("capture.mjs", "delivery.mjs", "install.mjs", "ledger.mjs", "summary.mjs"):
                     shutil.copyfile(source / filename, ticket_source / filename)
@@ -62,6 +65,7 @@ def build(baseline, dependencies, output):
             else:
                 patch = None
                 version = "5.11.0+local.weixintickets.7"
+                stage_engine(pkg)
                 shutil.copyfile(source / "atlas-home.mjs", pkg / "src/channels/weixin/atlas-home.mjs")
         if patch is not None:
             subprocess.run(["patch", "--batch", "-F", "0", "-p1", "-i", str(patch)], cwd=pkg, check=True)

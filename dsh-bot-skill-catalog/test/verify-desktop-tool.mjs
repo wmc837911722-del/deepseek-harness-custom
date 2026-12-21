@@ -68,6 +68,7 @@ function fixture({ allow = true, request = form, nativeAsks = true, changed = fa
 test('other Bots cannot run the desktop executor, and malformed arguments cannot launch it', async () => {
   const { tool, calls, exec } = fixture();
   await assert.rejects(tool.execute({ app, action: 'observe' }, {...exec, agent: {}}), /桌面操作负责人/);
+  await assert.rejects(tool.execute({ app: 'com.tencent.XinWeChat', action: 'observe' }, exec), /微信/);
   await assert.rejects(tool.execute({ app: '../Calculator', action: 'observe' }, exec), /bundle ID/);
   await assert.rejects(tool.execute({ app, action: 'click', x: 4 }, exec), /x 和 y/);
   assert.deepEqual(calls, []);

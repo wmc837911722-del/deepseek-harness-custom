@@ -1,10 +1,11 @@
+import { imHostModule } from './candidate.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createDelivery, readBotReports } from '../delivery.mjs';
-import { openLedger } from '../ledger.mjs';
+const { createDelivery, readBotReports } = await import(imHostModule('delivery.mjs'));
+const { openLedger } = await import(imHostModule('ledger.mjs'));
 
 const binding = { ticketId: 'root-a', sessionId: 'main:%', botId: 'weixin-a', toUserId: 'owner-a', boundAt: 1_000 };
 const ticket = {
@@ -384,4 +385,112 @@ test('two departments assigned from the same RPC retain their own receipts', asy
   assert.match(calls[0][2], /办公室主任/);
   assert.match(calls[1][2], /研发经理/);
   assert.equal(calls[2][2], message.text);
+});
+
+for (const change of ['answered', 'hidden', 'withdrawn', 'edited']) {
+  test('a report ' + change + ' during the owner lookup is not claimed', async t => {
+    let row = { ...message }, task = { ...ticket };
+    const waiting = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let owners = 0;
+    if (change === 'answered') {
+      row.status = 'question';
+      task = { ...task, ended: undefined, reports: [{ ...ticket.reports[0], status: 'question' }] };
+    }
+    const { ledger, delivery, calls } = setup(t, {
+      readMessages: () => row ? [row] : [], readTickets: () => [task],
+      async currentOwner() {
+        if (++owners === 2) { waiting.resolve(); await release.promise; }
+        return binding.toUserId;
+      },
+    });
+    ledger.bindTicket(dispatched);
+    const run = delivery.reconcile();
+    await waiting.promise;
+    if (change === 'answered') task = { ...task, lastHumanAt: row.at + 1 };
+    if (change === 'hidden') row = { ...row, hidden: true };
+    if (change === 'withdrawn') row = null;
+    if (change === 'edited') {
+      row = { ...row, text: 'replacement' };
+      task = { ...task, reports: [{ ...ticket.reports[0], text: row.text }] };
+    }
+    release.resolve();
+    await run;
+    assert.equal(calls.length, 1);
+    assert.equal(ledger.getDelivery(message.id).state, 'pending');
+  });
+}
+
+test('a manager summary is rechecked against every source after a delayed owner lookup', async t => {
+  let tasks = [ticket, { ...ticket, id: 'root-b' }].map(task => ({ ...task, relay: true }));
+  const evidence = { sessionId: binding.sessionId, reports: tasks.map(task =>
+    ({ ticketId: task.id, index: 0, at: task.reports[0].at })) };
+  const summary = { ...message, ticket: undefined, from: message.chat, text: 'manager summary',
+    weixinSummary: evidence, weixinSummaryPending: { ...evidence, start: 8 } };
+  const waiting = Promise.withResolvers(), release = Promise.withResolvers();
+  let owners = 0;
+  const { ledger, delivery, calls } = setup(t, {
+    readMessages: () => [summary], readTickets: ids => tasks.filter(t => ids.has(t.id)),
+    async currentOwner() {
+      if (++owners === 3) { waiting.resolve(); await release.promise; }
+      return binding.toUserId;
+    },
+  });
+  for (const task of tasks) ledger.bindTicket({ ...dispatched, ticketId: task.id });
+  const run = delivery.reconcile();
+  await waiting.promise;
+  tasks = [tasks[0], { ...tasks[1], reports: [{ ...ticket.reports[0], text: 'changed source' }] }];
+  release.resolve();
+  await run;
+  assert.equal(calls.length, 2);
+  assert.equal(ledger.getDelivery(summary.id).state, 'pending');
+});
+
+for (const status of ['question', 'blocked']) {
+  for (const change of ['owner reply', 'new report', 'stage change']) {
+    test('a summarized ' + status + ' stays ineligible after ' + change + ' on later reconciliations', async t => {
+      const report = { status, text: 'need input', at: 2000 };
+      let task = { ...ticket, relay: true, ended: undefined, reports: [report] };
+      const evidence = { sessionId: binding.sessionId, reports: [{ ticketId: ticket.id, index: 0, at: report.at }] };
+      const summary = { ...message, ticket: undefined, from: message.chat, text: 'manager summary',
+        weixinSummary: evidence, weixinSummaryPending: { ...evidence, start: 8 } };
+      let owners = 0;
+      const { ledger, delivery, calls } = setup(t, {
+        readMessages: () => [summary], readTickets: () => [task],
+        async currentOwner() {
+          if (++owners === 2) {
+            if (change === 'owner reply') task = { ...task, lastHumanAt: 2100 };
+            if (change === 'new report') task = { ...task, reports: [report, { ...report, at: 2100 }] };
+            if (change === 'stage change') task = { ...task, deliveryStage: 'working' };
+          }
+          return binding.toUserId;
+        },
+      });
+      ledger.bindTicket(dispatched);
+      await delivery.reconcile();
+      assert.equal(ledger.getDelivery(summary.id).state, 'pending');
+      await delivery.reconcile();
+      assert.equal(calls.length, 1); // Only the dispatch receipt.
+      assert.equal(owners, 2);
+    });
+  }
+}
+
+test('the file reader preserves a split surrogate and the verifier rejects a substituted preview', async t => {
+  const text = 'a'.repeat(7999) + '😀正文';
+  const preview = text.slice(0, 8000);
+  let current = { ...message, text: preview.toWellFormed() };
+  const { ledger, delivery, calls, base } = setup(t, {
+    readMessages: () => [current],
+    readTickets: () => [{ ...ticket, reports: [{ ...ticket.reports[0], text }] }],
+  });
+  ledger.bindTicket(binding);
+  await delivery.reconcile();
+  assert.equal(calls.length, 0);
+  const row = { ...message, text: preview };
+  writeFileSync(join(base, 'messages.jsonl'), JSON.stringify(row) + '\n');
+  [current] = await readBotReports(base).readMessages();
+  assert.deepEqual(current, row);
+  await delivery.reconcile();
+  assert.deepEqual(calls, [['weixin-a', 'owner-a', text]]);
 });

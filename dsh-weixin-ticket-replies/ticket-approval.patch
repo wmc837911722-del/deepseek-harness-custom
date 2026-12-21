@@ -4,7 +4,7 @@
  {
    "name": "@xmanrui/dsh-im",
 -  "version": "5.11.0+local.weixintickets.7",
-+  "version": "5.11.0+local.weixintickets.8",
++  "version": "5.11.0+local.weixintickets.10",
    "icon": "./assets/logo-plugin-message-link-gradient.webp",
    "description": "把微信、飞书、企微、钉钉、QQ、Telegram、WhatsApp、Slack、Discord、Matrix接入DSH。 Connect Telegram, WhatsApp, Slack, Discord, Matrix, WeChat, Feishu, WeCom, DingTalk, and QQ to DSH.",
    "keywords": [
@@ -123,38 +123,41 @@
      const batchStatus = this.#batchInputs.status(key);
 --- a/plugin-src/host/weixin-ticket-replies/install.mjs
 +++ b/plugin-src/host/weixin-ticket-replies/install.mjs
-@@ -1,9 +1,11 @@
+@@ -1,9 +1,12 @@
++import { rustCall } from './rust-core.mjs';
  import { homedir } from 'node:os';
-+import { readFileSync } from 'node:fs';
++import { channelHandoff } from './handoff.mjs';
  import { join } from 'node:path';
  import { captureTickets, createMediaOrigins } from './capture.mjs';
  import { openLedger } from './ledger.mjs';
- import { createDelivery, readBotReports } from './delivery.mjs';
+-import { createDelivery, readBotReports } from './delivery.mjs';
++import { createDelivery } from './delivery.mjs';
  import { weixinAnswerText } from './reply-text.mjs';
 +import { createTicketApprovals, ticketApprovalSource, ticketApprovalText } from '../../../src/channels/weixin/ticket-approvals.mjs';
  
  export function installTicketReplies(ctx, { dshHome, currentOwner, send }) {
    const home = dshHome || process.env.DSH_HOME || join(homedir(), '.dsh');
-@@ -13,13 +15,40 @@
+@@ -13,20 +16,47 @@
      const recovered = ledger.recoverInterrupted();
      if (recovered) logger.warn?.(`Weixin ticket replies: ${recovered} interrupted deliveries require verification`);
      const lifecycle = new AbortController();
 -    const delivery = createDelivery({ ledger, signal: lifecycle.signal, ...readBotReports(join(home, 'cache', 'bots')), currentOwner, send });
 +    const botsDirectory = join(home, 'cache', 'bots');
-+    const reports = readBotReports(botsDirectory);
-+    const ticketFile = join(botsDirectory, 'tickets.json');
-+    const delivery = createDelivery({ ledger, signal: lifecycle.signal, ...reports, currentOwner, send });
++    const handoff = channelHandoff(ctx, ledger, botsDirectory, message => logger.warn?.(message));
++    const delivery = createDelivery({ ledger, signal: lifecycle.signal, ...handoff, currentOwner, send });
 +    const approvals = createTicketApprovals({ getBinding: ledger.getBinding, currentOwner, send, signal: lifecycle.signal });
      const origins = createMediaOrigins(ledger.peekOrigin, ledger.getBinding);
      ctx.provide?.('botMediaOrigins', Object.freeze({ forMessage: origins.forMessage, forTicket: origins.forTicket }));
      ctx.provide?.('botWeixinTicketDelivery', Object.freeze({
++      prepareDispatch: input => capture.prepareDispatch(input),
++      verifyDispatch: handoff.verifyDispatch,
        hasDispatch: ledger.hasDispatch,
        dispatchRecipients: ledger.dispatchRecipients,
        hasReplyText: text => Boolean(weixinAnswerText(text)),
 +      answerApproval: approvals.answer,
 +      async presentApproval(sessionId, interaction, { signal } = {}) {
 +        if (!sessionId.startsWith('ticket-') || signal?.aborted || lifecycle.signal.aborted) return null;
-+        const source = ticketApprovalSource(await reports.readTickets(), sessionId);
++        const source = ticketApprovalSource(handoff.approvalChain(sessionId), sessionId);
 +        if (!source) return null;
 +        const { payload, toolCall } = interaction;
 +        const text = ticketApprovalText(payload, toolCall);
@@ -162,9 +165,8 @@
 +        return approvals.offer({
 +          ...source, text, signal, withdraw: interaction.withdraw,
 +          validate: () => {
-+            const { tickets } = JSON.parse(readFileSync(ticketFile, 'utf8'));
-+            if (!Array.isArray(tickets)) return false;
-+            const current = ticketApprovalSource(tickets, sessionId);
++            if (!handoff.allowed(source.ticketId)) return false;
++            const current = ticketApprovalSource(handoff.approvalChain(sessionId), sessionId);
 +            return current?.ticketId === source.ticketId && current.sessionId === source.sessionId
 +              && current.boundAt === source.boundAt && current.scope === source.scope;
 +          },
@@ -175,5 +177,42 @@
 +        });
 +      },
        state(ticketId, sessionId, messageId, reportedAt) {
-         if (ledger.getBinding(ticketId)?.sessionId !== sessionId) return null;
-         const row = ledger.getDelivery(messageId);
+-        if (ledger.getBinding(ticketId)?.sessionId !== sessionId) return null;
+-        const row = ledger.getDelivery(messageId);
+-        return row?.ticketId === ticketId && row.reportedAt === reportedAt && row.reportKey ? row.state : null;
++        return rustCall('im.deliveryState', { ticketId, sessionId, reportedAt,
++          binding: ledger.getBinding(ticketId), row: ledger.getDelivery(messageId) });
+       },
+     }));
+     const capture = captureTickets({
++      handoff,
+       rememberMediaOrigin: origins.remember,
+       describeInputOrigin: (id, rpc) => ctx.dshIm.describeInputOrigin(id, rpc),
+       admitInput: ledger.admitInput,
+@@ -43,7 +73,7 @@
+       running = Promise.resolve().then(async () => {
+         while (dirty && !stopped) {
+           dirty = false;
+-          if (ledger.listBindings().length === 0) continue;
++          handoff.recover();
+           const { uncertain, sent } = await delivery.reconcile();
+           if (uncertain) logger.warn?.(`Weixin ticket replies: ${uncertain} deliveries require verification`);
+           if (sent) logger.info?.(`Weixin ticket replies: ${sent} reports accepted`);
+@@ -65,6 +95,9 @@
+         logger.warn?.('Weixin ticket replies: could not process a session event');
+       }
+     }, { global: true });
++    const unsubscribeChanges = ctx.on('bots/delivery-changed', event => {
++      if (!stopped && event?.version === 1) schedule();
++    }, { global: true });
+     const unsubscribeSummary = ctx.on('bots/weixin-summary-ready', schedule, { global: true });
+     const timer = setInterval(schedule, 60_000);
+     timer.unref?.();
+@@ -75,6 +108,7 @@
+       lifecycle.abort();
+       clearInterval(timer);
+       if (typeof unsubscribe === 'function') unsubscribe();
++      if (typeof unsubscribeChanges === 'function') unsubscribeChanges();
+       if (typeof unsubscribeSummary === 'function') unsubscribeSummary();
+       if (running) return running.finally(() => ledger.close());
+       ledger.close();

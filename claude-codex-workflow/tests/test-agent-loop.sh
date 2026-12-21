@@ -5,6 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOOP="$ROOT/workflow/agent-loop.sh"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-loop-test.XXXXXX")"
+TMP_ROOT="$(cd "$TMP_ROOT" && pwd)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 BIN_DIR="$TMP_ROOT/bin"
@@ -48,10 +49,13 @@ cat > "$BIN_DIR/fake-gate" <<'EOF'
 set -euo pipefail
 
 output_dir=''
+task=''
 previous=''
 for argument in "$@"; do
   if [[ "$previous" == '--output-dir' ]]; then
     output_dir="$argument"
+  elif [[ "$previous" == '--task' ]]; then
+    task="$argument"
   fi
   previous="$argument"
 done
@@ -75,23 +79,40 @@ elif [[ "${FAKE_GATE_MODE:-pass}" == fail_then_pass && "$calls" -ge 2 ]]; then
   gate=pass
 fi
 
+: > "$output_dir/checks/test.log"
 printf '{"checks":[{"name":"test","command":"true","exit_code":0,"log":"%s/checks/test.log"}]}\n' "$output_dir" > "$output_dir/checks.json"
 if [[ "$gate" == pass ]]; then
-  printf '{"gate":"pass","summary":"tests pass","commands":[],"coverage_gaps":[],"data_integrity":{"applicable":false,"status":"not_applicable","evidence":[],"gaps":[]}}\n' > "$output_dir/test-audit.json"
+  printf '{"gate":"pass","summary":"tests pass","commands":[{"name":"test","command":"true","exit_code":0,"evidence":"test.log"}],"coverage_gaps":[],"data_integrity":{"applicable":false,"status":"not_applicable","evidence":[],"gaps":[]}}\n' > "$output_dir/test-audit.json"
   printf '{"gate":"pass","summary":"review passes","findings":[]}\n' > "$output_dir/code-audit.json"
 else
-  printf '{"gate":"fail","summary":"missing regression coverage","commands":[],"coverage_gaps":[{"severity":"P2","description":"missing case","file":"app.txt","line":1,"required_test":"add regression test"}],"data_integrity":{"applicable":false,"status":"not_applicable","evidence":[],"gaps":[]}}\n' > "$output_dir/test-audit.json"
+  printf '{"gate":"fail","summary":"missing regression coverage","commands":[{"name":"test","command":"true","exit_code":0,"evidence":"test.log"}],"coverage_gaps":[{"severity":"P2","description":"missing case","file":"app.txt","line":1,"required_test":"add regression test"}],"data_integrity":{"applicable":false,"status":"not_applicable","evidence":[],"gaps":[]}}\n' > "$output_dir/test-audit.json"
   printf '{"gate":"pass","summary":"review passes","findings":[]}\n' > "$output_dir/code-audit.json"
 fi
 
 jq -n \
-  --arg gate "$gate" \
+  --arg gate "$gate" --arg repository "$FAKE_REPO" --arg task "$task" \
   --arg checks "$output_dir/checks.json" \
   --arg test_report "$output_dir/test-audit.json" \
   --arg review_report "$output_dir/code-audit.json" \
-  '{gate:$gate,gates:{deterministic_commands:"pass",test_audit:$gate,code_audit:"pass"},artifacts:{checks:$checks,test_audit:$test_report,code_audit:$review_report}}' \
+  '{gate:$gate,repository:$repository,task:$task,scope:"uncommitted",gates:{deterministic_commands:"pass",test_audit:$gate,code_audit:"pass"},artifacts:{checks:$checks,test_audit:$test_report,code_audit:$review_report}}' \
   > "$output_dir/summary.json"
 
+case "${FAKE_CORRUPTION:-}" in
+  summary) printf '{"gate":"pass"}\n' > "$output_dir/summary.json" ;;
+  missing) rm "$output_dir/code-audit.json" ;;
+  missing_manifest) rm "$output_dir/checks.json" ;;
+  missing_log) rm "$output_dir/checks/test.log" ;;
+  invalid) printf '{"gate":"pass"}\n' > "$output_dir/test-audit.json" ;;
+  mismatch) printf '{"gate":"fail","summary":"review failed","findings":[]}\n' > "$output_dir/code-audit.json" ;;
+  subgate|path)
+    if [[ "$FAKE_CORRUPTION" == subgate ]]; then
+      jq '.gates.code_audit="fail"' "$output_dir/summary.json" > "$output_dir/temp"
+    else
+      jq '.artifacts.checks="wrong.json"' "$output_dir/summary.json" > "$output_dir/temp"
+    fi
+    mv "$output_dir/temp" "$output_dir/summary.json" ;;
+  exit_code) exit 7 ;;
+esac
 [[ "$gate" == pass ]]
 EOF
 chmod +x "$BIN_DIR/fake-claude" "$BIN_DIR/fake-gate"
@@ -213,5 +234,16 @@ fi
 [[ "$(jq -r '.reason' "$GATE_FAIL_RUN/output/loop-summary.json")" == gate_operational_failure ]]
 [[ "$(cat "$GATE_FAIL_RUN/state/claude-calls")" == 1 ]]
 [[ "$(cat "$GATE_FAIL_RUN/state/gate-calls")" == 1 ]]
+
+for corrupt in summary missing missing_manifest missing_log invalid mismatch subgate path exit_code; do
+  BAD_REPO="$(new_repo "$corrupt")"
+  BAD_RUN="$TMP_ROOT/$corrupt/run"
+  if FAKE_CORRUPTION="$corrupt" run_loop "$BAD_REPO" "$BAD_RUN" >/dev/null; then
+    echo "unexpected pass for invalid gate output $corrupt" >&2
+    exit 1
+  fi
+  jq -e '.reason=="gate_operational_failure" and .gate_attempts==1 and .claude_calls==1' \
+    "$BAD_RUN/output/loop-summary.json" >/dev/null
+done
 
 echo 'agent-loop tests passed'

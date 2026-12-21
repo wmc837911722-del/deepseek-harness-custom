@@ -1,10 +1,12 @@
 # DeepSeek Harness custom plugins
 
-> Independent custom plugins and source patches for DeepSeek Harness Desktop on macOS. Includes a Codex CLI model provider and Bots extensions for task progress, results, collaboration, completion-triggered routines, and local work preview.
+> Independent custom plugins and source patches for DeepSeek Harness Desktop on macOS and Windows. Includes a Codex CLI model provider and Bots extensions for task progress, results, collaboration, completion-triggered routines, and local work preview.
 
 The upstream desktop application and provider credentials are configured separately. Build instructions and known feature limits are documented in the repository.
 
 ## Project documentation
+
+- [Desktop installation and rollback](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/main/docs/one-click.md)
 
 - [Standalone Claude Code + Codex verification workflow](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/main/claude-codex-workflow/README.md)
 - [Plugin releases and companion tools](https://github.com/wmc837911722-del/deepseek-harness-custom/releases)

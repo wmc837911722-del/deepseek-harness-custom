@@ -94,9 +94,10 @@ func run() (int, error) {
 		return failed, invalid
 	}
 	tty := os.Args[1] == "pty"
+	raw := os.Args[1] == "raw"
 	pid, err := strconv.ParseUint(os.Args[2], 10, 32)
 	program := os.Args[5]
-	if err != nil || pid == 0 || (!tty && os.Args[1] != "chat") || !filepath.IsAbs(program) || !strings.EqualFold(filepath.Ext(program), ".exe") {
+	if err != nil || pid == 0 || (!tty && !raw && os.Args[1] != "chat") || !filepath.IsAbs(program) || !strings.EqualFold(filepath.Ext(program), ".exe") {
 		return failed, invalid
 	}
 	parent, err := w.OpenProcess(w.SYNCHRONIZE, false, uint32(pid))
@@ -169,7 +170,14 @@ func run() (int, error) {
 				return w.ResizePseudoConsole(console, w.Coord{X: int16(cols), Y: int16(rows)})
 			})
 		} else {
-			io.Copy(writer, os.Stdin)
+			_, err := io.Copy(writer, os.Stdin)
+			// In raw mode stdin EOF completes a request (codex exec and
+			// catalog), not the child. Parent death and Job closure still
+			// supervise the whole tree, including the optional Node wrapper.
+			if raw && err == nil {
+				writer.Close()
+				return
+			}
 		}
 		w.SetEvent(stop)
 	}()

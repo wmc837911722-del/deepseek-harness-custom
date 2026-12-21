@@ -1,0 +1,28 @@
+--- a/lib/settings.mjs
++++ b/lib/settings.mjs
+@@ -10,6 +10,7 @@
+ 
+ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+ import { join } from 'node:path';
++import { savedPlan } from './team-planning.mjs';
+ 
+ export const DEFAULTS = Object.freeze({
+   /**
+@@ -43,7 +44,7 @@
+   /** Teams whose new lead (0.16) the user turned down: team id → 'dismissed'. */
+   leadOffers: Object.freeze({}),
+   /**
+-   * The person's own words for teams (Bots 0.17), team id → `{name?, tagline?, color?, custom?, at?}`:
++   * The person's own words for teams (Bots 0.17), team id → `{name?, tagline?, color?, custom?, at?, initialPlan?}`:
+    * over a hired template team, what it is called and shown as instead of the template's; with
+    * `custom: true`, a team the person made, which has no template (its `name` is required).
+    */
+@@ -127,6 +128,8 @@
+   const custom = m.custom === true;
+   if (custom && !name) return null;
+   const out = { ...(name ? { name } : {}), ...(tagline ? { tagline } : {}), ...(color ? { color } : {}), ...(custom ? { custom: true } : {}), ...(Number.isFinite(m.at) ? { at: m.at } : {}) };
++  const plan = custom && savedPlan(m.initialPlan);
++  if (plan?.positions?.length) out.initialPlan = plan;
+   return Object.keys(out).some((k) => k !== 'at') ? out : null;
+ }
+ 

@@ -1,12 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
-import { departmentHead } from './teams.mjs';
+import { rustCall } from './rust-core.mjs';
 
 export const DESKTOP_TOOL = 'codex_desktop_use';
 export const SCREENSHOT_TOOL = 'codex_desktop_screenshot';
-const bundle = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
-const privateMessagingApp = /wechat|weixin/i;
 const maxScreenshotBytes = 16 * 1024 * 1024;
 const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
 const pngEnd = Buffer.from('0000000049454e44ae426082', 'hex');
@@ -29,9 +27,10 @@ export function desktopOperatorOf(directory, roster) {
     if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600 || stat.size > 512) return;
     const raw = Buffer.alloc(513);
     const binding = JSON.parse(raw.subarray(0, readSync(fd, raw)).toString('utf8'));
-    if (binding?.version !== 1 || typeof binding.botId !== 'string' || !/^bot-[a-z0-9-]{1,36}$/.test(binding.botId)) return;
-    const bot = roster.find(member => member.id === binding.botId);
-    if (bot && departmentHead(roster, bot)?.id === bot.id) return bot;
+    const index = rustCall('bots.desktop.operator', {
+      binding, roster: roster.map(({ id, team, lead, role }) => ({ id, team, lead, role })),
+    });
+    return index === null ? undefined : roster[index];
   } catch {
     return;
   } finally {
@@ -69,36 +68,22 @@ export const desktopInput = {
 
 function stepOf(args) {
   const { app, action, index, x, y, toX, toY, text, key, direction } = args;
-  if (typeof app !== 'string' || app.length > 180 || !bundle.test(app)) throw new Error('需要准确的 macOS bundle ID。');
-  const coordinate = value => Number.isInteger(value) && value >= 0 && value <= 20000;
-  const position = () => {
-    if (Number.isInteger(index) && coordinate(index) && x === undefined && y === undefined) return index;
-    if (index === undefined && coordinate(x) && coordinate(y)) return [x, y];
-    throw new Error('请提供界面元素编号，或同时提供 x 和 y。');
-  };
+  const target = rustCall('bots.desktop.step', { app, action, index, x, y, toX, toY, text, key, direction });
   const literal = JSON.stringify;
   switch (action) {
     case 'observe':
       return { code: observe, target: '' };
     case 'click': {
-      const target = position();
       return { code: `await app.click(${literal(target)});`, target: `（目标 ${literal(target)}）` };
     }
     case 'type':
-      if (typeof text !== 'string' || !text.trim() || text.length > 4000 || /[\x00-\x1f\x7f]/.test(text)) {
-        throw new Error('请输入一段非空的单行文本，提交请另行操作。');
-      }
       return { code: `await app.typeText(${literal(text)});`, target: `（${text.length} 个字符）` };
     case 'key':
-      if (typeof key !== 'string' || !/^[a-zA-Z0-9_]+(?:\+[a-zA-Z0-9_]+){0,4}$/.test(key) || key.length > 48) throw new Error('请提供一个有效的快捷键。');
       return { code: `await app.pressKey(${literal(key)});`, target: `（${key}）` };
     case 'scroll': {
-      if (!['up', 'down', 'left', 'right'].includes(direction)) throw new Error('请提供有效的滚动方向。');
-      const target = position();
       return { code: `await app.scroll(${literal(target)}, ${literal(direction)}, 1);`, target: `（${direction}，目标 ${literal(target)}）` };
     }
     case 'drag':
-      if (![x, y, toX, toY].every(coordinate)) throw new Error('请提供拖动的起点和终点坐标。');
       return { code: `await app.drag(${literal([x, y])}, ${literal([toX, toY])});`, target: `（${x}, ${y} → ${toX}, ${toY}）` };
     default:
       throw new Error('不支持的 Codex 桌面操作。');
@@ -107,10 +92,12 @@ function stepOf(args) {
 
 function isAppApproval(form, app, nativeTool) {
   const meta = form?._meta;
-  return form?.mode === 'form' && form.requestedSchema?.type === 'object' &&
-    Object.keys(form.requestedSchema.properties ?? {}).length === 0 &&
-    meta?.codex_approval_kind === 'mcp_tool_call' && meta.connector_id === 'computer-use' &&
-    meta.tool_name === nativeTool && meta.tool_params?.app?.toLowerCase() === app.toLowerCase();
+  return rustCall('bots.desktop.approval', {
+    mode: form?.mode, schema: form?.requestedSchema?.type,
+    fieldCount: Object.keys(form?.requestedSchema?.properties ?? {}).length,
+    kind: meta?.codex_approval_kind, connector: meta?.connector_id,
+    tool: meta?.tool_name, expected: nativeTool, app, requested: meta?.tool_params?.app,
+  });
 }
 
 function fingerprint(content, type, field) {
@@ -145,13 +132,9 @@ export function desktopTool({ authorized, requestApproval, createClient, authori
   return {
     async capture(args, exec) {
       const app = args?.app;
-      if (typeof app !== 'string' || !Object.hasOwn(args, 'app') || Object.keys(args).length !== 1 ||
-          app.length > 180 || !bundle.test(app)) {
-        throw new Error('截图只接收 app 参数，请提供准确的 macOS bundle ID。');
-      }
-      if (privateMessagingApp.test(app) || app.toLowerCase() === 'com.tencent.mm') {
-        throw new Error('个人微信不支持截图。');
-      }
+      rustCall('bots.desktop.capture', {
+        app, singleApp: Boolean(args && Object.hasOwn(args, 'app') && Object.keys(args).length === 1),
+      });
       const sessionId = exec.agent?.session?.id;
       const requireCapture = () => {
         exec.signal?.throwIfAborted();
@@ -215,13 +198,9 @@ export function desktopTool({ authorized, requestApproval, createClient, authori
       const sessionId = exec.agent?.session?.id;
       if (!sessionId) throw new Error('没有可用于授权的 Harness 会话。');
       const previous = observations.get(sessionId);
-      if (action !== 'observe' &&
-          (!previous || previous.id !== args.observation || previous.app !== app || previous.expires < Date.now())) {
-        throw new Error('请先在当前任务中观察这个应用，获得最新的界面观察标识。');
-      }
-      if (action !== 'observe' && (typeof purpose !== 'string' || !purpose.trim() || purpose.length > 160 || /[\x00-\x1f\x7f]/.test(purpose))) {
-        throw new Error('请说明要操作的界面控件和这一步的预期效果。');
-      }
+      rustCall('bots.desktop.check', {
+        app, action, purpose, previous, observation: args.observation, now: Date.now(),
+      });
       if (busy) throw new Error('Codex 桌面正在处理另一项操作。请等待原操作结束。');
       busy = true;
       const detail = `允许 Codex 桌面在 ${app} 中${actions[action]}${step.target}${purpose ? `，以便${purpose.trim()}` : ''}？`;

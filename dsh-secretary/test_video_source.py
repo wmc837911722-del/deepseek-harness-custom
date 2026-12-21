@@ -1,4 +1,5 @@
 import hashlib
+import os
 import json
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ from unittest.mock import patch
 import video_source as source
 
 
+@unittest.skipIf(os.name == "nt", "local cache requires pinned directory descriptors")
 class VideoSourceTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

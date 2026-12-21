@@ -94,3 +94,9 @@ test('overlapping calls cannot reuse another execution’s native lookup', async
   // A replayed result is not an invocation and may not promote itself.
   assert.deepEqual(await complete(exec, result, decision), decision)
 })
+
+test('JSON-equivalent values cannot substitute for the exact native provider object', async () => {
+  const { exec, result, after } = fixture()
+  const impostor = { ...result, value: { ...result.value, provider: { toJSON: () => result.value.provider } } }
+  assert.deepEqual(await after(exec, impostor), { kind: 'accept' })
+})

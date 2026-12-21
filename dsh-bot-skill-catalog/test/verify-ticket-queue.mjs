@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+
+const load = name => import(pathToFileURL(resolve(process.argv[2], 'lib', name)));
+const { createTicketQueue } = await load('ticket-queue.mjs');
+const { createSlots } = await load('tickets.mjs');
+
+function fixture(overrides = {}) {
+  const slots = createSlots(2);
+  const jobs = new Map();
+  const arrivals = [];
+  const settings = {
+    slots, store: { get: () => true },
+    enabled: () => true,
+    tickets: { open: () => [...jobs.values()].filter(t => !t.ended), get: id => jobs.get(id) },
+    parkedOf: t => t.parked ?? [],
+    launch: async t => {
+      assert.ok(slots.holds(t.id));
+      arrivals.push(t.id);
+      t.startedAt = 1;
+      return true;
+    },
+    deliverParked: async t => {
+      assert.ok(slots.holds(t.id));
+      arrivals.push(t.id);
+      t.parked = [];
+    },
+    warn: error => assert.fail(error),
+    ...overrides,
+  };
+  const api = createTicketQueue(settings);
+  return { ...api, slots, jobs, arrivals, settings };
+}
+
+test('a blocked Session cannot prevent unrelated admission or duplicate a reentrant launch', async () => {
+  const f = fixture();
+  const resume = Promise.withResolvers();
+  const calls = [];
+  const queue = createTicketQueue({
+    ...f.settings,
+    launch: async t => {
+      calls.push(t.id);
+      if (t.id === 'A') {
+        void queue.pump();
+        await resume.promise;
+      }
+      return f.settings.launch(t);
+    },
+  });
+  f.jobs.set('A', { id:'A' });
+  const first = queue.pump();
+  await Promise.resolve();
+  f.jobs.set('B', { id:'B' });
+  f.jobs.set('C', { id:'C' });
+  let secondSent = false;
+  const second = queue.pump('B').then(() => { secondSent = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(secondSent, true);
+  assert.deepEqual(calls, ['A','B']);
+  assert.deepEqual(f.arrivals, ['B']);
+  assert.equal(f.slots.count(), 2);
+  resume.resolve();
+  await Promise.all([first, second]);
+  f.slots.release('A');
+  await Promise.all([queue.pump(), queue.pump()]);
+  assert.deepEqual(calls, ['A','B','C']);
+});
+
+test('a stop between reservation and execution prevents delivery and releases the slot', async () => {
+  const f = fixture();
+  f.jobs.set('A', { id:'A' });
+  const task = f.pump();
+  f.jobs.get('A').ended = true;
+  await task;
+  assert.deepEqual(f.arrivals, []);
+  assert.equal(f.slots.count(), 0);
+});
+
+test('only user input can claim the extra slot and parked work is delivered once', async () => {
+  const f = fixture();
+  f.slots.setMax(1);
+  f.slots.acquire('occupied');
+  const work = { id:'worker', startedAt:1, parked:[{ human:false }] };
+  const user = { id:'person', startedAt:1, parked:[{ human:true }] };
+  f.jobs.set('worker', work);
+  f.jobs.set('person', user);
+  await Promise.all([f.scheduleParked(user), f.scheduleParked(work), f.pump()]);
+  assert.deepEqual(f.arrivals, ['person']);
+  assert.equal(f.slots.count(), 2);
+  f.slots.release('person');
+  f.slots.release('occupied');
+  await f.pump();
+  assert.deepEqual(f.arrivals, ['person','worker']);
+});
+
+test('a retained parked wake retries on the next pass without starving later tickets', async () => {
+  const attempts = [];
+  let available = false;
+  const f = fixture({ deliverParked: async t => {
+    attempts.push(t.id);
+    if (!available) {
+      f.slots.release(t.id);
+      return;
+    }
+    t.parked = [];
+  } });
+  f.slots.setMax(1);
+  const work = { id:'A', startedAt:1, parked:[{ human:false, managedWake:true }] };
+  f.jobs.set('A', work);
+  f.jobs.set('B', { id:'B' });
+  await f.pump();
+  assert.deepEqual(attempts, ['A']);
+  assert.deepEqual(f.arrivals, ['B']);
+  assert.equal(work.parked.length, 1);
+  f.slots.release('B');
+  available = true;
+  await f.pump();
+  assert.deepEqual(attempts, ['A','A']);
+  assert.equal(work.parked.length, 0);
+  assert.deepEqual(f.arrivals, ['B']);
+});
+
+test('persistent failures get one attempt each per pass and no autonomous busy loop', async () => {
+  const attempts = [];
+  const f = fixture({ deliverParked: async t => {
+    attempts.push(t.id);
+    f.slots.release(t.id);
+  } });
+  f.slots.setMax(1);
+  for (const id of ['A','B']) f.jobs.set(id, { id, startedAt:1, parked:[{ human:false }] });
+  f.jobs.set('C', { id:'C' });
+  await Promise.all([f.pump(), f.pump()]);
+  assert.deepEqual(attempts, ['A','B']);
+  assert.deepEqual(f.arrivals, ['C']);
+  f.slots.release('C');
+  await f.pump();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(attempts, ['A','B','A','B']);
+  assert.equal(f.slots.count(), 0);
+});
+
+test('targeted pump completes after a failed launch even if its replacement is blocked', async () => {
+  const gate = Promise.withResolvers();
+  const f = fixture({ launch: async t => {
+    f.arrivals.push(t.id);
+    if (t.id === 'A') {
+      t.ended = true;
+      f.slots.release(t.id);
+      return false;
+    }
+    await gate.promise;
+    t.startedAt = 1;
+    return true;
+  } });
+  f.slots.setMax(1);
+  for (const id of ['A','B']) f.jobs.set(id, { id });
+  let targeted = false;
+  let recovered = false;
+  const a = f.pump('A').then(() => { targeted = true; });
+  const full = f.pump().then(() => { recovered = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.arrivals, ['A','B']);
+  assert.equal(targeted, true);
+  assert.equal(recovered, false);
+  gate.resolve();
+  await Promise.all([a, full]);
+  assert.equal(recovered, true);
+});

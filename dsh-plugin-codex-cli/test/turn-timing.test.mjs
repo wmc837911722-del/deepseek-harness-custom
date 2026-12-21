@@ -170,3 +170,22 @@ test('a transient process-group cleanup error preserves turn.failed and still re
   assert.equal(groups[0], groups[1])
   assert.throws(() => original.call(process, groups[0], 0), { code: 'ESRCH' })
 })
+
+test('bounded timing batches retain the earliest model item and flush repeated labels before retry', () => {
+  let now=0
+  const timer=turnTimer(0,()=>++now)
+  for(let i=0;i<200;i++) timer.event(i%2 ? 'item.started' : 'turn.started','command_execution')
+  timer.reconnect()
+  timer.event('item.started','reasoning')
+  timer.retry({status:503,waitMs:60})
+  timer.event('item.started','reasoning')
+  for(let i=0;i<500;i++) timer.event('item.started','reasoning')
+  assert.equal(timer.events,702)
+  assert.equal(timer.reconnects,1)
+  const result=timer.finish('completed',timer.events,timer.reconnects)
+  assert.equal(result.firstEventMs,1)
+  assert.equal(result.firstModelItemMs,201)
+  assert.equal(result.elapsedMs,704)
+  assert.equal(result.observedRetryWindowMs,1)
+  assert.equal(result.announcedRetryMs,60)
+})

@@ -1,0 +1,99 @@
+--- a/src/channels/weixin/weixin-bridge.mjs
++++ b/src/channels/weixin/weixin-bridge.mjs
+@@ -1,3 +1,4 @@
++import { rustCall } from './rust-core.mjs';
+ import { resolveWeixinAtlasHome } from './atlas-home.mjs';
+ import { BusyMessageDispatcher, canAutomaticallySteer } from '../shared/busy-message-dispatcher.mjs';
+ import { SESSION_NAV_HELP_LINES } from '../shared/command-catalog.mjs';
+@@ -240,8 +241,12 @@
+       }, options),
+     } : {}),
+   });
++  // Keep caption order without changing command and approval parsing for plain text.
++  const content = hasWeixinImageItems(message) || hasWeixinFileItems(message)
++    ? message.item_list.map(item => extractWeixinText({ item_list: [item] })).filter(Boolean).join('\n')
++    : extractWeixinText(message) ?? '';
+   return {
+-    content: extractWeixinText(message) ?? '',
++    content,
+     images: typeof api?.inboundImages === 'function'
+       ? api.inboundImages(message)
+       : extractWeixinImages(message),
+@@ -448,10 +453,24 @@
+       messageTimeMs: message.create_time_ms ?? weixinMessageTimestampMs(messageId),
+     }).catch((error) => this.#logger.warn?.('[dsh-weixin] failed to persist conversation context:', error));
+     const runId = nonEmptyString(message?.run_id) ?? undefined;
+-    if (ticketApprovalCommand(commandText)) {
+-      const directText = sender === this.#ownerUserId && message.message_type === 1
+-        && message.item_list?.length === 1 && isNativeWeixinText(message)
+-        && !message.group_id && !message.chatroom_id && !extractWeixinReplyReference(message);
++    const pending = this.#pendingInteractions.get(key);
++    const ticketDecision = ticketApprovalCommand(commandText);
++    const media = hasWeixinImageItems(message) || hasWeixinFileItems(message);
++    const policy = rustCall('im.inbound', {
++      media, awaiting: !!pending && !pending.submitting && !pending.claimedReplyMessageId,
++      decision: !!ticketDecision, approval: media && this.#approvals.hasPending(key),
++      owner: sender === this.#ownerUserId, type: message.message_type, count: message.item_list?.length,
++      native: !!ticketDecision && isNativeWeixinText(message), group: !!(message.group_id || message.chatroom_id),
++      reply: !!ticketDecision && !!extractWeixinReplyReference(message),
++    });
++    if (policy === 'question' || policy === 'approval') {
++      const notice = policy === 'question'
++        ? t('这条消息里的附件和文字都未处理。请先单独发文字回答当前问题，答完后再重发附件和说明。')
++        : t('这条消息里的附件和文字都未处理。请单独发文字回复审批，处理完后再重发附件和说明。');
++      return this.#finishLocalResult(messageId, key, sender, contextToken, runId, { message: notice });
++    }
++    if (ticketDecision) {
++      const directText = policy === 'direct';
+       let task;
+       task = Promise.resolve().then(async () => {
+         if (this.#signal?.aborted || this.#state.hasSeen(messageId)) return;
+@@ -471,7 +490,6 @@
+       this.#approvalTasks.add(task);
+       return task;
+     }
+-    const pending = this.#pendingInteractions.get(key);
+     const batchCommand = isBatchInputCommand(commandText);
+     const batchStatus = this.#batchInputs.status(key);
+     if (batchCommand || batchStatus.phase === 'collecting') {
+@@ -491,8 +509,7 @@
+             item_list: [{ type: 1, text_item: { text: result.prompt } }],
+           }, messageId, key, { batchSubmission: result });
+         }
+-        return this.#finishBatchResult(
+-          message,
++        return this.#finishLocalResult(
+           messageId,
+           key,
+           sender,
+@@ -681,7 +698,7 @@
+     return { content: text };
+   }
+ 
+-  #finishBatchResult(message, messageId, key, sender, contextToken, runId, result) {
++  #finishLocalResult(messageId, key, sender, contextToken, runId, result) {
+     let task;
+     task = Promise.resolve().then(async () => {
+       if (this.#state.hasSeen(messageId)) return;
+@@ -697,7 +714,7 @@
+       this.#status.lastError = error?.message ?? String(error);
+       const failure = setLastMessageFailure(this.#status, error);
+       this.#logger.error?.(
+-        `[dsh-weixin] failed to process a batch input message [${failure.referenceId}]:`,
++        `[dsh-weixin] failed to process a local reply [${failure.referenceId}]:`,
+         messageFailureDiagnostic(error, failure),
+       );
+       await this.#sendOutOfBand(key, sender, messageFailureText(failure), contextToken, runId)
+--- a/src/channels/shared/i18n-en/shared-a.mjs
++++ b/src/channels/shared/i18n-en/shared-a.mjs
+@@ -252,6 +252,10 @@
+   '正在使用{name}…': 'Using {name}…',
+   '已停止。': 'Stopped.',
+   '请用文字回答当前问题。': 'Please answer the current question with text.',
++  '这条消息里的附件和文字都未处理。请先单独发文字回答当前问题，答完后再重发附件和说明。':
++    'The attachments and caption were not processed. Answer the current question in a text-only message, then resend the attachments and instructions.',
++  '这条消息里的附件和文字都未处理。请单独发文字回复审批，处理完后再重发附件和说明。':
++    'The attachments and caption were not processed. Reply to the approval request in a text-only message, then resend the attachments and instructions.',
+   '已不再等待原有的待回答或待审批，已将其取消，先回应你的新请求。':
+     'The pending question or approval is no longer waited on and has been cancelled; your new request is being answered first.',
+   '{label}交互问题发送失败。': 'Failed to send the {label} interaction question.',

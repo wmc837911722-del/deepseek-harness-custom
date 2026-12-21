@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process'
-import {mkdirSync, readFileSync, writeFileSync} from 'node:fs'
+import {copyFileSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {join} from 'node:path'
 
@@ -27,3 +27,12 @@ const sys=go(['list','-m','-f','{{.Dir}}','golang.org/x/sys'])
 const license=path=>readFileSync(join(path,'LICENSE'),'utf8')
 writeFileSync(join(dist,'windows-licenses.txt'),'Go runtime\n'+license(goroot)+'\ngolang.org/x/sys\n'+license(sys))
 
+
+// Both packages can be installed independently. Keep the process supervision
+// binary and the OS ACL check identical, including the third-party licenses.
+const codexDist = fileURLToPath(new URL('../../dsh-plugin-codex-cli/dist/', import.meta.url))
+mkdirSync(codexDist, {recursive:true})
+for (const name of ['dsh-bridge-x64.exe','dsh-bridge-arm64.exe','windows-licenses.txt']) {
+  copyFileSync(join(dist,name), join(codexDist,name))
+}
+copyFileSync(new URL('setup/home.mjs',import.meta.url),join(codexDist,'windows-home.mjs'))

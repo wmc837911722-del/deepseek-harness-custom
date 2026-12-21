@@ -134,3 +134,59 @@ test('a scheduler preflight failure settles clearly and does not launch on later
   assert.deepEqual(calls, []);
   assert.equal(rules.list(defaultBot)[0].state, 'preflightFailed');
 });
+
+test('overlapping live and recovery notifications share one preflight, including cancellation', async t => {
+  const { rules, options, ticket, complete, schedule, calls } = await fixture(t);
+  await rules.add(approvals);
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let lookups = 0;
+  options.findSchedule = async () => {
+    ++lookups;
+    started.resolve();
+    await resume.promise;
+    return schedule;
+  };
+  complete();
+  const instance = createEventSchedules(options);
+  const jobs = [instance.observe(ticket), instance.recover(), instance.observe(ticket)];
+  await started.promise;
+  instance.cancel(defaultBot, sourceId);
+  resume.resolve();
+  await Promise.all(jobs);
+  assert.equal(lookups, 1);
+  assert.equal(instance.list(defaultBot)[0].state, 'cancelled');
+  assert.deepEqual(calls, []);
+});
+
+test('recovery starts independent homes in parallel and orders rules for one home', async t => {
+  const { options, schedule } = await fixture(t);
+  const rows = new Map([
+    ['tabcdef01', { id:'tabcdef01', botId:'A' }],
+    ['tabcdef02', { id:'tabcdef02', botId:'A' }],
+    ['tabcdef03', { id:'tabcdef03', botId:'B' }],
+  ]);
+  const started = [];
+  const resume = Promise.withResolvers();
+  const instance = createEventSchedules({
+    ...options, maxWorking: () => 2, findTicket: id => rows.get(id),
+    findSchedule: async () => schedule,
+    runSchedule: async ({ botId, ticketId }) => {
+      started.push([botId, ticketId]);
+      if (botId === 'A') await resume.promise;
+      return true;
+    },
+  });
+  for (const row of rows.values()) {
+    await instance.add({ ...approvals, botId: row.botId, ticketId: row.id });
+    row.ended = { by: 'worker', outcome: 'done', at: 10 };
+  }
+  const job = instance.recover();
+  await new Promise(resolve => setImmediate(resolve));
+  const first = started.map(([bot]) => bot).sort();
+  resume.resolve();
+  await job;
+  assert.deepEqual(first, ['A', 'B']);
+  assert.equal(new Set(started.map(([,ticket]) => ticket)).size, 3);
+  assert.equal(started.length, 3);
+});

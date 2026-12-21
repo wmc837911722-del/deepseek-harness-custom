@@ -1,7 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
-import {mkdtempSync,mkdirSync,readFileSync,renameSync,rmSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,readFileSync,renameSync,rmSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {Workbench} from '../host.mjs'
@@ -99,6 +99,20 @@ test('restart restores bounded chat history and native ID without resending or a
   await restored.call('send',{id,text:'next'})
   assert.equal(calls[1].resumeId,native)
   await restored.dispose()
+})
+
+test('a malformed stored transcript cannot block a healthy tab on restart',async t=>{
+  const {open,host,cfg,calls}=await fixture(t)
+  const broken=await open(), valid=await open('claude')
+  const file=host.file(broken)
+  await host.dispose()
+  const row=JSON.parse(readFileSync(file,'utf8'))
+  writeFileSync(file,JSON.stringify({...row,items:[{text:42}]}))
+  const restored=new Workbench(cfg)
+  t.after(()=>restored.dispose())
+  const state=await restored.call('sync',{views:[{id:valid}]})
+  assert.deepEqual(state.tabs.map(t=>t.id),[valid])
+  assert.equal(calls.length,0)
 })
 
 test('same-engine mode switches keep ID, stale terminal input and output are fenced',async t=>{

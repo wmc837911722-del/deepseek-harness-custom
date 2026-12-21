@@ -1,4 +1,4 @@
-DeepSeek Harness 多助手工作台 1.9.2 · Windows 测试版
+DeepSeek Harness 多助手工作台 1.10.0 · Windows 测试版
 ====================================================
 
 安装范围

@@ -33,3 +33,12 @@ class ContextMediaTest(unittest.TestCase):
                      {"include_images": False, "photo_ref": "ref"}, {"url": "https://example.invalid"}):
             with self.subTest(args=args), self.assertRaises(secretary.SecretaryError):
                 secretary.chat_content("a" * 32, args)
+
+    def test_duplicate_or_out_of_range_media_references_stop_before_decoding(self):
+        for indices in ((1,1),(-1,), (2,), (0,)):
+            record = {"messages":[{"imageIndex":n} for n in indices]}
+            with (patch("secretary.read_chat_with_media", return_value=(record, [{}])),
+                  patch("secretary.normalize_image") as decode,
+                  self.assertRaisesRegex(secretary.SecretaryError, "编号不一致")):
+                secretary.chat_content("a" * 32, {})
+            decode.assert_not_called()

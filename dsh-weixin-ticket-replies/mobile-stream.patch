@@ -1,0 +1,219 @@
+--- a/src/channels/weixin/weixin-api.mjs
++++ b/src/channels/weixin/weixin-api.mjs
+@@ -1,3 +1,4 @@
++import { rustCall } from './rust-core.mjs';
+ import {
+   createCipheriv,
+   createDecipheriv,
+@@ -186,62 +187,51 @@
+   return Boolean(nonEmptyString(media?.encrypt_query_param) || nonEmptyString(media?.full_url));
+ }
+ 
+-// Match extractWeixinReplyReference: only the single quote selected on this message.
+-function* messageMedia(message) {
++// Only project descriptor metadata, never the media keys or bytes.
++function describe(item) {
++  const { image_item: image, video_item: video, voice_item: voice, file_item: file } = item ?? {};
++  return {
++    imagePresent: !!image && typeof image === 'object',
++    image: hasDownload(image?.media), imagePreview: hasDownload(image?.thumb_media),
++    video: hasDownload(video?.media), videoPreview: hasDownload(video?.thumb_media),
++    voice: hasDownload(voice?.media), encoding: String(voice?.encode_type),
++    filePresent: !!file, fileObject: !!file && typeof file === 'object',
++    file: hasDownload(file?.media), size: Number(file?.len), name: file?.file_name,
++  };
++}
++
++function sources(message) {
+   const items = Array.isArray(message?.item_list) ? message.item_list : [];
+-  for (const item of items) yield { item, quoted: false };
+-  const quote = items.find(item => item?.ref_msg && typeof item.ref_msg === 'object')?.ref_msg.message_item;
+-  if (quote) yield { item: quote, quoted: true };
+-}
+-
+-function imageSource(item, quoted) {
+-  const image = item?.image_item;
+-  if (image && typeof image === 'object') {
+-    if (hasDownload(image.media)) return { asset: image, name: 'image' };
+-    if (hasDownload(image.thumb_media)) {
+-      const thumbnail = { media: image.thumb_media };
+-      if (!nonEmptyString(thumbnail.media.aes_key)) thumbnail.aeskey = image.aeskey;
+-      return { asset: thumbnail, name: 'image-preview' };
+-    }
+-    if (!quoted) return { asset: image, name: 'image' };
+-  }
+-  if (hasDownload(item?.video_item?.thumb_media)) {
+-    return { asset: { media: item.video_item.thumb_media }, name: 'video-preview' };
+-  }
+-}
+-
+-function voiceOrVideo(item) {
+-  if (hasDownload(item?.video_item?.media)) return { asset: item.video_item, name: 'video-original' };
+-  const voice = item?.voice_item;
+-  if (!hasDownload(voice?.media)) return;
+-  const extensions = ['bin', 'pcm', 'adpcm', 'bin', 'spx', 'amr', 'silk', 'mp3', 'ogg'];
+-  return { asset: voice, name: 'voice.' + (extensions[voice.encode_type] ?? 'bin') };
+-}
+-
+-// Access policy, pending approvals and control commands must all see these as media.
++  return rustCall('im.media', { items: items.map(item => ({
++    ...describe(item),
++    quote: item?.ref_msg && typeof item.ref_msg === 'object' ? describe(item.ref_msg.message_item) : undefined,
++  })) });
++}
++
++function assetFor(message, { index, quoted, key, preview }) {
++  const item = message.item_list[index];
++  const asset = (quoted ? item.ref_msg.message_item : item)[key];
++  if (!preview) return asset;
++  const thumbnail = { media: asset.thumb_media };
++  if (key === 'image_item' && !nonEmptyString(thumbnail.media.aes_key)) thumbnail.aeskey = asset.aeskey;
++  return thumbnail;
++}
++
+ export function hasWeixinImageItems(message) {
+-  for (const { item, quoted } of messageMedia(message)) if (imageSource(item, quoted)) return true;
+-  return false;
++  return sources(message).images.length > 0;
+ }
+ 
+ export function hasWeixinFileItems(message) {
+-  for (const { item, quoted } of messageMedia(message)) {
+-    if ((item?.file_item && (!quoted || hasDownload(item.file_item.media))) || voiceOrVideo(item)) return true;
+-  }
+-  return false;
++  return sources(message).hasFiles;
+ }
+ 
+ /** Convert iLink image items into lazily downloaded, decrypted image references. */
+ export function extractWeixinImages(message, { fetchImpl = fetch } = {}) {
+   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+-  const images = [];
+-  for (const { item, quoted } of messageMedia(message)) {
+-    const source = imageSource(item, quoted);
+-    if (!source) continue;
+-    const imageItem = source.asset;
+-    const label = (quoted ? 'quoted-' : '') + source.name;
+-    images.push({
+-      name: images.length === 0 ? label : `${label}-${images.length + 1}`,
++  return sources(message).images.map(source => {
++    const imageItem = assetFor(message, source);
++    return {
++      name: source.name,
+       load: async ({ signal, maxBytes }) => {
+         const key = parseWeixinImageAesKey(imageItem);
+         const url = weixinImageDownloadUrl(imageItem.media);
+@@ -253,74 +243,48 @@
+         });
+         return decryptWeixinImage(ciphertext, key);
+       },
+-    });
+-  }
+-  return images;
+-}
+-
+-async function fetchWeixinFileCiphertext(url, { fetchImpl, signal }) {
+-  const response = await fetchImpl(new URL(url), {
+-    method: 'GET',
+-    signal,
+-    redirect: 'manual',
++    };
+   });
+-  if (!response?.ok) {
+-    await response?.body?.cancel?.().catch?.(() => undefined);
+-    throw new WeixinApiError(
+-      'file-download-failed',
+-      `微信文件下载失败（HTTP ${response?.status ?? 'unknown'}）。`,
+-      { status: response?.status },
+-    );
+-  }
+-  return Buffer.from(await response.arrayBuffer());
+-}
+-
+-/** Convert native iLink file items into lazily downloaded, decrypted file references. */
++}
++
++// A queued file must not occupy one whole buffer per upload. Prefetch can
++// cache the descriptor: every iteration opens a fresh, cancellable stream.
++function inboundStream(asset, fetchImpl, size) {
++  return async ({ signal } = {}) => {
++    signal?.throwIfAborted();
++    return { stream: {
++      async *[Symbol.asyncIterator]() {
++        signal?.throwIfAborted();
++        const decipher = createDecipheriv('aes-128-ecb', parseWeixinImageAesKey(asset), null);
++        const { stream } = await fetchFileStream(weixinImageDownloadUrl(asset.media), {
++          fetchImpl, signal, allowedHosts: [WEIXIN_CDN_HOST],
++        });
++        let received = 0;
++        for await (const chunk of stream) {
++          signal?.throwIfAborted();
++          const bytes = decipher.update(chunk);
++          received += bytes.length;
++          if (bytes.length) yield bytes;
++        }
++        signal?.throwIfAborted();
++        const tail = decipher.final();
++        if (size !== undefined && received + tail.length !== size) {
++          throw new Error('Incomplete inbound attachment.');
++        }
++        if (tail.length) yield tail;
++      },
++    } };
++  };
++}
++
++/** Convert iLink attachments into re-readable file sources, without retaining downloaded data. */
+ export function extractWeixinFiles(message, { fetchImpl = fetch } = {}) {
+   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+-  const files = [];
+-  for (const { item, quoted } of messageMedia(message)) {
+-    const recording = voiceOrVideo(item);
+-    if (recording) {
+-      files.push({
+-        name: (quoted ? 'quoted-' : '') + recording.name,
+-        async load({ signal } = {}) {
+-          signal?.throwIfAborted();
+-          const { asset } = recording;
+-          const decipher = createDecipheriv('aes-128-ecb', parseWeixinImageAesKey(asset), null);
+-          const { stream } = await fetchFileStream(weixinImageDownloadUrl(asset.media), {
+-            fetchImpl, signal, allowedHosts: [WEIXIN_CDN_HOST],
+-          });
+-          async function* decrypted() {
+-            for await (const chunk of stream) {
+-              signal?.throwIfAborted();
+-              yield decipher.update(chunk);
+-            }
+-            signal?.throwIfAborted();
+-            yield decipher.final();
+-          }
+-          return { stream: decrypted() };
+-        },
+-      });
+-      continue;
+-    }
+-    const fileItem = item?.file_item;
+-    if (!fileItem || typeof fileItem !== 'object' || (quoted && !hasDownload(fileItem.media))) continue;
+-    const declaredSize = Number(fileItem.len);
+-    files.push({
+-      name: nonEmptyString(fileItem.file_name) ?? (files.length === 0 ? 'file' : `file-${files.length + 1}`),
+-      ...(Number.isFinite(declaredSize) && declaredSize >= 0 ? { size: declaredSize } : {}),
+-      load: async ({ signal } = {}) => {
+-        signal?.throwIfAborted();
+-        const key = parseWeixinImageAesKey(fileItem);
+-        const url = weixinImageDownloadUrl(fileItem.media);
+-        const ciphertext = await fetchWeixinFileCiphertext(url, { fetchImpl, signal });
+-        signal?.throwIfAborted();
+-        return decryptWeixinImage(ciphertext, key);
+-      },
+-    });
+-  }
+-  return files;
++  return sources(message).files.map(source => ({
++    name: source.name,
++    ...(source.size === null ? {} : { size: source.size }),
++    load: inboundStream(assetFor(message, source), fetchImpl, source.size ?? undefined),
++  }));
+ }
+ 
+ function isWeixinHost(hostname) {

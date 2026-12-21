@@ -1,0 +1,11 @@
+--- a/lib/team-migration.mjs
++++ b/lib/team-migration.mjs
+@@ -11,7 +11,7 @@
+  * @module @kadaliao/dsh-bots/lib/team-migration
+  */
+ 
+-import { ADDED_LEADS, TEAMS } from './teams.mjs';
++import { ADDED_LEADS, MIGRATION_TEAMS as TEAMS } from './teams.mjs';
+ import { TEAMS_0_11 } from './teams-0.11.mjs';
+ import { TEAMS_0_14 } from './teams-0.14.mjs';
+ import { TEAMS_0_15 } from './teams-0.15.mjs';

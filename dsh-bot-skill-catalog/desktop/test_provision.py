@@ -4,7 +4,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from provision import BINDING, MODEL, ProvisionError, provision
+from provision import BINDING, ProvisionError, provision
 
 
 class Harness:
@@ -47,15 +47,18 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(result["name"], "桌面操作负责人")
         self.assertEqual(result["role"], "bot")
         self.assertEqual(result["lead"], True)
-        self.assertEqual(result["model"], MODEL)
+        self.assertIsNone(result["model"])
         self.assertEqual(result["apps"], [])
         self.assertIsNone(result["sessionId"])
         self.assertEqual(self.api.teams[0]["name"]["zh"], "信息技术部")
         binding = self.cache / BINDING
         self.assertEqual(json.loads(binding.read_text()), {"version": 1, "botId": result["id"]})
         self.assertEqual(binding.stat().st_mode & 0o777, 0o600)
-        self.api.bots[-1]["bio"] = "由本人更新"
-        self.assertEqual(provision(self.api, self.cache)["bio"], "由本人更新")
+        custom = {"provider": "custom", "model": "chosen", "reasoningEffort": "low"}
+        self.api.bots[-1].update(bio="由本人更新", model=deepcopy(custom))
+        reused = provision(self.api, self.cache)
+        self.assertEqual(reused["bio"], "由本人更新")
+        self.assertEqual(reused["model"], custom)
         self.assertEqual(self.api.writes, ["save", "teams/create"])
         self.assertEqual(self.api.bots[0], {"id": "bot-dispatcher", "handle": "atlas", "role": "primary"})
 
@@ -77,7 +80,24 @@ class ProvisionTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             provision(self.api, self.cache)
         self.assertFalse((self.cache / BINDING).exists())
-        self.assertEqual(provision(self.api, self.cache)["id"], "bot-new-operator")
+        self.api.bots[-1]["model"] = {"provider": "alternate", "model": "different"}
+        recovered = provision(self.api, self.cache)
+        self.assertEqual(recovered["id"], "bot-new-operator")
+        self.assertEqual(recovered["model"], {"provider": "alternate", "model": "different"})
+        self.assertEqual(self.api.writes, ["save", "teams/create"])
+
+    def test_recovery_still_checks_apps_and_session(self):
+        self.api.cut_after_team = True
+        with self.assertRaises(TimeoutError):
+            provision(self.api, self.cache)
+        bot = self.api.bots[-1]
+        for field, changed in (("apps", [{"name": "other"}]), ("sessionId", "active"), ("persona", "other")):
+            original = bot[field]
+            bot[field] = changed
+            with self.subTest(field=field), self.assertRaises(ProvisionError):
+                provision(self.api, self.cache)
+            bot[field] = original
+        self.assertFalse((self.cache / BINDING).exists())
         self.assertEqual(self.api.writes, ["save", "teams/create"])
 
     def test_does_not_rebind_after_exact_bound_identity_is_removed(self):
