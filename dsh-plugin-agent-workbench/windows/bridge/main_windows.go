@@ -57,6 +57,11 @@ func start(job, console w.Handle, stdin, stdout *os.File, args []string) (w.Hand
 	var startup w.StartupInfoEx
 	startup.Cb = uint32(unsafe.Sizeof(startup))
 	startup.ProcThreadAttributeList = attrs.List()
+	// With redirected bridge stdio Windows can duplicate the pipe handles
+	// into a ConPTY child even if bInheritHandles is false. Explicit null
+	// standard handles let ConPTY provide all three console handles instead.
+	// https://github.com/microsoft/terminal/issues/11276
+	startup.Flags = w.STARTF_USESTDHANDLES
 	flags := uint32(w.EXTENDED_STARTUPINFO_PRESENT)
 	if console != 0 {
 		// HPCON is passed by value, unlike the other attributes.
@@ -73,7 +78,6 @@ func start(job, console w.Handle, stdin, stdout *os.File, args []string) (w.Hand
 				return 0, err
 			}
 		}
-		startup.Flags = w.STARTF_USESTDHANDLES
 		startup.StdInput, startup.StdOutput, startup.StdErr = handles[0], handles[1], handles[2]
 		if err = attrs.Update(w.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles[0]), uintptr(len(handles))*unsafe.Sizeof(handles[0])); err != nil {
 			return 0, err
