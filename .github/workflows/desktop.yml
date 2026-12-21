@@ -62,16 +62,30 @@ jobs:
 
   windows-permissions:
     runs-on: windows-2025
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: Check Windows ACLs on private and shared files
         shell: pwsh
         run: |
           & ./scripts/windows-fixture.ps1
           node scripts/windows-private.mjs
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: dsh-plugin-agent-workbench/windows/bridge/go.sum
+      - name: Verify native console and process supervision before packaging
+        shell: bash
+        run: |
+          rustup target add wasm32-unknown-unknown
+          python -B scripts/build_rust.py workbench
+          node dsh-plugin-agent-workbench/windows/build.mjs
+          node --test dsh-plugin-agent-workbench/test/windows-bridge.mjs
 
   windows:
     needs: [packages, windows-permissions]

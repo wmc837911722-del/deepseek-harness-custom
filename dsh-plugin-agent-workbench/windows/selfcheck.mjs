@@ -46,35 +46,57 @@ async function chatCheck(cwd,env){
 // receives UTF-8 and a resize, and returns its exit code.
 async function ttyCheck(cwd,env){
   const {terminalData,terminalSize}=await import('../terminal/windows-bridge.mjs')
-  const launch=windowsLaunch('pty',process.execPath,['-e',`
-    if(!process.stdout.isTTY||!process.stdin.isTTY)process.exit(2)
+  const script=join(cwd,'terminal-probe.cjs')
+  writeFileSync(script,`
+    if(!process.stdout.isTTY)process.exit(21)
+    if(!process.stdin.isTTY)process.exit(22)
+    if(!process.stderr.isTTY)process.exit(23)
+    process.on('uncaughtException',()=>process.exit(24))
     process.stdin.setRawMode(true)
     process.stdin.setEncoding('utf8')
     let data=''
     process.stdin.on('data',s=>{data+=s})
+    process.stdin.resume()
     console.log('START')
-    setInterval(()=>{if(process.stdout.columns===108 && process.stdout.rows===32 && data.includes('中文')){
+    // Windows does not always deliver SIGWINCH. Read the console dimensions
+    // after refreshing Node 24’s cached window size.
+    const timeout=setTimeout(()=>process.exit(data.includes('中文')?26:25),10000)
+    const tick=setInterval(()=>{
+      if(!data.includes('中文'))return
+      process.stdout._refreshSize?.()
+      const [width,height]=process.stdout.getWindowSize()
+      if(width!==108 || height!==32)return
+      clearTimeout(timeout)
+      clearInterval(tick)
       console.log('TTY_OK')
       setTimeout(()=>process.exit(17),100)
-    }},100)
-  `],80,24)
+    },150)
+  `,{flag:'wx'})
+  const launch=windowsLaunch('pty',process.execPath,[script],80,24)
   const proc=spawn(launch.exe,launch.args,{cwd,env,windowsHide:true,stdio:'pipe'})
   const end=new Promise(resolve=>proc.once('close',resolve))
   let output='',error
   proc.on('error',e=>{error=e})
   proc.stdin.on('error',e=>{error=e})
   proc.stdout.setEncoding('utf8').on('data',s=>{output=(output+s).slice(-8192)})
-  proc.stderr.resume()
+  let bridgeError=false
+  proc.stderr.on('data',()=>{bridgeError=true})
+  async function checkExit(expected) {
+    const code=await end
+    const stage=({21:'stdout',22:'stdin',23:'stderr',24:'child error',25:'UTF-8 input',26:'resize',125:'bridge'})[code]
+    assert.equal(code,expected,'ConPTY '+(stage||'unexpected exit')+' code='+code+' bridgeError='+bridgeError)
+  }
   try{
     await until(()=>error||proc.exitCode!==null||output.includes('START'))
     if(error)throw error
-    assert.match(output,/START/)
+    if(proc.exitCode!==null)await checkExit(17)
+    assert.ok(output.includes('START'),'ConPTY missing START')
     proc.stdin.write(terminalSize(Buffer.from([0,108,0,32])))
     proc.stdin.write(terminalData('中文'))
     await until(()=>error||proc.exitCode!==null)
     if(error)throw error
-    assert.equal(await end,17)
-    assert.match(output,/TTY_OK/)
+    await checkExit(17)
+    assert.ok(output.includes('TTY_OK'),'ConPTY missing TTY_OK')
   }finally{
     if(proc.exitCode===null) proc.kill()
     await end
