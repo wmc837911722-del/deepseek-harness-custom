@@ -6,7 +6,7 @@
 
 ## 一键安装 DeepSeek Harness 定制插件
 
-当前源码构建的候选版新增 CodingNS。下方链接指向 GitHub 上一次正式发布的版本，具体插件以所下载的清单为准。
+[v1.1.3 正式版](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/tag/v1.1.3) 新增 CodingNS。Mac 包含 7 个插件，Windows 包含 6 个。首次安装和从 v1.1.0 升级都用下方安装包。
 
 | 平台 | 下载安装包 | 解压后双击 |
 | --- | --- | --- |

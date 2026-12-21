@@ -1,15 +1,25 @@
-## 一键安装 DeepSeek Harness 定制插件
+## 一键安装 DeepSeek Harness 定制插件 v1.1.3
+
+**只需下载与你的系统对应的一个 ZIP。** 首次安装与从 v1.1.0 升级使用同一入口。
 
 | 平台 | 下载安装包 | 解压后双击 |
 | --- | --- | --- |
-| Mac（Apple 芯片或 Intel） | [DeepSeek-Harness-Mac.zip](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/latest/download/DeepSeek-Harness-Mac.zip) | `Install.command` |
-| Windows 64 位 | [DeepSeek-Harness-Windows.zip](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/latest/download/DeepSeek-Harness-Windows.zip) | `Install.cmd` |
+| Mac（Apple 芯片或 Intel） | [DeepSeek-Harness-Mac.zip](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/download/v1.1.3/DeepSeek-Harness-Mac.zip) | `Install.command` |
+| Windows（64 位） | [DeepSeek-Harness-Windows.zip](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/download/v1.1.3/DeepSeek-Harness-Windows.zip) | `Install.cmd` |
 
-先安装官方 DeepSeek Harness Desktop **0.3.0-rc.4**，启动一次完成初始化。等待任务结束，从菜单或系统托盘完全退出。解压整个 ZIP，运行上表对应文件。看到安装成功后再打开 Harness。请保留安装目录里的其他文件。
+1. 安装官方 **DeepSeek Harness Desktop 0.3.0-rc.4**，至少启动一次完成初始化。安装包只包含定制插件。
+2. 等待任务结束，从菜单或系统托盘完全退出 Harness。**完整解压 ZIP**，保留同目录下的所有文件。
+3. 双击上表中的安装文件。看到“安装和校验完成”或“全部插件均已安装并通过校验”后，重新打开 Harness。
 
-安装器复用 Desktop 自带的 Node 和插件管理器，不需要管理员权限、Rust 或自行编译。首次安装可能联网获取 npm 依赖。若系统弹出安全提示，先核对下载来源及发布页的 `SHA256SUMS`。安装脚本和 Windows 辅助程序未做商业签名，无需关闭系统安全保护。
+安装器复用 Desktop 自带的 Node 和插件管理器，无需管理员权限、Rust 或手动编译。首次安装可能联网获取 npm 依赖。安装脚本和 Windows 辅助程序未做商业签名。如果系统弹出安全提示，请先核对下载来源和 [SHA256SUMS](https://github.com/wmc837911722-del/deepseek-harness-custom/releases/download/v1.1.3/SHA256SUMS)，保留系统安全保护。
 
-**当前候选版两端共有** Bots、IM、Codex CLI、Git 环境、多助手工作台和 CodingNS。上方的公开下载链接仍以 GitHub 实际发布的清单为准。Mac 另含侧栏插件。Codex 和其他助手需要各自的 CLI 及登录，微信等消息渠道需单独授权。Windows 包含 x64 和 ARM64 辅助程序，按 Desktop 进程架构选择。已适配的 Windows 官方客户端为 x64，ARM64 辅助程序不代表已验证原生 ARM64 客户端。macOS 窗口及原生操作能力依赖系统授权。
+## 本版变化
+
+- Mac 和 Windows 均包含 Bots、IM、Codex CLI、Git 环境、多助手工作台和新增的 CodingNS。Mac 另含侧栏插件。从 v1.1.0 标准安装升级会更新五个插件并新增 CodingNS。
+- 更多任务分派、消息处理、模型选择和会话恢复规则由 Rust/WebAssembly 执行。插件按需加载，实际内存占用会随使用场景变化。Windows 包内的 `Memory` 目录提供内存对比脚本。
+- Codex 等外部助手需要单独安装相应 CLI 并登录，微信等消息渠道需要授权。macOS 原生操作需系统授权。Windows 已验证 x64 客户端，随包提供 x64 和 ARM64 辅助程序，原生 ARM64 客户端尚未验证。
+
+[插件版本清单](https://github.com/wmc837911722-del/deepseek-harness-custom/blob/v1.1.3/docs/releases.md) · [本版源码](https://github.com/wmc837911722-del/deepseek-harness-custom/archive/refs/tags/v1.1.3.zip) · [CodingNS 构建说明](https://github.com/wmc837911722-del/deepseek-harness-custom/tree/v1.1.3/dsh-codingns) · [CodingNS 上游源码](https://github.com/jingyi0605/Codingns4DSH/tree/796c59ea257515673cb92adca0af287bbe5c9af6)
 
 ## 维护
 
