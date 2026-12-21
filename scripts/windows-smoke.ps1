@@ -7,8 +7,8 @@ $url = 'https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harne
 Invoke-WebRequest -Uri $url -OutFile $installer
 $expected = 'bf5ef14186bcc44253f8c718ec3e0f266acc3bf473f91da1e38ee002d1026353953bc016875d2dcc5a8429cf48e375e18bbb94e6bf4c5e96b3c8664402196cd8'
 if ((Get-FileHash -Algorithm SHA512 $installer).Hash -ne $expected) { throw 'Unexpected desktop binary' }
-& 7z e $installer '-r' 'app.7z' "-o$work" '-y' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Cannot extract installer' }
+& python scripts/windows_payload.py $installer (Join-Path $work 'app.7z')
+if ($LASTEXITCODE -ne 0) { throw 'Cannot verify embedded desktop archive' }
 $env:DSH_DESKTOP_DIR = Join-Path $work 'app'
 & 7z x (Join-Path $work 'app.7z') "-o$env:DSH_DESKTOP_DIR" '-y' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Cannot extract desktop' }
