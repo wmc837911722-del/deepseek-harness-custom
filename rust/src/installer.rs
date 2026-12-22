@@ -18,8 +18,11 @@ fn supported(name: &str, version: &str) -> bool {
             .is_some_and(|n| (from..=to).contains(&n))
     };
     match name {
-        CODINGNS => version == "0.3.0-rc.3" || range("0.3.0-rc.3+local.harness.", 1, 4),
-        BOTS => matches!(version, "1.1.0" | "1.1.1" | "1.1.2" | "1.1.3") || range("1.0.", 0, 21),
+        CODINGNS => version == "0.3.0-rc.3" || range("0.3.0-rc.3+local.harness.", 1, 5),
+        BOTS => {
+            matches!(version, "1.1.0" | "1.1.1" | "1.1.2" | "1.1.3" | "1.1.4")
+                || range("1.0.", 0, 21)
+        }
         IM => range("5.11.0+local.weixintickets.", 4, 13),
         CODEX => {
             matches!(version, "0.5.0" | "0.5.1" | "0.5.2" | "0.5.3" | "0.5.4")
@@ -210,6 +213,21 @@ mod tests {
         }
         let result = plan(&data).unwrap();
         assert_eq!(result["changes"], json!(COMMON));
+        assert_eq!(result["blocked"], json!([]));
+    }
+
+    #[test]
+    fn upgrade_from_v1_1_4() {
+        let mut data = sample();
+        for (name, version) in [
+            (BOTS, "1.1.4"),
+            (BENCH, "1.10.6"),
+            (CODINGNS, "0.3.0-rc.3+local.harness.5"),
+        ] {
+            data["installed"][name]["version"] = json!(version);
+        }
+        let result = plan(&data).unwrap();
+        assert_eq!(result["changes"], json!([BOTS, BENCH, CODINGNS]));
         assert_eq!(result["blocked"], json!([]));
     }
 

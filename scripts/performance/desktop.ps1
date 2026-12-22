@@ -23,7 +23,8 @@ function Assert-TemporaryPath([string]$Path) {
   }
   return $full
 }
-function Get-DesktopFrame([Diagnostics.Process]$App,[Diagnostics.Stopwatch]$Clock) {
+function Get-DesktopFrame([Diagnostics.Process]$App,[Diagnostics.Stopwatch]$Clock, [hashtable]$WindowState) {
+  $renderers = @()
   $App.Refresh()
   if ($App.HasExited) { throw 'early-exit' }
   if ($App.MainWindowHandle -eq [IntPtr]::Zero) { throw 'window-unavailable' }
@@ -55,6 +56,7 @@ function Get-DesktopFrame([Diagnostics.Process]$App,[Diagnostics.Stopwatch]$Cloc
     $p = Get-Process -Id $row.ProcessId
     try {
       if ($p.Path -ne $row.ExecutablePath -or $p.StartTime -lt $App.StartTime) { throw 'process-changed' }
+      if ($role -eq 'renderer') { $renderers += "$($p.Id)-$($p.StartTime.Ticks)" }
       $privateBytes = $p.PrivateMemorySize64
       $workingBytes = $p.WorkingSet64
       if ($privateBytes -le 0 -or $workingBytes -le 0) { throw 'invalid-counter' }
@@ -66,6 +68,12 @@ function Get-DesktopFrame([Diagnostics.Process]$App,[Diagnostics.Stopwatch]$Cloc
     } finally { $p.Dispose() }
   }
   if ($frame['main']['count'] -ne 1 -or $frame['renderer']['count'] -lt 1 -or $frame['host']['count'] -ne 1) { throw 'incomplete-tree' }
+  # Reject closed welcome windows or a replaced renderer. Keep IDs local.
+  $identity = ($renderers | Sort-Object) -join ','
+  if ($renderers.Count -ne 2 -or ($WindowState.identity -and $WindowState.identity -ne $identity)) {
+    throw 'renderer-changed'
+  }
+  $WindowState.identity = $identity
   return $frame
 }
 # Chromium may delay disk caching on an idle welcome screen. Observe it
@@ -122,10 +130,11 @@ function Measure-Desktop([string]$Variant,[int]$Round) {
     $app.BeginOutputReadLine()
     $app.BeginErrorReadLine()
     $entry.reason='sampling'
+    $windowState = @{}
     for ($second=30; $second -le 50; $second++) {
       $delay = [Math]::Max(0L, $second*1000L - $clock.ElapsedMilliseconds)
       if ($app.WaitForExit([int]$delay)) { throw 'early-exit' }
-      $frame = Get-DesktopFrame $app $clock
+      $frame = Get-DesktopFrame $app $clock $windowState
       if ($frame.elapsedMs -gt $second*1000L+750) { throw 'sampling-overrun' }
       $entry.samples.Add($frame)
     }
@@ -135,7 +144,7 @@ function Measure-Desktop([string]$Variant,[int]$Round) {
       im = Test-Path -LiteralPath (Join-Path $profileRoot 'integrations/dsh-im') -PathType Container
       workbench = Test-Path -LiteralPath (Join-Path $profileRoot 'agent-workbench') -PathType Container
     }
-    # 1.9.2 eagerly creates the workbench. Both Rust versions explicitly
+    # 1.9.2 eagerly creates the workbench. All Rust versions explicitly
     # defer opening storage until an authenticated request. Do not force a
     # request during idle measurements. Record the storage and UI signals
     # separately, and exercise actual history access in the workbench job.
@@ -177,8 +186,8 @@ try {
   $rootPrefix = $Root.TrimEnd('\')+'\'
   $exe = Assert-TemporaryPath (Join-Path $Root 'DeepSeek Harness.exe')
   $report.reason='incomplete'
-  foreach ($name in @('legacy','stable','next')) { Measure-Desktop $name 1 }
-  foreach ($name in @('next','stable','legacy')) { Measure-Desktop $name 2 }
+  foreach ($name in @('legacy','stable','previous','next')) { Measure-Desktop $name 1 }
+  foreach ($name in @('next','previous','stable','legacy')) { Measure-Desktop $name 2 }
   $report.status='ok'
   $report.reason=$null
 } catch {
@@ -186,7 +195,7 @@ try {
   $report.errorLine=$_.InvocationInfo.ScriptLineNumber
   if ($reason -notin @('unsupported-runner','not-temporary','linked-folder','existing-instance','missing-plugin','plugin-not-initialized',
     'early-exit','window-unavailable','window-unresponsive','invalid-counter','incomplete-tree',
-    'sampling-overrun','process-changed','shutdown-timeout')) { $reason='runner-error' }
+    'sampling-overrun','renderer-changed','process-changed','shutdown-timeout')) { $reason='runner-error' }
   if ($reason -in @('unsupported-runner','window-unavailable','existing-instance')) { $report.status='unavailable' }
   $report.reason=$reason
   if ($report.runs.Count -and $report.runs[-1].status -ne 'ok') {

@@ -15,7 +15,7 @@ from adapt import adapt, POLICIES
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 CLIENT = runpy.run_path(str(ROOT / 'dsh-plugin-agent-workbench/scripts/codingns-package.py'))
-VERSION = '0.3.0-rc.3+local.harness.5'
+VERSION = '0.3.0-rc.3+local.harness.6'
 BUNDLE = 'data/build/dist/client/bundle.js'
 
 

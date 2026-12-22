@@ -1,6 +1,8 @@
 # Codingns4DSH 本地适配
 
-上游为 `@jingyi0605/codingns4dsh@0.3.0-rc.3`，许可证为 GPL-3.0-or-later。当前本地构建为 `0.3.0-rc.3+local.harness.5`。构建时校验完整 npm 压缩包的 SHA-512，再按具名函数替换。校验失败或上游不匹配时停止。安装包与对应源码应一并提供。
+上游为 `@jingyi0605/codingns4dsh@0.3.0-rc.3`，许可证为 GPL-3.0-or-later。当前本地构建为 `0.3.0-rc.3+local.harness.6`。构建时校验完整 npm 压缩包的 SHA-512，再按具名函数替换。校验失败或上游不匹配时停止。安装包与对应源码应一并提供。
+
+WebRTC、Markdown 和 YAML 依赖延后到对应功能首次调用时加载。完整安装依赖后可运行 `node dsh-codingns/test/verify-lazy.mjs <插件安装目录>` 验证加载时机及离线调用。
 
 在仓库根目录运行以下命令。使用已安装的 Python 3.12+、Node 22.19+、稳定版 Rust 和 wasm32-unknown-unknown 目标。
 
@@ -8,7 +10,7 @@
 npm pack @jingyi0605/codingns4dsh@0.3.0-rc.3 --ignore-scripts
 python3 -B dsh-codingns/build.py jingyi0605-codingns4dsh-0.3.0-rc.3.tgz dist
 mkdir -p dist/codingns-test
-tar -xzf dist/jingyi0605-codingns4dsh-0.3.0-rc.3+local.harness.5.tgz -C dist/codingns-test
+tar -xzf dist/jingyi0605-codingns4dsh-0.3.0-rc.3+local.harness.6.tgz -C dist/codingns-test
 node dsh-codingns/test/verify.mjs dist/codingns-test/package
 ```
 

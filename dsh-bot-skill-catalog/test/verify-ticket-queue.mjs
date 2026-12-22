@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 const load = name => import(pathToFileURL(resolve(process.argv[2], 'lib', name)));
 const { createTicketQueue } = await load('ticket-queue.mjs');
-const { createSlots } = await load('tickets.mjs');
+const { createSlots, createTickets } = await load('tickets.mjs');
 
 function fixture(overrides = {}) {
   const slots = createSlots(2);
@@ -183,4 +185,54 @@ test('compact admission matches the JSON contract across duplicate, held, ended 
     }));
     assert.deepEqual(planQueue(queue, max, used), rustCall('bots.queue.plan', { queue, max, used }));
   }
+});
+
+test('admission checks the roster once, then observes changes on the next wake', async () => {
+  const roster = new Set(['first', 'second']);
+  const stopped = [];
+  let scans = 0, lookups = 0;
+  const f = fixture({
+    store: {
+      list() { scans++; return [...roster].map(id => ({ id })); },
+      get(id) { lookups++; return roster.has(id); },
+    },
+    stop(t) { stopped.push(t.id); t.ended = true; },
+  });
+  for (const botId of roster) f.jobs.set(botId, { id: botId, botId });
+  await Promise.all([f.pump(), f.pump()]);
+  assert.deepEqual(f.arrivals, ['first', 'second']);
+  assert.deepEqual([scans, lookups], [1, 0]);
+  f.slots.release('first');
+  roster.delete('first');
+  f.jobs.set('missing', { id: 'missing', botId: 'first' });
+  f.jobs.set('replacement', { id: 'replacement', botId: 'third' });
+  const pass = f.pump();
+  roster.add('third'); // Recheck a would-be stop before ending a ticket.
+  await pass;
+  assert.deepEqual(stopped, ['missing']);
+  assert.deepEqual([scans, lookups], [2, 2]);
+  await f.pump();
+  assert.deepEqual(f.arrivals, ['first', 'second', 'replacement']);
+  assert.deepEqual([scans, lookups], [3, 2]);
+});
+
+test('ticket writes recover missing directories and retry failed atomic replacements', t => {
+  const root = mkdtempSync(join(tmpdir(), 'queue-store-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'nested', 'bots');
+  const tickets = createTickets(dir);
+  const { id } = tickets.create({ title: 'test', botId: 'worker' });
+  const read = () => JSON.parse(readFileSync(tickets.file, 'utf8')).tickets[0];
+  assert.equal(read().id, id);
+  renameSync(dir, join(root, 'moved'));
+  tickets.start(id, { sessionId: 'agent' });
+  assert.equal(read().sessionId, 'agent');
+  const tmp = tickets.file + '.tmp';
+  mkdirSync(tmp);
+  tickets.end(id, { by: 'user', outcome: 'stopped' });
+  assert.equal(tickets.flush(), false);
+  assert.equal(read().ended, undefined);
+  renameSync(tmp, join(root, 'obstruction'));
+  assert.equal(tickets.flush(), true);
+  assert.equal(read().ended.outcome, 'stopped');
 });

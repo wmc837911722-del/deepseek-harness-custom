@@ -26,6 +26,7 @@ async function sample(apply, latency) {
     mkdirSync(cache, { recursive: true });
     writeFileSync(join(cache, 'seeded'), '');
     const received = [];
+    let firstStart, lastStart, lastDone, maxWait = 0;
     let active = 0, peak = 0;
     const agents = new Map();
     const services = {
@@ -33,7 +34,12 @@ async function sample(apply, latency) {
       sessionController: {
         async resolveAgent(id) {
           peak = Math.max(peak, ++active);
+          const begin = performance.now();
+          firstStart ??= begin;
+          lastStart = begin;
           if (latency) await wait(latency);
+          lastDone = performance.now();
+          maxWait = Math.max(maxWait, lastDone - begin);
           active--;
           const instance = { session: { id, snapshotEvents: () => [] }, ctx: { get() {} },
             status: 'idle', pending: [], steer(message) { received.push([id, message.id]); } };
@@ -56,7 +62,10 @@ async function sample(apply, latency) {
     const { user, system } = process.cpuUsage(cpu);
     assert.equal(api.slots.count(), tickets);
     assert.deepEqual(received.sort(), work.map(t => ['ticket-' + t.id, 'bots:assign:' + t.id]).sort());
-    return { elapsed, cpuMs: (user + system) / 1000, peak };
+    assert.ok(firstStart >= start && lastDone >= lastStart);
+    return { elapsed, lookupSpanMs: lastDone - firstStart, launchSpreadMs: lastStart - firstStart,
+      maxWaitMs: maxWait, frontMs: firstStart - start, tailMs: elapsed - (lastDone - start),
+      cpuMs: (user + system) / 1000, peak };
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -82,6 +91,8 @@ try {
       syntheticLookupMs: lookupMs, results: times.map((rows, i) => ({
         version: builds[i].version, assignmentsVerified: rows.length * tickets,
         wallMs: metrics(rows.map(r => r.elapsed)), cpuMs: metrics(rows.map(r => r.cpuMs)),
+        ...Object.fromEntries(['lookupSpanMs', 'launchSpreadMs', 'maxWaitMs', 'frontMs', 'tailMs']
+          .map(key => [key, metrics(rows.map(row => row[key]))])),
         peakLookups: Math.max(...rows.map(r => r.peak)),
       })),
     });

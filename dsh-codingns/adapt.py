@@ -453,7 +453,38 @@ def reexport(name):
     return change
 
 
+def lazy_module(package, binding, *usages):
+    # Keep synchronous upstream APIs synchronous on the pinned Desktop Node.
+    # Do not cache failures or load optional features during global registration.
+    def change(m):
+        line = f"import {{ {binding} }} from '{package}';"
+        if m.text.count(line) != 1:
+            raise ValueError('Import changed: ' + line)
+        m.text = m.text.replace(line, "import { createRequire as createFeatureRequire } from 'node:module';\n"
+                                "const loadFeature = createFeatureRequire(import.meta.url);")
+        for token in usages:
+            if m.text.count(token) != 1:
+                raise ValueError('Call site changed: ' + token)
+            m.text = m.text.replace(token, f"loadFeature('{package}').{token}")
+    return change
+
+
+def relay(m):
+    # Construct both WebRTC classes from one package instance on first use.
+    lazy_module('werift', 'RTCCertificate, RTCDtlsTransport, RTCPeerConnection',
+                'RTCDtlsTransport.SetupCertificate()')(m)
+    line = '    return ({ iceServers, iceTransportPolicy }) => {'
+    if m.text.count(line) != 1:
+        raise ValueError('Unknown relay factory')
+    m.text = m.text.replace(line, line + "\n        const { RTCCertificate, RTCPeerConnection } = loadFeature('werift');")
+
+
 POLICIES = {
+    ROOT + 'relay-tunnel-runtime.js': relay,
+    ROOT + 'features/session-translation-protection.js': lazy_module('mdast-util-from-markdown', 'fromMarkdown', 'fromMarkdown(value)'),
+    CLI + 'codex-file-citations.js': lazy_module('mdast-util-from-markdown', 'fromMarkdown', 'fromMarkdown(this.source)'),
+    CLI + 'skill-filesystem.js': lazy_module('yaml', 'parseDocument', 'parseDocument(source)'),
+    CLI + 'zcode-update.js': lazy_module('yaml', 'parse', "parse(Buffer.concat(chunks).toString('utf8'))"),
     ROOT + 'roles/store.js': roles,
     CLI + 'registry.js': registry,
     CLI + 'feature.js': feature,

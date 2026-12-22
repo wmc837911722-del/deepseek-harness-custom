@@ -92,7 +92,7 @@ test('packaged desktop factory mounts xterm only on demand and releases its styl
   await toggle()
   assert.equal(tool.querySelector('pre'),null)
   await act(async()=>visible(false))
-  assert.equal(document.querySelector('.wb-post'),null)
+  assert.equal(document.querySelector('.wb-tool'),tool)
   await act(async()=>visible(true))
   assert.equal(document.querySelectorAll('.wb-post.user').length,55)
   assert.match(css(),/\.wb-body/)
@@ -318,6 +318,8 @@ test('minimize evicts chat details even across an in-flight sync; PTYs keep poll
   gate=Promise.withResolvers()
   await act(async()=>t.mock.timers.tick(85))
   await act(async()=>visible(false))
+  assert.ok(feed.board.details.a)
+  await act(async()=>t.mock.timers.tick(8000))
   assert.deepEqual(Object.keys(feed.board.details),['b'])
   await act(async()=>{gate.resolve();gate=null})
   assert.deepEqual(Object.keys(feed.board.details),['b'])
@@ -326,4 +328,69 @@ test('minimize evicts chat details even across an in-flight sync; PTYs keep poll
   await act(async()=>visible(true))
   assert.equal(calls.at(-1)[0].rev,undefined)
   assert.equal(feed.board.details.a.items[0].text,'history')
+})
+
+test('quick resume revalidates revisions and retains unchanged panes until a full hidden interval',async t=>{
+  const {root,visible}=await screen(t)
+  t.mock.timers.enable({apis:['setTimeout','Date']})
+  const calls=[]
+  let feed,rev=1
+  async function rpc(method,{views}={}){
+    if(method==='scan')return
+    calls.push(views)
+    return {instance:'test',serial:rev,tabs:[
+      {id:'a',open:true,mode:'chat',rev},
+      ...(rev===1?[]:[{id:'new',open:true,mode:'chat'}])
+    ],details:views[0].rev===rev?{}:{a:{rev,items:[{text:'v'+rev}]}}}
+  }
+  function View(){feed=useFeed(rpc,['a']);return null}
+  await act(async()=>root.render(el(View)))
+  const first=feed.board.details.a
+  await act(async()=>visible(false))
+  await act(async()=>t.mock.timers.tick(7999))
+  assert.equal(calls.length,1)
+  await act(async()=>visible(true))
+  assert.equal(calls.at(-1)[0].rev,1)
+  await act(async()=>t.mock.timers.tick(1))
+  assert.equal(feed.board.details.a,first)
+  await act(async()=>visible(false))
+  rev++
+  await act(async()=>visible(true))
+  assert.equal(feed.board.details.a.items[0].text,'v2')
+  assert.equal(feed.board.tabs[1].id,'new')
+  await act(async()=>visible(false))
+  await act(async()=>t.mock.timers.tick(8000))
+  assert.deepEqual(feed.board.details,{})
+  await act(async()=>visible(true))
+  assert.equal(calls.at(-1)[0].rev,undefined)
+  assert.equal(feed.board.details.a.items[0].text,'v2')
+  await act(async()=>visible(false))
+  t.mock.timers.setTime(Date.now()+10000)
+  await act(async()=>visible(true))
+  assert.equal(calls.at(-1)[0].rev,undefined,'discard expired data even if timers were suspended')
+})
+
+test('hidden panes evict large transcripts, approval requests and chats invalidated by PTY sync',async t=>{
+  const {root,visible}=await screen(t)
+  t.mock.timers.enable({apis:['setTimeout']})
+  const details={
+    many:{rev:1,items:Array(129).fill({text:'msg'})},
+    ask:{rev:1,items:[],approvals:[{id:1}]},
+    warm:{rev:1,items:[{text:'old'}]},
+    term:{rev:1,generation:'g',chunk:'hi',end:2}
+  }
+  let feed,rev=1
+  async function rpc(method,{views}={}){
+    if(method==='scan')return
+    return {instance:'test',serial:rev,tabs:Object.keys(details).map(id=>({
+      id,open:true,rev:id==='warm'?rev:1,mode:id==='term'?'terminal':'chat',active:id==='term'
+    })),details:Object.fromEntries(views.map(({id})=>[id,details[id]]))}
+  }
+  function View(){feed=useFeed(rpc,Object.keys(details));return null}
+  await act(async()=>root.render(el(View)))
+  await act(async()=>visible(false))
+  assert.deepEqual(Object.keys(feed.board.details),['warm','term'])
+  rev++
+  await act(async()=>t.mock.timers.tick(85))
+  assert.deepEqual(Object.keys(feed.board.details),['term'])
 })

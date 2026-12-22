@@ -1,4 +1,4 @@
-// Three independent, empty Desktop profiles, installed by profile.py.
+// Four independent, empty Desktop profiles, installed by profile.py.
 // No credentials, client automation, remote requests or real conversations.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 const me = fileURLToPath(import.meta.url)
 const [root, output, variant, kind] = process.argv.slice(2)
 const modules = v => resolve(root, v, 'profiles/desktop/node_modules')
-const names = ['legacy','stable','next']
+const names = ['legacy','stable','previous','next']
 const flags = { encoding:'utf8', timeout:90000 }
 const codex = 'dsh-plugin-codex-cli'
 const cn = '@jingyi0605/codingns4dsh'
@@ -189,6 +189,11 @@ async function memoryCase() {
   await load(bots,'index.js')
   await cli('session-store')
   await cli('background-turn')
+  if (kind==='hostExtras') {
+    await load(cn,'data/build/dist/host/relay-tunnel-runtime.js')
+    await cli('skill-filesystem')
+    await cli('codex-file-citations')
+  }
   const plugin=await load(im,'lib/index.js')
   assert.equal(typeof plugin.createImHostPlugin,'function')
   const importMs=performance.now()-t
@@ -201,10 +206,10 @@ async function memoryCase() {
 }
 
 if (variant) {
-  const sample=kind==='host'?await memoryCase():kind==='project'?await projectionCase():await timeCase()
+  const sample=kind.startsWith('host')?await memoryCase():kind==='project'?await projectionCase():await timeCase()
   console.log(JSON.stringify(sample))
 } else {
-  const rounds=Number(process.env.PERF_ROUNDS||6)
+  const rounds=Number(process.env.PERF_ROUNDS||8)
   assert(Number.isInteger(rounds)&&rounds>0)
   const dir=mkdtempSync(join(tmpdir(),'dsh-offline-'))
   const opts={...flags,env:{...process.env,HOME:dir,USERPROFILE:dir,DSH_HOME:dir,CODINGNS4DSH_STATE_DIR:dir,DSH_TELEMETRY_MODE:'OFF'}}
@@ -212,25 +217,27 @@ if (variant) {
   for(const v of names) stats.versions[v]=Object.fromEntries([bots,im,codex,cn,bench,'dsh-plugin-git-env'].map(p=>
     [p,JSON.parse(readFileSync(join(modules(v),p,'package.json'))).version]))
   try {
-    for (const key of ['host','events','directory','session','scan','append','project','recover']) {
-      const rows=stats.results[key]={legacy:[],stable:[],next:[]}
+    for (const key of ['host','hostExtras','events','directory','session','scan','append','project','recover']) {
+      const rows=stats.results[key]=Object.fromEntries(names.map(v=>[v,[]]))
       for (let i=0;i<rounds;i++) {
-        const order=names.slice(i%3).concat(names.slice(0,i%3))
-        for (const v of i%2 ? order.reverse() : order) {
+        const order=names.slice(i%names.length).concat(names.slice(0,i%names.length))
+        for (const v of Math.floor(i/names.length)%2 ? order.reverse() : order) {
           const row=JSON.parse(execFileSync(process.execPath,['--expose-gc',me,resolve(root),'-',v,key],opts))
           rows[v].push(row)
         }
-        if(key!=='host') assert.equal(new Set(names.map(v=>rows[v][i].hash)).size,1,'output mismatch '+key)
+        if(!key.startsWith('host')) assert.equal(new Set(names.map(v=>rows[v][i].hash)).size,1,'output mismatch '+key)
       }
       console.log(key,'checked')
       writeFileSync(output,JSON.stringify(stats,null,2))
     }
     const path=fileURLToPath(new URL('../../dsh-bot-skill-catalog/test/benchmark-queue.mjs',import.meta.url))
-    for(let i=0;i<rounds;i++) {
-      const pair=i%2 ? ['stable','next'] : ['legacy','next']
-      if(i%4>=2)pair.reverse()
+    const references=names.slice(0,-1)
+    for(let i=0;i<rounds*references.length;i++) {
+      const pair=[references[i%references.length],'next']
+      if(i%2)pair.reverse()
       const data=JSON.parse(execFileSync(process.execPath,[path,...pair.map(v=>join(modules(v),bots))],opts))
       stats.queue.push({pair,data})
+      if((i+1)%references.length===0) writeFileSync(output,JSON.stringify(stats,null,2))
     }
     writeFileSync(output,JSON.stringify(stats,null,2))
   } finally { rmSync(dir,{recursive:true,force:true}) }

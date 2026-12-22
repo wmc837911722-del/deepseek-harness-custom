@@ -77,11 +77,20 @@ export function createTicketQueue({ tickets, store, slots, parkedOf, enabled, st
   function admit(attempted) {
     const started = [];
     if (!enabled()) return started;
-    const queue = tickets.open().map(t => ({
-      id: t.id, busy: active.has(t.id), attempted: attempted.has(t.id), started: Boolean(t.startedAt), ended: Boolean(t.ended),
-      held: slots.holds(t.id), available: Boolean(store.get(t.botId)),
-      human: parkedOf(t).map(message => Boolean(message.human)),
-    }));
+    // store.get() checks the roster file's mtime on every call. Take one
+    // snapshot per admission, never across awaits or a subsequent wake.
+    let roster;
+    const queue = [];
+    for (const t of tickets.open()) {
+      if (active.has(t.id) || attempted.has(t.id)) continue;
+      const started = Boolean(t.startedAt);
+      if (!started && !roster && store.list) roster = new Set(store.list().map(bot => bot.id));
+      queue.push({
+        id: t.id, started, ended: Boolean(t.ended), held: slots.holds(t.id),
+        available: !started && (roster ? roster.has(t.botId) : Boolean(store.get(t.botId))),
+        human: parkedOf(t).map(message => Boolean(message.human)),
+      });
+    }
     if (queue.length) {
       const plan = planQueue(queue, slots.max(), slots.count());
       for (const { index, action, human } of plan) {

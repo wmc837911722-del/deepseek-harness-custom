@@ -1,13 +1,13 @@
 import React, {useEffect,useLayoutEffect,useRef,useState} from 'react'
-import { ArrowUp, Square, ShieldAlert, ChevronDown, Folder, FilePlus2, Copy, Check } from 'lucide-react'
+import { ArrowUp, Square, ShieldAlert, Folder, FilePlus2, Check } from 'lucide-react'
 import { Logo, Btn } from './common.jsx'
 
 // No generated HTML, remote images or executable links from an agent.
 function Reply({text}){
-  return text.split(/(\x60\x60\x60[^\n]*\n[\s\S]*?\x60\x60\x60)/g).map((s,i)=>i%2
+  return text.split(/(\x60\x60\x60[^\n]*\n[\s\S]*?\x60\x60\x60)/g).flatMap((s,i)=>i%2
     ? <pre key={i}>{s.slice(s.indexOf('\n')+1,-3)}</pre>
-    : <span key={i}>{s.split(/(\*\*[^*\n]+\*\*|\x60[^\x60\n]+\x60)/g).map((v,j)=>j%2 ?
-      v.startsWith('*') ? <strong key={j}>{v.slice(2,-2)}</strong> : <code key={j}>{v.slice(1,-1)}</code> : v)}</span>)
+    : s.split(/(\*\*[^*\n]+\*\*|\x60[^\x60\n]+\x60)/g).map((v,j)=>j%2 ?
+      v.startsWith('*') ? <strong key={i+'-'+j}>{v.slice(2,-2)}</strong> : <code key={i+'-'+j}>{v.slice(1,-1)}</code> : v))
 }
 
 // Large tool outputs are common. Defer their DOM text node until expanded
@@ -15,7 +15,7 @@ function Reply({text}){
 function Tool({text}) {
   const [open,setOpen]=useState(false)
   return <details className="wb-tool" onToggle={e=>setOpen(e.currentTarget.open)}>
-    <summary><ChevronDown size={13}/>{text.slice(0,96).split('\n',1)[0]}</summary>
+    <summary>{text.slice(0,96).split('\n',1)[0]}</summary>
     {open && <pre>{text}</pre>}
   </details>
 }
@@ -28,10 +28,10 @@ const Message=React.memo(function Message({type,text,agentId,agentName,notify}){
   if (type!=='text') return <div className={'wb-post '+type}>{text}</div>
   return <div className="wb-answer">
     <header><Logo agent={agentId} size={16}/>{agentName}
-      <Btn title="复制回复" onClick={async()=>{
+      <button className="wb-icon wb-copy" title="复制回复" aria-label="复制回复" onClick={async()=>{
         try {await navigator.clipboard.writeText(text);setCopied(true);setTimeout(()=>setCopied(false),1400)}
         catch {notify('无法复制，可以手动选择文本。')}
-      }}>{copied?<Check size={14}/>:<Copy size={14}/>}</Btn>
+      }}>{copied && <Check size={14}/>}</button>
     </header>
     <div className="wb-post"><Reply text={text}/></div>
   </div>

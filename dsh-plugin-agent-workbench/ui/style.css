@@ -112,12 +112,16 @@
 .wb-center p{margin:3px 0 0}
 .wb-answer header{font-weight:560;font-size:12px;margin-bottom:4px}
 .wb-answer header .wb-icon{margin-left:auto}
+.wb-copy:empty{position:relative}
+.wb-copy:empty::before,.wb-copy:empty::after{content:"";position:absolute;width:9px;height:9px;border:1.2px solid;border-radius:2px}
+.wb-copy:empty::before{transform:translate(-2px,-2px);clip-path:polygon(0 0,100% 0,100% 35%,35% 35%,35% 100%,0 100%)}
+.wb-copy:empty::after{transform:translate(2px,2px)}
 .wb-post{font-size:14px;line-height:1.74;white-space:pre-wrap;overflow-wrap:anywhere}
 .wb-post.user{border-radius:14px 14px 3px 14px;padding:9px 13px;background:var(--wb-sel);align-self:flex-end;max-width:93%}
 .wb-post.error,.wb-alert{color:var(--wb-bad)}
 .wb-post.status,.wb-pulse,.wb-tool{color:var(--wb-muted);font-size:12px}
 .wb-tool summary{cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;list-style:none}
-.wb-tool svg{display:inline;vertical-align:middle}
+.wb-tool summary::before{content:"";display:inline-block;width:5px;height:5px;border:solid currentColor;border-width:0 1px 1px 0;transform:translateY(-2px) rotate(45deg);margin:0 4px}
 .wb-feed pre,.wb-ask pre,.wb-post code{font:12px/1.6 Menlo,monospace;background:var(--wb-panel);padding:9px;overflow:auto;max-height:420px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere}
 .wb-post code{padding:2px 4px}
 .wb-compose{margin:10px 14px 15px;border:1px solid var(--wb-border);border-radius:13px;padding:10px 11px 8px;box-shadow:0 2px 10px #00000008;flex:none}

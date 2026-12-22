@@ -1,9 +1,10 @@
-name: Windows plugin comparison
+name: Windows four-version plugin comparison
 on:
   push:
-    branches: [perf/v1.1.4-three-way]
+    branches: [perf/v1.1.5-four-way]
 permissions:
   contents: read
+  actions: read
 
 jobs:
   inputs:
@@ -24,7 +25,14 @@ jobs:
         with:
           go-version: '1.26.x'
           cache-dependency-path: dsh-plugin-agent-workbench/windows/bridge/go.sum
-      - name: Build both source revisions with pinned upstream inputs
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: temporary-inputs
+          run-id: 50959280233
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/baseline114
+      - name: Build candidate and baselines with pinned upstream inputs
         shell: bash
         run: |
           set -euo pipefail
@@ -39,6 +47,19 @@ jobs:
           python3 -B scripts/release.py dist --bots "$bots" --im "$RUNNER_TEMP/im.tgz" --codingns "$coding"
           curl --fail --location --retry 3 --proto '=https' -o dist/stable.zip 'https://github.com/wmc837911722-del/deepseek-harness-custom/releases/download/v1.1.3/DeepSeek-Harness-Windows.zip'
           echo 'ae7dec5fc019c980329c95573c725c4e0ef799ccc782284573fad9f3b918963d  dist/stable.zip' | sha256sum --check -
+          previous="$RUNNER_TEMP/baseline114/DeepSeek-Harness-Windows.zip"
+          if [ -f "$previous" ]; then
+            echo "bdd25b74247e4841fad81ca948d511f34d19e745e536af6f58435cdc68645421  $previous" | sha256sum --check -
+            cp "$previous" dist/previous.zip
+          else
+            # The original benchmark artifact expires. Rebuild the same source when needed.
+            mkdir "$RUNNER_TEMP/source114"
+            git archive 1b8fea9b643edbb7b62cb6fe6fdceedd989dae28 | tar -xf - -C "$RUNNER_TEMP/source114"
+            (cd "$RUNNER_TEMP/source114"
+             npm ci --prefix dsh-plugin-agent-workbench --ignore-scripts --include=dev
+             python3 -B scripts/release.py "$RUNNER_TEMP/build114" --bots "$bots" --im "$RUNNER_TEMP/im.tgz" --codingns "$coding")
+            cp "$RUNNER_TEMP/build114/DeepSeek-Harness-Windows.zip" dist/previous.zip
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: temporary-inputs
@@ -46,6 +67,7 @@ jobs:
           path: |
             dist/DeepSeek-Harness-Windows.zip
             dist/stable.zip
+            dist/previous.zip
             dist/legacy/
 
   windows:
@@ -70,8 +92,10 @@ jobs:
           $profiles = Join-Path $env:TEMP 'perf-profiles'
           $stable = Join-Path $env:RUNNER_TEMP 'baseline'
           Expand-Archive -LiteralPath 'dist/stable.zip' -DestinationPath $stable
-          $folders = @{legacy='dist/legacy';stable=(Join-Path $stable 'DeepSeek-Harness-Windows/installer');next=(Join-Path $payload 'installer')}
-          foreach ($v in @('legacy','stable','next')) {
+          $previous = Join-Path $env:RUNNER_TEMP 'baseline114'
+          Expand-Archive -LiteralPath 'dist/previous.zip' -DestinationPath $previous
+          $folders = @{legacy='dist/legacy';stable=(Join-Path $stable 'DeepSeek-Harness-Windows/installer');previous=(Join-Path $previous 'DeepSeek-Harness-Windows/installer');next=(Join-Path $payload 'installer')}
+          foreach ($v in @('legacy','stable','previous','next')) {
             foreach ($name in @($v, "$v-second")) {
               $homeDir = Join-Path $profiles $name
               & python -B scripts/performance/profile.py $env:DSH_DESKTOP_DIR $homeDir $folders[$v]
@@ -84,6 +108,8 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "Profile ACL failed for $name" }
             }
           }
+          & $runtime dsh-codingns/test/verify-lazy.mjs (Join-Path $profiles 'next/profiles/desktop/node_modules/@jingyi0605/codingns4dsh')
+          if ($LASTEXITCODE -ne 0) { throw 'Deferred dependency check failed' }
           "PERF_DESKTOP=$env:DSH_DESKTOP_DIR" >> $env:GITHUB_ENV
           "PERF_NODE=$runtime" >> $env:GITHUB_ENV
           "PERF_PROFILES=$profiles" >> $env:GITHUB_ENV

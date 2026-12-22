@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 
+// Reuse only small, already mounted transcripts across a quick app switch.
+// Never keep an actionable approval in a minimized chat.
+const graceMs = 8000
+function reusable(detail){
+  if(detail.approvals?.length || !detail.items || detail.items.length>128)return false
+  let chars=0
+  for(const item of detail.items)if((chars+=item.text.length)>256000)return false
+  return true
+}
+
 const empty = () => ({projects:[],tabs:[],agents:[],details:{}})
 export function mergeFrame(old, frame, panes){
   const base = old.instance === frame.instance ? old : empty()
@@ -14,8 +24,13 @@ export function mergeFrame(old, frame, panes){
     details[id] = {...meta, content, lost:delta.lost || (!reset && prev.lost)}
   }
   if (frame.tabs) {
-    const open = new Set(frame.tabs.filter(t=>t.open).map(t=>t.id))
-    for (const id of Object.keys(details)) if (!open.has(id)) delete details[id]
+    // A PTY poll can observe a hidden chat changing before its next read.
+    const tabs=new Map(frame.tabs.map(t=>[t.id,t]))
+    for(const [id,saved] of Object.entries(details)){
+      const tab=tabs.get(id)
+      if(!tab?.open || (tab.mode==='chat' && (!saved.items || (tab.rev!=null && tab.rev!==saved.rev)))
+        || (tab.mode==='terminal' && saved.items))delete details[id]
+    }
   }
   return {...base,...frame,details}
 }
@@ -47,19 +62,31 @@ export function useFeed(rpc, panes) {
     const mountedTerminal=activeOnly=>state.current.tabs.some(
       t=>t.mode==='terminal'&&(!activeOnly||t.active)&&ids.current.includes(t.id))
     const needed=()=>document.visibilityState!=='hidden'||mountedTerminal(true)
-    // Minimized chat panes need neither a transcript nor its rendered tree.
-    // A mounted PTY still needs its generation and cursor offsets. Use the
-    // latest frame to distinguish them even during a chat/terminal switch.
+    // Hidden chat never requests data. A PTY still needs cursor updates.
     const wanted=(requested,tabs)=>document.visibilityState!=='hidden' ? requested :
       requested.filter(id=>tabs.find(t=>t.id===id)?.mode!=='chat')
-    function visibility(){
+    let eviction,expires
+    function prune(keepWarm){
       const current=state.current
-      const keep=wanted(ids.current,current.tabs)
       const entries=Object.entries(current.details)
-      if(entries.some(([id])=>!keep.includes(id))){
-        const details=Object.fromEntries(entries.filter(([id])=>keep.includes(id)))
-        state.current={...current,details}
+      const keep=entries.filter(([id,detail])=>{
+        const tab=current.tabs.find(t=>t.id===id)
+        return tab?.mode==='terminal'||(keepWarm && tab?.mode==='chat' && reusable(detail))
+      })
+      if(entries.length!==keep.length){
+        state.current={...current,details:Object.fromEntries(keep)}
         setBoard(state.current)
+      }
+      return keep.some(([,detail])=>detail.items)
+    }
+    function visibility(){
+      clearTimeout(eviction)
+      // A sleeping laptop can resume before its suspended timers run.
+      if(expires && Date.now()>=expires)prune(false)
+      expires=undefined
+      if(document.visibilityState==='hidden' && prune(true)){
+        expires=Date.now()+graceMs
+        eviction=setTimeout(()=>{expires=undefined;prune(false)},graceMs)
       }
       void poll()
     }
@@ -125,6 +152,7 @@ export function useFeed(rpc, panes) {
     return ()=>{
       alive=false
       clearTimeout(timer)
+      clearTimeout(eviction)
       document.removeEventListener('visibilitychange',visibility)
     }
   },[rpc])

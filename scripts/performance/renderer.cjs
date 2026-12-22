@@ -74,7 +74,7 @@ async function main(){
   results.firstCpuMs=Object.values(process.cpuUsage(t)).reduce((a,b)=>a+b,0)/1000
   await sample('first')
   assert.equal(visits,4)
-  assert.equal(count(document,'wb-answer'),side==='next'?144:360)
+  assert.equal(count(document,'wb-answer'),['previous','next'].includes(side)?144:360)
   async function visible(yes){
     await act(()=>{Object.defineProperty(document,'visibilityState',{configurable:true,value:yes?'visible':'hidden'})
       document.dispatchEvent(new window.Event('visibilitychange'))})
@@ -85,7 +85,17 @@ async function main(){
   await visible(true)
   results.restoreCpuMs=Object.values(process.cpuUsage(r)).reduce((a,b)=>a+b,0)/1000
   await sample('back')
-  assert.equal(count(document,'wb-answer'),side==='next'?144:360)
+  assert.equal(count(document,'wb-answer'),['previous','next'].includes(side)?144:360)
+  if (process.argv[4]==='long') {
+    await visible(false)
+    await new Promise(resolve=>setTimeout(resolve,8150))
+    await sample('longHidden')
+    const before=process.cpuUsage()
+    await visible(true)
+    results.longRestoreCpuMs=Object.values(process.cpuUsage(before)).reduce((a,b)=>a+b,0)/1000
+    await sample('longBack')
+    assert.equal(count(document,'wb-answer'),['previous','next'].includes(side)?144:360)
+  }
   await mount(false)
   await sample('closed')
   await new Promise(r=>setTimeout(r,400))

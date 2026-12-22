@@ -133,6 +133,7 @@ def verify(modules, work, logs):
     shutil.copytree(ROOT / CODEX / "test", modules / CODEX / "test")
     run("codex", "node", "--test", *sorted((modules / CODEX / "test").glob("*.test.mjs")))
     run("codingns", "node", ROOT / "dsh-codingns/test/verify.mjs", modules / CODINGNS)
+    run("codingns-lazy", "node", ROOT / "dsh-codingns/test/verify-lazy.mjs", modules / CODINGNS)
     run("im-lazy", "node", ROOT / "dsh-weixin-ticket-replies/test/verify-lazy-host.mjs", im)
     run("im", "node", "--test", *sorted((ROOT / "dsh-weixin-ticket-replies/test").glob("*.test.mjs")))
     shutil.copytree(ROOT / GIT / "test", modules / GIT / "test")

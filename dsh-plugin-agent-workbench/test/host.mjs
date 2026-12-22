@@ -224,3 +224,31 @@ test('idle history stays compact on restore and repeated sync; reopening, rename
   const items=JSON.parse(readFileSync(restored.file(id),'utf8')).items
   assert.deepEqual(items.map(item=>item.text),[text,'reply','next'])
 })
+
+test('restored open chats keep private snapshots across sync, file replacement and saves',async t=>{
+  const {host,cfg,open}=await fixture(t)
+  const id=await open()
+  const file=host.file(id)
+  const items=[{type:'text',text:'脚本😀 payload\n'.repeat(3900),extra:{tags:['original']}}]
+  const row={...JSON.parse(readFileSync(file,'utf8')),items,title:'Original'}
+  writeFileSync(file,JSON.stringify(row))
+  const restored=new Workbench(cfg)
+  t.after(()=>restored.dispose())
+  const sync=()=>restored.call('sync',{views:[{id}]})
+  const first=await sync()
+  assert.equal(restored.tabs.get(id).items.length,0)
+  assert.deepEqual(first.details[id].items,items)
+  first.tabs[0].title='changed by caller'
+  first.details[id].items[0].extra.tags[0]='changed by caller'
+  writeFileSync(file,JSON.stringify({...row,items:[{type:'text',text:'changed on disk'}]}))
+  const second=await sync()
+  assert.equal(second.tabs[0].title,'Original')
+  assert.deepEqual(second.details[id].items,items)
+  second.tabs.length=0
+  assert.equal((await sync()).tabs.length,1)
+  await restored.call('rename',{id,title:'Renamed'})
+  assert.equal((await sync()).tabs[0].title,'Renamed')
+  assert.deepEqual(JSON.parse(readFileSync(file,'utf8')).items,items)
+  await restored.call('close',{id})
+  assert.deepEqual((await sync()).details,{})
+})

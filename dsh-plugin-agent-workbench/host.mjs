@@ -4,7 +4,7 @@ import { isWindowsProject } from './project/windows.mjs'
 import { Accounts } from './engines/accounts.mjs'
 import { rustCall } from './rust-core.mjs'
 import { serialize, deserialize } from 'node:v8'
-import { deflateRawSync, inflateRawSync } from 'node:zlib'
+import zlib from 'node:zlib'
 import { randomUUID } from 'node:crypto'
 import { basename, join, isAbsolute } from 'node:path'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, statSync, realpathSync, chmodSync } from 'node:fs'
@@ -20,13 +20,30 @@ const capabilities = entry => entry && ({
 // Keep a lossless private memory snapshot instead of reopening session files
 // after the Windows ACL check. Never serialize handles or active streams.
 const cold = new WeakMap()
+// Older embedded Node builds may not include Zstandard. The codec is
+// process-local and never changes the session files on disk.
+const zstd = !!(zlib.zstdCompressSync && zlib.zstdDecompressSync)
+const unpack = zstd ? zlib.zstdDecompressSync : zlib.inflateRawSync
+
+// Batch restores otherwise keep many temporary backing stores until GC.
+// Only discard private, fully consumed buffers, never a shared pool or view.
+function discardScratch(data) {
+  if (data.byteOffset || data.byteLength <= Buffer.poolSize || data.buffer.byteLength > data.byteLength + 1) return
+  try { data.buffer.transfer?.(0) } catch { /* Some runtimes disallow detachment. */ }
+}
+
 function cool(s, raw) {
   if (s.runtime || s.size < 32768 || !s.items.length) return
   try {
-    const bytes = deflateRawSync(raw ?? serialize(s.items), { level: 1 })
+    const input = raw ?? serialize(s.items)
+    const bytes = zstd
+      ? zlib.zstdCompressSync(input, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 1 } })
+      : zlib.deflateRawSync(input, { level: 1 })
+    const size = input.length
+    if (!raw) discardScratch(input)
     if (bytes.byteLength >= s.size) return
     // zlib may return a small view of its full output chunk.
-    cold.set(s, { bytes: Uint8Array.from(bytes), json: !!raw })
+    cold.set(s, { bytes: Uint8Array.from(bytes), json: !!raw, size })
     s.items = []
   } catch { /* Compression is optional. Keep the original data intact. */ }
 }
@@ -34,8 +51,12 @@ function cool(s, raw) {
 function transcript(s) {
   const saved = cold.get(s)
   if (!saved) return s.items
-  const data = inflateRawSync(saved.bytes)
-  return saved.json ? JSON.parse(data).items : deserialize(data)
+  // A spare byte avoids an extra output chunk when the result fits exactly.
+  const data = unpack(saved.bytes, { chunkSize: Math.min(saved.size + 1, 1024 * 1024), maxOutputLength: saved.size })
+  // Items originate from JSON or text events and contain no binary views.
+  const items = saved.json ? JSON.parse(data).items : deserialize(data)
+  discardScratch(data)
+  return items
 }
 
 // Keep process handles and transcript buffers out of state transitions.
@@ -99,6 +120,8 @@ function applyTransition(s, action) {
 }
 
 export class Workbench {
+  #members
+
   constructor({dir, discoverAgents, createChat, createTerminal, inspectProject, probeAccount, readModels}) {
     Object.assign(this, {dir, createChat, createTerminal, inspectProject, discoverAgents})
     this.serial = 0
@@ -135,10 +158,11 @@ export class Workbench {
       if (!plan) continue
       const s = this.make(t)
       if (plan.interrupted) note(s,'status',plan.interrupted)
-      // Only reuse original bytes if restore left items unchanged. Limit the
-      // size of the decoded record, including unrelated metadata.
+      // Open chats use V8 snapshots for fast views without parsing JSON again.
+      // Reuse file bytes only for unchanged closed tabs with bounded metadata.
       const unchanged = !plan.interrupted && s.items === t.items
-      cool(s, unchanged && snapshot.data.length <= 4 * s.size ? snapshot.data : null)
+      cool(s, s.open !== true && unchanged && snapshot.data.length <= 4 * s.size ? snapshot.data : null)
+      discardScratch(snapshot.data)
       tabs.set(id, s)
     }
     // Publish only when every file has been read. Never save a partial board.
@@ -183,8 +207,19 @@ export class Workbench {
     const out = {serial:this.serial, instance:this.instance, details:{}}
     if (reset || serial !== this.serial) {
       const agents = this.agents.map(({id,name,terminal,chat,reason}) => ({id,name,terminal,chat,reason}))
-      Object.assign(out, board('members', { projects:this.projects, agents, accounts:this.accounts.data,
-        tabs:[...this.tabs.values()].map(metadata) }))
+      const input = { projects:this.projects, agents, accounts:this.accounts.data,
+        tabs:[...this.tabs.values()].map(metadata) }
+      // Repeated full syncs may request different views of the same board.
+      // Match every policy input, including account changes between revisions.
+      const key = JSON.stringify(input)
+      if (this.#members?.key === key) {
+        Object.assign(out, JSON.parse(this.#members.result))
+      } else {
+        const members = board('members', input)
+        const result = key.length <= 65536 ? JSON.stringify(members) : null
+        this.#members = result && result.length <= 65536 ? { key, result } : null
+        Object.assign(out, members)
+      }
     }
     for (const view of views.slice(0,limits.maxViews)) {
       const s = this.tabs.get(view.id)

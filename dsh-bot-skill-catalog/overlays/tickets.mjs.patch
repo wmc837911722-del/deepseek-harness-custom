@@ -152,7 +152,25 @@
    const file = join(dir, 'tickets.json');
    /** @type {{version: 1, tickets: object[], threads: object[]}|null} */
    let data = null;
-@@ -368,8 +385,14 @@
+@@ -359,17 +376,30 @@
+   const save = () => {
+     dirty = false;
+     try {
+-      mkdirSync(dir, { recursive: true });
+       // Delegated work can quote anything the user said: readable by this user only.
+-      writeFileSync(`${file}.tmp`, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 });
++      const json = JSON.stringify(data);
++      const write = () => writeFileSync(`${file}.tmp`, json, { encoding: 'utf8', mode: 0o600 });
++      try {
++        write();
++      } catch (error) {
++        if (error?.code !== 'ENOENT') throw error;
++        mkdirSync(dir, { recursive: true });
++        write();
++      }
+       renameSync(`${file}.tmp`, file);
+     } catch {
+       dirty = true; // Kept in memory; the next write tries again.
      }
    };
  
@@ -168,7 +186,7 @@
      for (const fn of listeners) {
        try {
          fn(ticket);
-@@ -422,6 +445,34 @@
+@@ -422,6 +452,34 @@
      return typeof id === 'string' ? byId.get(id) : undefined;
    };
  
@@ -203,7 +221,7 @@
    return {
      file,
  
-@@ -438,12 +489,13 @@
+@@ -438,12 +496,13 @@
       * `files`: the workspace files its assignment references (`{path, name}` each, lib/files.mjs).
       * @param {{title?: string, text: string, botId: string, requester?: object, parentId?: string, origin?: {threadKey?: string, via?: string, who?: string, replyTo?: string, said?: string, context?: string, ids?: {chat?: string, message?: string, root?: string}}, threads?: Array<string|{key: string}>, relay?: boolean, projectId?: string, board?: boolean, images?: string[], files?: Array<{path: string, name?: string}>}} input
       */
@@ -218,7 +236,7 @@
        const name = clampTitle(title) || titleFrom(body) || (imgs.length ? 'Images' : '');
        if (name === '') throw new Error('a ticket needs a title or text');
        let id = newTicketId();
-@@ -451,6 +503,7 @@
+@@ -451,6 +510,7 @@
        const at = now();
        const req = normalizeRequester(requester);
        const parent = typeof parentId === 'string' && parentId !== '' ? parentId : req.ticketId;
@@ -226,7 +244,7 @@
        const t = {
          id,
          title: name,
-@@ -459,6 +512,7 @@
+@@ -459,6 +519,7 @@
          sessionId: null,
          requester: req,
          ...(parent ? { parentId: parent } : {}),
@@ -234,7 +252,7 @@
          origin: normalizeOrigin(origin),
          threads: [],
          reports: [],
-@@ -467,10 +521,14 @@
+@@ -467,10 +528,14 @@
          ...(board ? { board: true } : {}),
          ...(imgs.length ? { images: imgs } : {}),
          ...(refs.length ? { files: refs } : {}),
@@ -249,7 +267,7 @@
        data.tickets.push(t);
        byId.set(id, t);
        if (t.origin.threadKey) link(t, t.origin.threadKey);
-@@ -478,7 +536,7 @@
+@@ -478,7 +543,7 @@
          if (typeof th === 'string') link(t, th);
          else if (th && typeof th === 'object') link(t, th.key, th);
        }
@@ -258,7 +276,7 @@
        return t;
      },
  
-@@ -558,15 +616,7 @@
+@@ -558,15 +623,7 @@
       * again, `patch(id, {startedAt: undefined})`.
       */
      start(id, { sessionId } = {}) {
@@ -275,7 +293,7 @@
      },
  
      /**
-@@ -577,19 +627,10 @@
+@@ -577,19 +634,10 @@
       * @param {{status: 'progress'|'done'|'blocked'|'question', text?: string}} report
       * @param {{keepOpen?: boolean}} [options]
       */
@@ -299,7 +317,7 @@
      },
  
      /**
-@@ -598,17 +639,10 @@
+@@ -598,17 +646,10 @@
       * @param {string} id
       * @param {{by: 'worker'|'requester'|'user'|'system', outcome: 'done'|'stopped'|'failed', error?: string}} end
       */
@@ -321,7 +339,7 @@
      },
  
      /**
-@@ -620,17 +654,7 @@
+@@ -620,17 +661,7 @@
       * @returns {object|null|undefined} the ticket, `null` when refused, `undefined` when unknown
       */
      resume(id, { force = false } = {}) {
@@ -340,7 +358,7 @@
      },
  
      /**
-@@ -641,33 +665,12 @@
+@@ -641,33 +672,12 @@
       * event is kept in memory until the next write or `flush()`.
       */
      touch(id, { human = false, requester = false } = {}) {
@@ -376,7 +394,7 @@
      },
  
      /** Subscribe a ticket to a Thread, made from its key (and `threadMeta`) when new. */
-@@ -733,9 +736,12 @@
+@@ -733,9 +743,12 @@
       */
      prune({ keepEnded = KEEP_ENDED } = {}) {
        load();
@@ -392,7 +410,7 @@
        if (drop.size > 0) {
          data.tickets = data.tickets.filter((t) => !drop.has(t.id));
          for (const id of drop) byId.delete(id);
-@@ -749,10 +755,11 @@
+@@ -749,10 +762,11 @@
        return gone;
      },
  
