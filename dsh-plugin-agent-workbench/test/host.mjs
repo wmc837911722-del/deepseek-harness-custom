@@ -84,7 +84,8 @@ test('two independent agents run in parallel, permissions never cross tabs',asyn
 test('restart restores bounded chat history and native ID without resending or auto-starting',async t=>{
   const {open,call,calls,host,cfg}=await fixture(t)
   const id=await open(), native=randomUUID()
-  await call('send',{id,text:'hello'})
+  const text='hello 😀 中断恢复\n'.repeat(3600)
+  await call('send',{id,text})
   calls[0].emit({type:'session',id:native})
   calls[0].emit({type:'text',text:'A'})
   calls[0].emit({type:'text',text:'B'})
@@ -93,6 +94,8 @@ test('restart restores bounded chat history and native ID without resending or a
   await restored.call('scan')
   const state=await restored.call('sync',{views:[{id}]})
   assert.equal(state.tabs[0].active,false)
+  assert.equal(restored.tabs.get(id).items.length,0)
+  assert.equal(state.details[id].items[0].text,text)
   assert.equal(state.details[id].items[1].text,'AB')
   assert.equal(state.details[id].items.at(-1).type,'status')
   assert.equal(calls.length,1)

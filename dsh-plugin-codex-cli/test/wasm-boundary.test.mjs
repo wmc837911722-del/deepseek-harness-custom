@@ -113,3 +113,18 @@ test('custom counters remain single-read JSON fields and cannot leak across fram
     Object.assign(Object.create({input_tokens:4}),{output_tokens:1}))
   assert.ok(!Object.hasOwn(second,'totalInputTokens'))
 })
+
+test('large text projection respects JSON visibility, including non-enumerable array elements', async () => {
+  const { codex } = await import('../core.mjs')
+  const { rustCall } = await import('../rust-core.mjs')
+  for (const key of ['messages','role','content','type','text','0']) {
+    const block = { type:'text', text:'x'.repeat(65536) }
+    const msg = { role:key === 'type' ? 'tool' : 'user', content:[block] }
+    const args = { messages:[msg], descriptors:[] }
+    const object = [args, msg, block, msg.content].find(o => Object.hasOwn(o,key))
+    Object.defineProperty(object, key, { enumerable:false })
+    const ref = rustCall('codex.project', args)
+    if (ref.fault) assert.throws(() => codex('project', args), {code:ref.fault.code})
+    else assert.deepEqual(codex('project', args), ref.value)
+  }
+})

@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, resolve } from 'node:path'
@@ -65,7 +66,60 @@ async function workload() {
   }
 }
 
+// Exercise the installed recovery loop including registry lookups, current
+// snapshot, retry decisions, staging and enqueue. The driver and inbox are local.
+async function recoveryCase() {
+  const {CodingNsCliSessionStore: Store}=await cli('session-store')
+  const {CodingNsCliAdapterRegistry: Registry}=await cli('registry')
+  const {installBackgroundTurnDelivery}=await cli('background-turn-delivery')
+  const {externalTurnMessage}=await cli('background-turn')
+  const id='session',providerSessionId='provider'
+  const history=Array.from({length:2500},(_,i)=>({turnId:'id-'+i,text:'finished ['+i+']'}))
+  const events=history.flatMap(reply=>[
+    {type:'turn/start'},
+    {type:'user/message',data:externalTurnMessage({...reply,providerSessionId})},
+    {type:'assistant/message',data:{message:{content:[{type:'text',text:reply.text}]}}},
+    {type:'turn/end',data:{reason:{kind:'completed'}}}
+  ])
+  const replies=[...history.filter((_,i)=>i%5===0),
+    {turnId:'duplicate',text:'[2499]'},{turnId:'fresh',text:'new result'}]
+  const staged=[],sent=[],times=[]
+  const session={id,snapshotEvents:()=>events}
+  const store=new Store()
+  store.upsert(id,{adapterId:'zcode',providerSessionId})
+  const driver={descriptor:{id:'zcode'},recoverBackgroundTurns:async()=>replies,
+    stageRecoveredBackgroundTurn:(_,t)=>staged.push(t.turnId)}
+  const registry=new Registry([driver],{},{sessionStore:store})
+  let notify
+  const stop=installBackgroundTurnDelivery(registry,{
+    subscribe({onEvent}){notify=onEvent;return ()=>{}},
+    ensure:async id=>id,enqueueExternalTurn(t){sent.push(t.turnId);return true}
+  })
+  const now=Date.now,hash=createHash('sha256')
+  try {
+    // Advance only this isolated benchmark process past the per-session cooldown.
+    let clock=now()
+    Date.now=()=>clock
+    for(let i=-10;i<40;i++) {
+      if(i===0) global.gc()
+      staged.length=sent.length=0
+      clock+=16000
+      const start=performance.now()
+      notify(session)
+      await new Promise(setImmediate)
+      if(i>=0) times.push(1000*(performance.now()-start))
+      assert.deepEqual(staged,['fresh'])
+      assert.deepEqual(sent,['fresh'])
+      hash.update(JSON.stringify([staged,sent]))
+    }
+  } finally {Date.now=now;stop();await registry.dispose()}
+  times.sort((a,b)=>a-b)
+  return {p50us:times[times.length/2-1],p95us:times[Math.ceil(times.length*.95)-1],
+    iterations:times.length,hash:hash.digest('hex')}
+}
+
 async function timeCase() {
+  if (kind==='recover') return recoveryCase()
   const fn = await workload()
   const hash = createHash('sha256')
   function sign(r) {
@@ -94,6 +148,40 @@ async function timeCase() {
   return {p50us:times[times.length/2-1],p95us:times[Math.ceil(times.length*.95)-1],
     iterations:times.length,hash:hash.digest('hex')}
 }
+// Compare the same wire boundary. The original JS transport already serialized
+// its input, while the Rust transports return an object to the CLI adapter.
+async function projectionCase() {
+  const entry=pathToFileURL(join(modules(variant),codex,'transport.mjs')).href
+  const hook=registerHooks({load(url,context,next) {
+    const r=next(url,context)
+    if(url!==entry) return r
+    return {...r,source:Buffer.from(r.source).toString()+'\nexport { projectConversation }\n'}
+  }})
+  let project
+  try { project=(await import(entry)).projectConversation } finally { hook.deregister() }
+  function encode(text) {
+    const messages=[{role:'user',content:[{type:'text',text}]}]
+    const {input}=project({system:'',messages,tools:[]},{})
+    return typeof input==='string' ? input : JSON.stringify(input)
+  }
+  const text='A'.repeat(2*1024*1024)
+  for(let i=0;i<20;i++) encode('warmup')
+  global.gc()
+  const before=process.memoryUsage()
+  const times=[]
+  let serialized
+  for(let i=0;i<12;i++) {
+    const start=performance.now()
+    serialized=encode(text)
+    times.push(1000*(performance.now()-start))
+  }
+  const peakRSS=process.resourceUsage().maxRSS*1024
+  const payload=JSON.parse(serialized)
+  assert.equal(payload.conversation[0].content[0].text,text)
+  const hash=createHash('sha256').update(JSON.stringify(payload,canonical)).digest('hex')
+  times.sort((a,b)=>a-b)
+  return {iterations:times.length,p50us:times[5],p95us:times[11],hash,before,peakRSS}
+}
 async function memoryCase() {
   const t=performance.now()
   await load(codex,'index.mjs')
@@ -113,7 +201,7 @@ async function memoryCase() {
 }
 
 if (variant) {
-  const sample=kind==='host'?await memoryCase():await timeCase()
+  const sample=kind==='host'?await memoryCase():kind==='project'?await projectionCase():await timeCase()
   console.log(JSON.stringify(sample))
 } else {
   const rounds=Number(process.env.PERF_ROUNDS||6)
@@ -124,7 +212,7 @@ if (variant) {
   for(const v of names) stats.versions[v]=Object.fromEntries([bots,im,codex,cn,bench,'dsh-plugin-git-env'].map(p=>
     [p,JSON.parse(readFileSync(join(modules(v),p,'package.json'))).version]))
   try {
-    for (const key of ['host','events','directory','session','scan','append']) {
+    for (const key of ['host','events','directory','session','scan','append','project','recover']) {
       const rows=stats.results[key]={legacy:[],stable:[],next:[]}
       for (let i=0;i<rounds;i++) {
         const order=names.slice(i%3).concat(names.slice(0,i%3))

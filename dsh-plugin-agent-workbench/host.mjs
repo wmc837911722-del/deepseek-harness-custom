@@ -20,20 +20,22 @@ const capabilities = entry => entry && ({
 // Keep a lossless private memory snapshot instead of reopening session files
 // after the Windows ACL check. Never serialize handles or active streams.
 const cold = new WeakMap()
-function cool(s) {
+function cool(s, raw) {
   if (s.runtime || s.size < 32768 || !s.items.length) return
   try {
-    const bytes = deflateRawSync(serialize(s.items), { level: 1 })
+    const bytes = deflateRawSync(raw ?? serialize(s.items), { level: 1 })
     if (bytes.byteLength >= s.size) return
     // zlib may return a small view of its full output chunk.
-    cold.set(s, Uint8Array.from(bytes))
+    cold.set(s, { bytes: Uint8Array.from(bytes), json: !!raw })
     s.items = []
   } catch { /* Compression is optional. Keep the original data intact. */ }
 }
 
 function transcript(s) {
-  const bytes = cold.get(s)
-  return bytes ? deserialize(inflateRawSync(bytes)) : s.items
+  const saved = cold.get(s)
+  if (!saved) return s.items
+  const data = inflateRawSync(saved.bytes)
+  return saved.json ? JSON.parse(data).items : deserialize(data)
 }
 
 // Keep process handles and transcript buffers out of state transitions.
@@ -54,9 +56,12 @@ function rootAt(path) {
   return { path: root, key: stat.dev + ':' + stat.ino }
 }
 
-function read(file, fallback) {
-  try { return JSON.parse(readFileSync(file, 'utf8')) }
-  catch (error) {
+function read(file, fallback, snapshot) {
+  try {
+    const data = readFileSync(file)
+    if (snapshot) snapshot.data = data
+    return JSON.parse(data)
+  } catch (error) {
     if (error.code === 'ENOENT') return fallback
     throw new Error('无法读取工作台数据，已保留原文件。')
   }
@@ -121,7 +126,8 @@ export class Workbench {
     const saved = board('index', read(this.index, {version:1, projects:[], sessions:[]}))
     const projects = saved.projects.map(p => p.id)
     for (const id of saved.sessions) {
-      const t = read(this.file(id), null)
+      const snapshot = {}
+      const t = read(this.file(id), null, snapshot)
       const plan=runtimePolicy('restore',{id,projects,row:t && {
         id:t.id,projectId:t.projectId,agent:t.agent,profile:t.profile,mode:t.mode,interrupted:t.interrupted,
         itemSizes:Array.isArray(t.items) ? t.items.map(item=>typeof item?.text==='string'?item.text.length:null) : t.items,
@@ -129,7 +135,10 @@ export class Workbench {
       if (!plan) continue
       const s = this.make(t)
       if (plan.interrupted) note(s,'status',plan.interrupted)
-      cool(s)
+      // Only reuse original bytes if restore left items unchanged. Limit the
+      // size of the decoded record, including unrelated metadata.
+      const unchanged = !plan.interrupted && s.items === t.items
+      cool(s, unchanged && snapshot.data.length <= 4 * s.size ? snapshot.data : null)
       tabs.set(id, s)
     }
     // Publish only when every file has been read. Never save a partial board.

@@ -13,7 +13,11 @@ export function failure(code, message) {
 // Probe only ordinary fields. An accessor, proxy or custom serializer should
 // still be observed once by the normal JSON request, never by a dry run.
 const plain = value => value != null && typeof value === 'object' && !isProxy(value) && !('toJSON' in value)
-const field = (obj, key) => Object.getOwnPropertyDescriptor(obj, key)?.value
+function field(obj, key) {
+  const d = Object.getOwnPropertyDescriptor(obj, key)
+  // JSON serializes all array elements, but only enumerable object fields.
+  if (d && (typeof key === 'number' || d.enumerable)) return d.value
+}
 const list = value => Array.isArray(value) && plain(value) && !Object.hasOwn(value, 'constructor')
   && Object.getPrototypeOf(value) === Array.prototype
 
@@ -22,7 +26,9 @@ const list = value => Array.isArray(value) && plain(value) && !Object.hasOwn(val
 // confirms that a slot is eligible and returns its final coordinates. There
 // is no protocol marker inside user data, and no retained cross-turn state.
 function separateText(args) {
-  if (!plain(args)) return
+  if (!plain(args) || 'slots' in args) return
+  const skills = Object.getOwnPropertyDescriptor(args, 'skills')
+  if (skills?.enumerable && !('value' in skills)) return
   const source = field(args, 'messages')
   if (!list(source)) return
   const slots = [], texts = []

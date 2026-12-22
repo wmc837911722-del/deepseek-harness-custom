@@ -143,6 +143,7 @@ function preferenceFields(row) {
 
 
 def store(m):
+    m.text="import {isProxy} from 'node:util/types';\n"+m.text
     m.between('            // 自身日志没有外部证据', '        return { migrated, unresolved };', indent_body("""
             const current=this.records.get(evidence.sessionId);
             const record=current && {status:current.status,adapterId:current.adapterId};
@@ -168,9 +169,13 @@ const scalarFields=new Set(['adapterId','status','nativeApprovalMode','title',
     'providerSessionId','modelId','effortId','serviceTierId','providerId','cwd']);
 const scalarRecordFields=new Set([...scalarFields,'dshSessionId','updatedAt','createdAt']);
 function isScalarRow(value,allowed) {
-    if (!value || Object.getPrototypeOf(value)!==Object.prototype) return false;
-    for (const key of Object.getOwnPropertyNames(value)) {
-        if (!allowed.has(key) || (typeof value[key]!=='string' && value[key]!==undefined)) return false;
+    if (!value || isProxy(value) || Object.getPrototypeOf(value)!==Object.prototype) return false;
+    for (const key of Reflect.ownKeys(value)) {
+        if (!allowed.has(key)) return false;
+        // Checking eligibility must not invoke getters before the full merge.
+        const field=Object.getOwnPropertyDescriptor(value,key);
+        if (!field?.enumerable || !Object.hasOwn(field,'value')
+            || (typeof field.value!=='string' && field.value!==undefined)) return false;
     }
     return true;
 }
@@ -434,9 +439,11 @@ def recovery(m):
     m.text=m.text.replace('queued.size > 4096','queued.size > policy.maxQueued').replace('< 15000','< policy.cooldown')
     m.text=m.text.replace('inspect(); }, 2000);','inspect(); }, policy.pollInterval);')
     m.between('                if (sync.delivered.has(identity)', '                // A failed/interrupted delivery', indent_body("""
-        if (!decide('delivery.retry',{delivered:sync.delivered.has(identity),pending:sync.pending.has(identity),
-            suppressed:sync.suppressed.has(identity),duplicate:sync.texts.some(t=>t.includes(reply.text)),
-            attempts:sync.attempts.get(identity)??0})) continue;
+        // First ask whether a unique reply could be retried. Only those
+        // candidates need a substring search through this snapshot.
+        const eligible=decide('delivery.retry',{delivered:sync.delivered.has(identity),pending:sync.pending.has(identity),
+            suppressed:sync.suppressed.has(identity),duplicate:false,attempts:sync.attempts.get(identity)??0});
+        if (!eligible || sync.texts.some(t=>t.includes(reply.text))) continue;
     """,16))
 
 

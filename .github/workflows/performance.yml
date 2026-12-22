@@ -67,13 +67,15 @@ jobs:
         shell: pwsh
         run: |
           . ./scripts/windows-smoke.ps1
-          $profiles = Join-Path $env:RUNNER_TEMP 'perf-profiles'
+          $profiles = Join-Path $env:TEMP 'perf-profiles'
           $stable = Join-Path $env:RUNNER_TEMP 'baseline'
           Expand-Archive -LiteralPath 'dist/stable.zip' -DestinationPath $stable
           $folders = @{legacy='dist/legacy';stable=(Join-Path $stable 'DeepSeek-Harness-Windows/installer');next=(Join-Path $payload 'installer')}
           foreach ($v in @('legacy','stable','next')) {
             & python -B scripts/performance/profile.py $env:DSH_DESKTOP_DIR (Join-Path $profiles $v) $folders[$v]
             if ($LASTEXITCODE -ne 0) { throw "Cannot stage $v" }
+            & $runtime --input-type=module -e "import {requirePrivateDirectory} from './dsh-plugin-agent-workbench/windows/setup/home.mjs'; requirePrivateDirectory(process.argv[1])" (Join-Path $profiles $v)
+            if ($LASTEXITCODE -ne 0) { throw "Profile ACL failed for $v" }
           }
           "PERF_DESKTOP=$env:DSH_DESKTOP_DIR" >> $env:GITHUB_ENV
           "PERF_NODE=$runtime" >> $env:GITHUB_ENV
@@ -88,6 +90,15 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/performance/desktop.ps1 -Root $env:PERF_DESKTOP -Profiles $env:PERF_PROFILES -Output measurements/desktop.json
+      - name: Compare workbench history and simulated rendering
+        if: always() && env.PERF_DESKTOP != ''
+        shell: pwsh
+        run: |
+          $env:TEMP = Split-Path $env:PERF_PROFILES
+          $env:TMP = $env:TEMP
+          npm ci --prefix dsh-plugin-agent-workbench --include=dev --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { throw 'Could not stage test tools' }
+          & $env:PERF_NODE scripts/performance/workbench.mjs $env:PERF_PROFILES measurements/workbench.json
       - name: Upload counters only
         if: always()
         uses: actions/upload-artifact@v4

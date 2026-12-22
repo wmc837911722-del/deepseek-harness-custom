@@ -115,6 +115,12 @@ function Measure-Desktop([string]$Variant,[int]$Round) {
       $entry.samples.Add($frame)
     }
     if ($app.HasExited -or !$app.Responding) { throw 'window-unresponsive' }
+    $entry.initialized = @{
+      bots = Test-Path -LiteralPath (Join-Path $profileRoot 'cache/bots/bots.json') -PathType Leaf
+      im = Test-Path -LiteralPath (Join-Path $profileRoot 'integrations/dsh-im') -PathType Container
+      workbench = Test-Path -LiteralPath (Join-Path $profileRoot 'agent-workbench') -PathType Container
+    }
+    if ($entry.initialized.Values -contains $false) { throw 'plugin-not-initialized' }
     $entry.median = @{}
     foreach ($role in $roles) {
       $entry.median[$role] = @{}
@@ -154,7 +160,7 @@ try {
 } catch {
   $reason=$_.Exception.Message
   $report.errorLine=$_.InvocationInfo.ScriptLineNumber
-  if ($reason -notin @('unsupported-runner','not-temporary','linked-folder','existing-instance','missing-plugin',
+  if ($reason -notin @('unsupported-runner','not-temporary','linked-folder','existing-instance','missing-plugin','plugin-not-initialized',
     'early-exit','window-unavailable','window-unresponsive','invalid-counter','incomplete-tree',
     'sampling-overrun','process-changed','shutdown-timeout')) { $reason='runner-error' }
   if ($reason -in @('unsupported-runner','window-unavailable','existing-instance')) { $report.status='unavailable' }

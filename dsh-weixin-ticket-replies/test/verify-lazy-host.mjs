@@ -34,6 +34,8 @@ for (const [id, entry] of [['@wecom/aibot-node-sdk','WSClient'],
 }
 const { default: qr } = await import(url('../src/channels/shared/qrcode.mjs'))
 assert.match(await qr.toDataURL('offline'), /^data:image\/png/)
+const png = await qr.toBuffer('offline', { type:'png' })
+assert.equal(png.subarray(0,8).toString('hex'), '89504e470d0a1a0a')
 const { createTelegramHttpTransport } = await import(url('../src/channels/telegram/telegram-http.mjs'))
 const transport = createTelegramHttpTransport()
 assert.equal(typeof transport.FormDataImpl, 'function')

@@ -307,5 +307,6 @@ assert.deepEqual(policy.decide('binding.child',routeFacts),{providerId:'p',model
 assert.deepEqual(policy.decide('binding.child',{...routeFacts,adapter:'dsh'}),{modelId:'explicit'})
 assert.deepEqual(policy.decide('binding.child',{...routeFacts,target:{modelId:'owner',effortId:'low'}}),
   {providerId:'p',modelId:'owner',effortId:'low'})
-parity+=await checkIncremental({policy,Store,reference:original && await cli('background-turn',process.argv[3])})
+parity+=await checkIncremental({policy,Store,Registry,installBackgroundTurnDelivery,
+  reference:original && await cli('background-turn',process.argv[3])})
 console.log('CodingNS host smoke passed, differential checks',parity)

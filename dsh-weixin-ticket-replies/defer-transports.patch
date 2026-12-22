@@ -9,11 +9,14 @@
    minify: true,
 --- a/src/channels/shared/qrcode.mjs
 +++ b/src/channels/shared/qrcode.mjs
-@@ -3,3 +3,3 @@
+@@ -3,3 +3,6 @@
  // Native require avoids empty CommonJS re-exports after DSH hot reloads (#537).
  const require = createRequire(import.meta.url);
 -export default require('qrcode');
-+export default { toDataURL: (...args) => require('qrcode').toDataURL(...args) };
++export default {
++  toDataURL: (...args) => require('qrcode').toDataURL(...args),
++  toBuffer: (...args) => require('qrcode').toBuffer(...args),
++};
 --- a/plugin-src/host/channels/weixin/production.mjs
 +++ b/plugin-src/host/channels/weixin/production.mjs
 @@ -3,5 +3,6 @@

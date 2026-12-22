@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 
 // Test the installed JS adapter against the packaged Rust engine; capture only
 // the boundary projection. No real accounts, session files or model I/O.
-export async function checkIncremental({policy,Store,reference}) {
+export async function checkIncremental({policy,Store,reference,Registry,installBackgroundTurnDelivery}) {
   const calls=[]
   let fail=false
   const scan=policy.createTurnSync((op,data)=>{
@@ -113,6 +113,44 @@ export async function checkIncremental({policy,Store,reference}) {
     assert.deepEqual(result,policy.decide('session.upsert',{sessionId:'session',now:result.updatedAt,previous,patch}))
     previous=result
   }
+  // The scalar guard must leave the one observable read to the full merge.
+  for (const enumerable of [true,false]) {
+    let reads=0
+    const patch=Object.defineProperty({},'title',{enumerable,get(){
+      if (++reads!==1) throw Error('title read twice')
+      return ' first title '
+    }})
+    assert.equal(db.upsert('session',patch).title,'first title')
+    assert.equal(reads,1)
+  }
+
+  // Run the packaged recovery loop, including real registry and driver staging.
+  // Coercion counts expose accidental substring scans even when the final
+  // queue is correct. No disabled, pending or exhausted reply needs a search.
+  const history=[start,notice('done'),answer('prior duplicate response'),end('completed'),
+    start,notice('cancelled'),end('aborted'),
+    {type:'agent/inbox/spliced',data:{target:'next-turn',start:0,inserted:[notice('queued').data]}},
+    start,notice('in-progress')]
+  for (const id of ['exhausted','exhausted','exhausted','retry','retry'])
+    history.unshift(start,notice(id),end('error'))
+  const scanned=[],staged=[],sent=[]
+  const replies=['done','cancelled','queued','in-progress','exhausted','duplicate','retry','fresh']
+    .map(turnId=>({turnId,text:{toString(){scanned.push(turnId);return turnId}}}))
+  db.upsert('recovery',{adapterId:'zcode',providerSessionId:'provider-secret'})
+  const registry=new Registry([{descriptor:{id:'zcode'},recoverBackgroundTurns:async()=>replies,
+    stageRecoveredBackgroundTurn:(_,turn)=>staged.push(turn.turnId)}],{},{sessionStore:db})
+  let notify
+  const stop=installBackgroundTurnDelivery(registry,{
+    subscribe({onEvent}){notify=onEvent;return ()=>{}},ensure:async id=>id,
+    enqueueExternalTurn(turn){sent.push(turn.turnId);return true}
+  })
+  try {
+    notify({id:'recovery',snapshotEvents:()=>history})
+    await new Promise(setImmediate)
+    assert.deepEqual(scanned,['duplicate','retry','fresh'])
+    assert.deepEqual(staged,['retry','fresh'])
+    assert.deepEqual(sent,staged)
+  } finally {stop();await registry.dispose()}
   console.log('Incremental cursor, invalidation, fallback, failure retry and cache limits passed')
   return checked
 }
