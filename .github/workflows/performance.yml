@@ -35,7 +35,7 @@ jobs:
           curl --fail --location --retry 3 --proto '=https' -o "$RUNNER_TEMP/im.tgz" 'https://github.com/wmc837911722-del/deepseek-harness-custom/releases/download/v1.0.0/xmanrui-dsh-im-5.11.0%2Blocal.weixintickets.7.tgz'
           bots="$RUNNER_TEMP/kadaliao-dsh-bots-0.21.0.tgz"
           coding="$RUNNER_TEMP/jingyi0605-codingns4dsh-0.3.0-rc.3.tgz"
-          bash scripts/performance/legacy.sh "$RUNNER_TEMP/js" "$PWD/dist/legacy" "$bots" "$RUNNER_TEMP/im.tgz" "$coding"
+          bash scripts/performance/legacy.sh "$RUNNER_TEMP/js" "$PWD/dist/legacy" "$bots" "$RUNNER_TEMP/im.tgz" "$coding" --windows-acl
           python3 -B scripts/release.py dist --bots "$bots" --im "$RUNNER_TEMP/im.tgz" --codingns "$coding"
           curl --fail --location --retry 3 --proto '=https' -o dist/stable.zip 'https://github.com/wmc837911722-del/deepseek-harness-custom/releases/download/v1.1.3/DeepSeek-Harness-Windows.zip'
           echo 'ae7dec5fc019c980329c95573c725c4e0ef799ccc782284573fad9f3b918963d  dist/stable.zip' | sha256sum --check -
@@ -76,6 +76,10 @@ jobs:
               $homeDir = Join-Path $profiles $name
               & python -B scripts/performance/profile.py $env:DSH_DESKTOP_DIR $homeDir $folders[$v]
               if ($LASTEXITCODE -ne 0) { throw "Cannot stage $name" }
+              $helper = Join-Path $homeDir 'profiles/desktop/node_modules/dsh-plugin-agent-workbench/windows/setup/home.mjs'
+              if ((Get-FileHash -LiteralPath $helper).Hash -ne '6210c2264e85933eec7c0d9be444036a140b70fff374e35c202788157b5718a4') {
+                throw "Unexpected Windows ACL adapter in $name"
+              }
               & $runtime --input-type=module -e "import {requirePrivateDirectory} from './dsh-plugin-agent-workbench/windows/setup/home.mjs'; requirePrivateDirectory(process.argv[1])" $homeDir
               if ($LASTEXITCODE -ne 0) { throw "Profile ACL failed for $name" }
             }
