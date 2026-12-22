@@ -68,6 +68,20 @@ function Get-DesktopFrame([Diagnostics.Process]$App,[Diagnostics.Stopwatch]$Cloc
   if ($frame['main']['count'] -ne 1 -or $frame['renderer']['count'] -lt 1 -or $frame['host']['count'] -ne 1) { throw 'incomplete-tree' }
   return $frame
 }
+# Chromium may delay disk caching on an idle welcome screen. Observe it
+# after all samples, without changing the plugin bundle or opening a route.
+function Test-WorkbenchClientCache([string]$Data) {
+  $cache = Join-Path $Data 'Code Cache/js'
+  if (!(Test-Path -LiteralPath $cache -PathType Container)) { return $false }
+  foreach ($file in (Get-ChildItem -LiteralPath $cache -File -ErrorAction SilentlyContinue)) {
+    if ($file.Length -gt 20000000 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+    try {
+      $bytes = [IO.File]::ReadAllBytes($file.FullName)
+      if ([Text.Encoding]::ASCII.GetString($bytes).Contains('dsh-plugin-agent-workbench')) { return $true }
+    } catch [IO.IOException] { continue }
+  }
+  return $false
+}
 function Measure-Desktop([string]$Variant,[int]$Round) {
   $entry = [ordered]@{ variant=$Variant; round=$Round; status='failed'; reason='profile'; samples=[Collections.Generic.List[object]]::new() }
   $report.runs.Add($entry)
@@ -121,7 +135,16 @@ function Measure-Desktop([string]$Variant,[int]$Round) {
       im = Test-Path -LiteralPath (Join-Path $profileRoot 'integrations/dsh-im') -PathType Container
       workbench = Test-Path -LiteralPath (Join-Path $profileRoot 'agent-workbench') -PathType Container
     }
-    if ($entry.initialized.Values -contains $false) { throw 'plugin-not-initialized' }
+    # 1.9.2 eagerly creates the workbench. Both Rust versions explicitly
+    # defer opening storage until an authenticated request. Do not force a
+    # request during idle measurements. Record the storage and UI signals
+    # separately, and exercise actual history access in the workbench job.
+    $entry.workbenchClientCache = Test-WorkbenchClientCache $data
+    $entry.workbenchStorageRequired = $Variant -eq 'legacy'
+    if (!$entry.initialized.bots -or !$entry.initialized.im -or
+        ($entry.workbenchStorageRequired -and !$entry.initialized.workbench)) {
+      throw 'plugin-not-initialized'
+    }
     $entry.median = @{}
     foreach ($role in $roles) {
       $entry.median[$role] = @{}
