@@ -30,9 +30,10 @@ try{
  results.firstLoadMs=performance.now()-start
  assert.equal(state.tabs.filter(t=>t.hasHistory).length,24)
  await sample('open')
- async function visit(){
+ async function visit(cursor={}){
   for(const id of sessions.slice(0,8)){
-    const {details}=await board.call('sync',{views:[{id}]})
+    const {details,tabs}=await board.call('sync',{...cursor,views:[{id}]})
+    if (cursor.instance) assert.equal(tabs,undefined)
     assert.equal(details[id].items.length,120)
     assert.ok(details[id].items[0].text.startsWith(id))
   }
@@ -41,5 +42,11 @@ try{
  await visit()
  results.visitMs=performance.now()-start
  await sample('visited')
+ // In an already open panel, feed.js sends the board cursor on each switch.
+ // Measure this separately from the original full-sync workload above.
+ assert.ok(state.instance)
+ start=performance.now()
+ await visit({instance:state.instance,serial:state.serial})
+ results.switchMs=performance.now()-start
  console.log(JSON.stringify(results))
 }finally{await board?.dispose();rmSync(dir,{recursive:true,force:true})}
