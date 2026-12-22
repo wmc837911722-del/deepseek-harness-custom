@@ -63,7 +63,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Validate Desktop and install three empty profiles
+      - name: Validate Desktop and stage fresh profiles for each launch
         shell: pwsh
         run: |
           . ./scripts/windows-smoke.ps1
@@ -72,10 +72,13 @@ jobs:
           Expand-Archive -LiteralPath 'dist/stable.zip' -DestinationPath $stable
           $folders = @{legacy='dist/legacy';stable=(Join-Path $stable 'DeepSeek-Harness-Windows/installer');next=(Join-Path $payload 'installer')}
           foreach ($v in @('legacy','stable','next')) {
-            & python -B scripts/performance/profile.py $env:DSH_DESKTOP_DIR (Join-Path $profiles $v) $folders[$v]
-            if ($LASTEXITCODE -ne 0) { throw "Cannot stage $v" }
-            & $runtime --input-type=module -e "import {requirePrivateDirectory} from './dsh-plugin-agent-workbench/windows/setup/home.mjs'; requirePrivateDirectory(process.argv[1])" (Join-Path $profiles $v)
-            if ($LASTEXITCODE -ne 0) { throw "Profile ACL failed for $v" }
+            foreach ($name in @($v, "$v-second")) {
+              $homeDir = Join-Path $profiles $name
+              & python -B scripts/performance/profile.py $env:DSH_DESKTOP_DIR $homeDir $folders[$v]
+              if ($LASTEXITCODE -ne 0) { throw "Cannot stage $name" }
+              & $runtime --input-type=module -e "import {requirePrivateDirectory} from './dsh-plugin-agent-workbench/windows/setup/home.mjs'; requirePrivateDirectory(process.argv[1])" $homeDir
+              if ($LASTEXITCODE -ne 0) { throw "Profile ACL failed for $name" }
+            }
           }
           "PERF_DESKTOP=$env:DSH_DESKTOP_DIR" >> $env:GITHUB_ENV
           "PERF_NODE=$runtime" >> $env:GITHUB_ENV

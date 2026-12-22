@@ -128,3 +128,18 @@ test('large text projection respects JSON visibility, including non-enumerable a
     else assert.deepEqual(codex('project', args), ref.value)
   }
 })
+
+test('arrays and boxed scalars cannot supply fields that JSON omits', async () => {
+  const { codex } = await import('../core.mjs')
+  const { rustCall } = await import('../rust-core.mjs')
+  for (const make of [() => [], () => Object(''), () => Object(1), () => Object(false)]) {
+    for (const key of ['block','message','args']) {
+      const block = Object.assign(key==='block' ? make() : {}, {type:'text',text:'x'.repeat(65536)})
+      const message = Object.assign(key==='message' ? make() : {}, {role:'user',content:[block]})
+      const args = Object.assign(key==='args' ? make() : {}, {messages:[message],descriptors:[]})
+      const ref = rustCall('codex.project', args)
+      if (ref.fault) assert.throws(() => codex('project',args), {code:ref.fault.code})
+      else assert.deepEqual(codex('project',args),ref.value)
+    }
+  }
+})

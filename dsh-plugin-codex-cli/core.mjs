@@ -1,4 +1,4 @@
-import { isProxy } from 'node:util/types'
+import { isBoxedPrimitive, isProxy } from 'node:util/types'
 import { rustCall } from './rust-core.mjs'
 
 // Preserve the Harness error contract. Never copy a CLI diagnostic or rejected
@@ -12,14 +12,18 @@ export function failure(code, message) {
 
 // Probe only ordinary fields. An accessor, proxy or custom serializer should
 // still be observed once by the normal JSON request, never by a dry run.
-const plain = value => value != null && typeof value === 'object' && !isProxy(value) && !('toJSON' in value)
+function plain(value) {
+  if (!value || typeof value !== 'object' || isProxy(value) || Array.isArray(value) || isBoxedPrimitive(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return (proto === Object.prototype || proto === null) && !('toJSON' in value)
+}
 function field(obj, key) {
   const d = Object.getOwnPropertyDescriptor(obj, key)
   // JSON serializes all array elements, but only enumerable object fields.
   if (d && (typeof key === 'number' || d.enumerable)) return d.value
 }
-const list = value => Array.isArray(value) && plain(value) && !Object.hasOwn(value, 'constructor')
-  && Object.getPrototypeOf(value) === Array.prototype
+const list = value => !isProxy(value) && Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype
+  && !Object.hasOwn(value, 'constructor') && !('toJSON' in value)
 
 // Plain text can dwarf a whole conversation's control metadata. Keep
 // immutable strings local when they only pass through the projection. Rust

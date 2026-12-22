@@ -71,7 +71,8 @@ function Get-DesktopFrame([Diagnostics.Process]$App,[Diagnostics.Stopwatch]$Cloc
 function Measure-Desktop([string]$Variant,[int]$Round) {
   $entry = [ordered]@{ variant=$Variant; round=$Round; status='failed'; reason='profile'; samples=[Collections.Generic.List[object]]::new() }
   $report.runs.Add($entry)
-  $profileRoot = Assert-TemporaryPath (Join-Path $Profiles $Variant)
+  $folder = if ($Round -eq 1) { $Variant } else { "$Variant-second" }
+  $profileRoot = Assert-TemporaryPath (Join-Path $Profiles $folder)
   $profileDir = Assert-TemporaryPath (Join-Path $profileRoot 'profiles/desktop')
   $packages = @('@kadaliao/dsh-bots','@xmanrui/dsh-im','@jingyi0605/codingns4dsh',
      'dsh-plugin-agent-workbench','dsh-plugin-codex-cli','dsh-plugin-git-env')
