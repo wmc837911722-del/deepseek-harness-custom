@@ -1,4 +1,44 @@
-import { rustCall } from './rust-core.mjs';
+import { rustCall, withRust } from './rust-core.mjs';
+
+const fits = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+export function canAcquire(used, max, human) {
+  if (!fits(used) || !fits(max) || !max || typeof human !== 'boolean') {
+    return rustCall('bots.queue.acquire', { used, max, human });
+  }
+  return Boolean(withRust(wasm => wasm.queue_acquire(used, max, +human)));
+}
+
+// Project a snapshot before borrowing Wasm memory. Never invoke a getter
+// while the buffer is in use; only copy back one decision byte per row.
+export function planQueue(queue, max, used) {
+  if (!fits(used) || !fits(max) || !max) {
+    return rustCall('bots.queue.plan', { queue, max, used });
+  }
+  const seen = new Set();
+  const flags = new Uint8Array(queue.length);
+  for (let i = 0; i < queue.length; i++) {
+    const t = queue[i];
+    const invalid = typeof t.id !== 'string' || !t.id || seen.has(t.id);
+    seen.add(t.id);
+    flags[i] = (invalid || t.busy || t.attempted || t.ended ? 1 : 0)
+      | (t.started ? 2 : 0) | (t.available === true ? 4 : 0) | (t.held ? 8 : 0)
+      | (t.human.length ? 16 : 0) | (t.human.some(Boolean) ? 32 : 0);
+  }
+  withRust(wasm => {
+    const ptr = wasm.reserve_input(flags.length) >>> 0;
+    const bytes = new Uint8Array(wasm.memory.buffer, ptr, flags.length);
+    bytes.set(flags);
+    wasm.queue_plan(used, max);
+    flags.set(bytes);
+  });
+  const plan = [];
+  for (let index = 0; index < flags.length; index++) {
+    const result = flags[index];
+    if (result === 1) plan.push({ index, action: 'stop' });
+    else if (result) plan.push({ index, human: Boolean(result & 32), action: (result & 3) === 2 ? 'launch' : 'deliver' });
+  }
+  return plan;
+}
 
 // Native calls can synchronously publish more events. Reserve the entire Rust
 // plan and publish per-ticket promises before invoking any controller methods.
@@ -43,7 +83,7 @@ export function createTicketQueue({ tickets, store, slots, parkedOf, enabled, st
       human: parkedOf(t).map(message => Boolean(message.human)),
     }));
     if (queue.length) {
-      const plan = rustCall('bots.queue.plan', { queue, max: slots.max(), used: slots.count() });
+      const plan = planQueue(queue, slots.max(), slots.count());
       for (const { index, action, human } of plan) {
         const { id, held } = queue[index];
         if (action !== 'stop' && !slots.acquire(id, { human })) continue;

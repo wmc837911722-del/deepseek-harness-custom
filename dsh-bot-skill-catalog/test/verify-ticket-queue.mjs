@@ -168,3 +168,19 @@ test('targeted pump completes after a failed launch even if its replacement is b
   await Promise.all([a, full]);
   assert.equal(recovered, true);
 });
+
+test('compact admission matches the JSON contract across duplicate, held, ended and parked rows', async () => {
+  const { planQueue, canAcquire } = await load('ticket-queue.mjs');
+  const { rustCall } = await load('rust-core.mjs');
+  for (const max of [1, 3, 0xffffffff, 0x100000000]) for (const used of [0, 1, 3, 4, 6]) {
+    for (const human of [false, true]) {
+      assert.equal(canAcquire(used, max, human), rustCall('bots.queue.acquire', { used, max, human }));
+    }
+    const queue = Array.from({ length: 256 }, (_, n) => ({
+      id: n === 5 ? '' : 'a' + (n % 215), attempted: !!(n & 1), busy: !!(n & 2),
+      started: !!(n & 4), ended: !!(n & 8), held: !!(n & 16), available: !!(n & 32),
+      human: n & 64 ? [false, !!(n & 128)] : [],
+    }));
+    assert.deepEqual(planQueue(queue, max, used), rustCall('bots.queue.plan', { queue, max, used }));
+  }
+});

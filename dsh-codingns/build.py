@@ -15,7 +15,7 @@ from adapt import adapt, POLICIES
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 CLIENT = runpy.run_path(str(ROOT / 'dsh-plugin-agent-workbench/scripts/codingns-package.py'))
-VERSION = '0.3.0-rc.3+local.harness.4'
+VERSION = '0.3.0-rc.3+local.harness.5'
 BUNDLE = 'data/build/dist/client/bundle.js'
 
 
@@ -61,7 +61,7 @@ def build(src, dest):
     for name in ['host.mjs', 'rust-core.mjs', 'dsh_core.wasm']:
         add('lib/' + name, (HERE / name).read_bytes())
     add('RUST-NOTICE.txt', (
-        'Codingns4DSH ' + VERSION + ' (GPL-3.0-or-later). Modified 2026-12-21.\n'
+        'Codingns4DSH ' + VERSION + ' (GPL-3.0-or-later). Modified 2026-12-22.\n'
         'Host session, approval, routing, delivery and quota rules now use Rust/WebAssembly.\n'
         'Includes the local workbench client presentation. See the accompanying Harness source archive,\n'
         'dsh-codingns/build.py, rust/src/codingns and scripts/build_rust.py.\n'

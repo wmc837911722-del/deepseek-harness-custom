@@ -10,11 +10,21 @@ function Reply({text}){
       v.startsWith('*') ? <strong key={j}>{v.slice(2,-2)}</strong> : <code key={j}>{v.slice(1,-1)}</code> : v)}</span>)
 }
 
+// Large tool outputs are common. Defer their DOM text node until expanded
+// and drop it when collapsed. Keep the summary usable without the full body.
+function Tool({text}) {
+  const [open,setOpen]=useState(false)
+  return <details className="wb-tool" onToggle={e=>setOpen(e.currentTarget.open)}>
+    <summary><ChevronDown size={13}/>{text.slice(0,96).split('\n',1)[0]}</summary>
+    {open && <pre>{text}</pre>}
+  </details>
+}
+
 // A PTY update or a streamed token refreshes the board. Reuse completed
 // messages even when the host sends a fresh JSON object for each item.
 const Message=React.memo(function Message({type,text,agentId,agentName,notify}){
   const [copied,setCopied]=useState(false)
-  if (type==='tool') return <details className="wb-tool"><summary><ChevronDown size={13}/>{text.split('\n',1)[0].slice(0,96)}</summary><pre>{text}</pre></details>
+  if (type==='tool') return <Tool text={text}/>
   if (type!=='text') return <div className={'wb-post '+type}>{text}</div>
   return <div className="wb-answer">
     <header><Logo agent={agentId} size={16}/>{agentName}
@@ -33,12 +43,32 @@ export function Chat({tab,project,agent,detail,act,drafts,notify,attach}) {
   const locked=useRef(false)
   const body=useRef()
   const pinned=useRef(true)
+  const lastScroll=useRef(0)
+  // Keep recent messages cheap to mount. Reveal the retained history when
+  // scrolling up or explicitly requested, anchored on the same text.
+  const [expanded,setExpanded]=useState(false)
+  const anchor=useRef(null)
+  const items=detail?.items||[]
+  const first=expanded?0:Math.max(0,items.length-48)
+  function showHistory(){
+    const el=body.current
+    if(!first||!el||anchor.current!==null)return
+    pinned.current=false
+    anchor.current=el.scrollHeight-el.scrollTop
+    setExpanded(true)
+  }
   const input=useRef()
   const busy=['running','approval','cancelling'].includes(tab.status)
   function change(value){setDraft(value);drafts.current[tab.id]=value}
   useLayoutEffect(()=>{
-    if(pinned.current) body.current.scrollTop=body.current.scrollHeight
-  },[detail])
+    if(!detail)return
+    const el=body.current
+    if(anchor.current!==null){
+      lastScroll.current=Math.max(0,el.scrollHeight-anchor.current)
+      anchor.current=null
+    }
+    el.scrollTop=pinned.current?el.scrollHeight:lastScroll.current
+  },[detail,expanded])
   useEffect(()=>{
     input.current.style.height='auto'
     input.current.style.height=Math.min(160,input.current.scrollHeight)+'px'
@@ -55,17 +85,21 @@ export function Chat({tab,project,agent,detail,act,drafts,notify,attach}) {
   const ask=detail?.approvals?.[0]
   return <>
     <div className="wb-feed" ref={body} onScroll={e=>{
+      if (!detail)return
       const el=e.currentTarget
+      lastScroll.current=el.scrollTop
       pinned.current=el.scrollHeight-el.clientHeight-el.scrollTop < 64
+      if(!pinned.current)showHistory()
     }}>
       {detail?.truncated && <small>这里只显示最近的对话。</small>}
+      {first>0 && <button className="wb-quiet" onClick={showHistory}>显示较早的 {first} 条消息</button>}
       {!detail && tab.hasHistory && <span className="wb-pulse">正在读取会话…</span>}
       {!detail?.items?.length && !tab.hasHistory && <div className="wb-center">
         <Logo agent={agent.id} size={23}/>
         <h3>开始与 {agent.name} 聊天</h3>
         <p>让它检查代码、解释输出或修改项目文件。</p>
       </div>}
-      {detail?.items?.map(({type,text},i)=><Message key={i} type={type} text={text} agentId={agent.id} agentName={agent.name} notify={notify}/>)}
+      {items.slice(first).map(({type,text},i)=><Message key={i+first} type={type} text={text} agentId={agent.id} agentName={agent.name} notify={notify}/>)}
       {busy && !ask && <span className="wb-pulse">{tab.status==='cancelling'?'正在停止':'正在处理'}…</span>}
     </div>
     {ask && <div className="wb-ask">

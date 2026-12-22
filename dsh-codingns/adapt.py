@@ -161,6 +161,19 @@ def store(m):
         }
     """,8))
     m.text += """
+// Only plain scalar records can use the shorter wire format. If either
+// argument carries provider metadata, a role or any new field, use the
+// complete Rust merge. Session IDs and timestamps stay on this store.
+const scalarFields=new Set(['adapterId','status','nativeApprovalMode','title',
+    'providerSessionId','modelId','effortId','serviceTierId','providerId','cwd']);
+const scalarRecordFields=new Set([...scalarFields,'dshSessionId','updatedAt','createdAt']);
+function isScalarRow(value,allowed) {
+    if (!value || Object.getPrototypeOf(value)!==Object.prototype) return false;
+    for (const key of Object.getOwnPropertyNames(value)) {
+        if (!allowed.has(key) || (typeof value[key]!=='string' && value[key]!==undefined)) return false;
+    }
+    return true;
+}
 function sessionFields(input) {
     const output = {};
     for (const key of ['dshSessionId','adapterId','modelId','effortId','serviceTierId','providerId',
@@ -210,6 +223,19 @@ function sessionFields(input) {
 
     m.function('normalizeDelegatedTargets', "return decide('session.targets',value);")
     m.between('        const adapterId = normalizeAdapterId(patch.adapterId', '        if (base !== undefined && sameRecord', indent_body("""
+        if (isScalarRow(previous,scalarRecordFields) && isScalarRow(patch,scalarFields)) {
+            const update=decide('session.scalarPatch',[previous.adapterId,previous.status,
+                patch.adapterId,patch.status,patch.nativeApprovalMode,
+                normalizeSessionTitle(patch.title?.trim())?.toWellFormed(),patch.providerSessionId,
+                patch.modelId,patch.effortId,patch.serviceTierId,patch.providerId,patch.cwd]);
+            if (update) {
+                if (Object.keys(update).every(k=>previous[k]===update[k])) return {...previous};
+                const next={...previous,...update,updatedAt:now};
+                this.records.set(sessionId,next);
+                this.schedulePersist();
+                return {...next};
+            }
+        }
         const record = decide('session.upsert', {sessionId,now,previous,patch:{
             ...sessionFields(patch),antigravityOrchestrator:patch.antigravityOrchestrator,
             title:normalizeSessionTitle(patch.title?.trim())?.toWellFormed(),
@@ -365,8 +391,21 @@ def background(m):
 
 
 def recovery(m):
+    m.text="import {createTurnSync} from '@host';\n"+m.text.replace('externalTurnSyncState, supportsBackgroundTurns','supportsBackgroundTurns')
+    m.text=m.text.replace('externalTurnSyncState(session.snapshotEvents())','scan(session.snapshotEvents(), session)').replace(
+        'stopped = true; clearInterval(timer);','stopped = true; scan.clear(); clearInterval(timer);')
     m.between('const MAX_EXTERNAL_TURN_ATTEMPTS', '/** Wakes native', '')
+    m.between('    const inspect = () =>', '    const unsubscribeNative =', indent_body("""
+        const inspect = () => {
+            const now = Date.now();
+            for (const [id,last] of recoveredAt) {
+                if (now - last >= policy.cooldown) recoveredAt.delete(id);
+            }
+            for (const session of native?.list?.() ?? []) void recover(session);
+        };
+    """,4))
     m.text=m.text.replace('    const pending = new Map();',"""    const pending = new Map();
+    const scan = createTurnSync();
     const policy = decide('delivery.policy');
     const bound = (turn,driver) => registry.isBackgroundTurnBound(turn,driver);""")
     # Pin the originating driver across ensure(), without adding any private field
@@ -439,5 +478,5 @@ def adapt(path, source):
     if source == text.encode():
         return source
     # The upstream map describes different lines. Keep maps for untouched files only.
-    return ('// Local Harness Rust integration, 2026-12-21. GPL-3.0-or-later.\n'
+    return ('// Local Harness Rust integration, 2026-12-22. GPL-3.0-or-later.\n'
             + re.sub(r'(?m)^//# sourceMappingURL=.*$', '', text)).encode()

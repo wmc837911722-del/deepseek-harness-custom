@@ -129,3 +129,82 @@ pub(super) fn advance(a: &Value) -> Value {
         "windowStart":s.window, "windowEnd":s.end,
         "track":s.first_model.is_none() || s.window.is_some()})
 }
+
+// Wire dictionary only. Unknown labels and retries still use advance(). Both
+// paths classify events through Timing::event and validate tokens in Rust.
+pub(super) const LABELS: &[&str] = &[
+    "",
+    "item.started",
+    "item.completed",
+    "turn.started",
+    "turn.completed",
+    "item/started",
+    "item/completed",
+    "turn/started",
+    "turn/completed",
+    "item/agentMessage/delta",
+    "item/reasoning/delta",
+    "command_execution",
+    "agent_message",
+    "agentMessage",
+    "reasoning",
+    "commandExecution",
+    "error",
+];
+
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)] // export names only
+#[unsafe(no_mangle)]
+pub extern "C" fn codex_timing(
+    start: f64,
+    end: f64,
+    events: usize,
+    input: f64,
+    output: f64,
+    cached: f64,
+) -> usize {
+    crate::wasm::BUFFER.with_borrow_mut(|buf| {
+        // The caller reserves a minimum of 6 doubles for the result.
+        if events > 64 || buf.len() < (events * 10).max(48) {
+            return 0;
+        }
+        let mut timer = Timing {
+            start,
+            ..Timing::default()
+        };
+        for slot in buf.chunks_exact(10).take(events) {
+            let (Some(kind), Some(item)) =
+                (LABELS.get(slot[8] as usize), LABELS.get(slot[9] as usize))
+            else {
+                return 0;
+            };
+            timer.event(
+                f64::from_le_bytes(slot[..8].try_into().unwrap()),
+                kind,
+                item,
+            );
+            if timer.first_model.is_some() {
+                break;
+            }
+        }
+        let mut result = [
+            ms(end - start) as f64,
+            timer.first_event.map_or(f64::NAN, |n| n as f64),
+            timer.first_model.map_or(f64::NAN, |n| n as f64),
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ];
+        if let (Some(i), Some(o)) = (token_count(input), token_count(output)) {
+            result[3] = i as f64;
+            result[4] = o as f64;
+            if let Some(c) = token_count(cached).filter(|c| *c <= i) {
+                result[5] = c as f64;
+            }
+        }
+        for (slot, n) in buf.chunks_exact_mut(8).zip(result) {
+            slot.copy_from_slice(&n.to_le_bytes());
+        }
+        1
+    })
+}

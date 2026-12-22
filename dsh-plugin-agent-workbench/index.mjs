@@ -1,5 +1,6 @@
 import { rustCall } from './rust-core.mjs'
 import {windowsHome,requirePrivateDirectory} from './windows/setup/home.mjs'
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 export const name = 'agent-workbench'
@@ -20,14 +21,22 @@ export function authorize(req, server, connection, admittedPeer) {
   return !!peer && peer === connection.browserPeer
 }
 
+// The Desktop runtime supports synchronous ESM loading. Resolve each local
+// adapter only when the host invokes it, keeping launch and disposal atomic.
+const load = createRequire(import.meta.url)
+const adapters = {
+  discoverAgents: () => load('./terminal/discover.mjs').discoverAgents(),
+  createTerminal: options => load('./terminal/index.mjs').createTerminal(options),
+  createChat: options => load('./engines/index.mjs').createChat(options),
+  inspectProject: (cwd, options) => load('./project/index.mjs').inspectProject(cwd, options),
+}
+
 async function initialize(rawHome, active) {
   const home = process.platform === 'win32' ? windowsHome(rawHome) : rawHome || join(homedir(), '.dsh')
-  const [{ Workbench }, { discoverAgents, createTerminal }, { createChat }, { inspectProject }] =
-    await Promise.all([import('./host.mjs'), import('./terminal/index.mjs'),
-      import('./engines/index.mjs'), import('./project/index.mjs')])
+  const { Workbench } = await import('./host.mjs')
   if (!active()) throw new Error('工作台已关闭')
   requirePrivateDirectory(home)
-  return new Workbench({ dir: join(home, 'agent-workbench'), discoverAgents, createTerminal, createChat, inspectProject })
+  return new Workbench({ dir: join(home, 'agent-workbench'), ...adapters })
 }
 
 export function apply(ctx) {

@@ -1,4 +1,4 @@
-import { directoryEntries, toolDescriptor } from './tool-directory.mjs'
+import { directoryEntries, descriptorWire, toolDescriptor } from './tool-directory.mjs'
 import { turnTimer } from './timing.mjs'
 import { retryLogFilter, watchCliBackoff } from './cli-backoff.mjs'
 import { codex, policy, failure, fromFailure } from './core.mjs'
@@ -178,7 +178,7 @@ function projectConversation({ system, messages, tools }, config) {
     return toolDescriptor(item,snapshot.length)
   })
   const { catalog, ...projection } = codex('project', {
-    system, messages, descriptors, handles, modalities: config.inputModalities,
+    system, messages, descriptors: descriptorWire(descriptors), handles, modalities: config.inputModalities,
     skills: config.botSkillNames && [...config.botSkillNames],
   })
   // Keep the exact original schemas for a possible lookup, even when the

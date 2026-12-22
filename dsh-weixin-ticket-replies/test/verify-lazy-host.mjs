@@ -26,6 +26,18 @@ try {
   hooks.deregister()
 }
 assert.ok(api)
+const local = createRequire(url('index.js'))
+for (const [id, entry] of [['@wecom/aibot-node-sdk','WSClient'],
+                           ['qrcode','toDataURL'], ['undici','EnvHttpProxyAgent']]) {
+  assert.ok(!loaded.has(pathToFileURL(local.resolve(id)).href), id + ' eagerly loaded')
+  assert.equal(typeof local(id)[entry], 'function')
+}
+const { default: qr } = await import(url('../src/channels/shared/qrcode.mjs'))
+assert.match(await qr.toDataURL('offline'), /^data:image\/png/)
+const { createTelegramHttpTransport } = await import(url('../src/channels/telegram/telegram-http.mjs'))
+const transport = createTelegramHttpTransport()
+assert.equal(typeof transport.FormDataImpl, 'function')
+await transport.destroy()
 const chunks = readdirSync(dir).filter(name => /^im-.+\.js$/.test(name))
 const pending = new Set(['WhatsappRuntime', 'createWhatsappWebSession', 'WSClient', 'registerApp'])
 for (const file of chunks) {

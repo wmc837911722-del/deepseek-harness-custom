@@ -22,8 +22,10 @@ async function screen(t) {
 }
 
 test('packaged desktop factory mounts xterm only on demand and releases its styles and observers',async t=>{
-  const {root}=await screen(t)
+  const {root,visible}=await screen(t)
   let loader,canvases=0
+  const history=[...Array.from({length:55},(_,i)=>({type:'user',text:'history '+i})),
+    {type:'tool',text:'summary\ntool details'},{type:'text',text:'hello'}]
   const slots={},calls=[],observers=new Set()
   window.__ModuleLoader__={load:value=>{loader=value}}
   window.HTMLCanvasElement.prototype.getContext=()=>{canvases++;return null}
@@ -42,7 +44,7 @@ test('packaged desktop factory mounts xterm only on demand and releases its styl
     const value=method==='sync'?{
       instance:'test',serial:1,projects:[{id:'p',name:'project',path:'/test'}],agents:[],tabs,
       details:Object.fromEntries(params.views.map(({id})=>[id,id==='terminal'?
-        {generation:'pty',rev:1,chunk:'hello',end:5}:{items:[{type:'text',text:'hello'}],rev:1}]))
+        {generation:'pty',rev:1,chunk:'hello',end:5}:{items:history,rev:1}]))
     }:true
     return {ok:true,json:async()=>({value})}
   }
@@ -74,6 +76,25 @@ test('packaged desktop factory mounts xterm only on demand and releases its styl
   assert.doesNotMatch(css(),/\.wb-body|\.xterm-screen/)
   await mount(true)
   assert.ok(document.querySelector('.wb-answer'))
+  assert.equal(document.querySelectorAll('.wb-post.user').length,46)
+  const earlier=document.querySelector('.wb-feed button')
+  assert.match(earlier.textContent,/较早的 9 条消息/)
+  await act(async()=>earlier.click())
+  assert.equal(document.querySelectorAll('.wb-post.user').length,55)
+  const tool=document.querySelector('.wb-tool')
+  assert.equal(tool.querySelector('pre'),null)
+  const toggle=()=>act(async()=>{
+    tool.open=!tool.open
+    await new Promise(resolve=>setTimeout(resolve,5))
+  })
+  await toggle()
+  assert.match(tool.querySelector('pre').textContent,/tool details/)
+  await toggle()
+  assert.equal(tool.querySelector('pre'),null)
+  await act(async()=>visible(false))
+  assert.equal(document.querySelector('.wb-post'),null)
+  await act(async()=>visible(true))
+  assert.equal(document.querySelectorAll('.wb-post.user').length,55)
   assert.match(css(),/\.wb-body/)
   assert.doesNotMatch(css(),/\.xterm-screen/)
   assert.equal(canvases,0,'chat pane must not initialize the terminal library')
@@ -275,4 +296,34 @@ for(const mode of ['terminal','chat']) test('hidden '+mode+' refresh backs off o
   assert.equal(feed.board.tabs[0].active,true)
   await tick(85)
   assert.deepEqual(calls,['scan','sync','sync','sync','sync','sync'])
+})
+
+test('minimize evicts chat details even across an in-flight sync; PTYs keep polling and restore requests a full chat',async t=>{
+  const {root,visible}=await screen(t)
+  t.mock.timers.enable({apis:['setTimeout']})
+  const calls=[]
+  let feed,gate
+  async function rpc(method,{views}={}){
+    if(method==='scan')return
+    calls.push(views)
+    if(gate)await gate.promise
+    return {instance:'test',serial:1,tabs:[
+      {id:'a',open:true,mode:'chat'},{id:'b',open:true,active:true,mode:'terminal'}
+    ],details:Object.fromEntries(views.map(({id})=>[id,id==='a'?
+      {rev:1,items:[{text:'history'}]}:{generation:'pty',chunk:'+',end:1,rev:1}]))}
+  }
+  function View(){feed=useFeed(rpc,['a','b']);return null}
+  await act(async()=>root.render(el(View)))
+  assert.ok(feed.board.details.a)
+  gate=Promise.withResolvers()
+  await act(async()=>t.mock.timers.tick(85))
+  await act(async()=>visible(false))
+  assert.deepEqual(Object.keys(feed.board.details),['b'])
+  await act(async()=>{gate.resolve();gate=null})
+  assert.deepEqual(Object.keys(feed.board.details),['b'])
+  await act(async()=>t.mock.timers.tick(0))
+  assert.deepEqual(calls.at(-1).map(v=>v.id),['b'])
+  await act(async()=>visible(true))
+  assert.equal(calls.at(-1)[0].rev,undefined)
+  assert.equal(feed.board.details.a.items[0].text,'history')
 })

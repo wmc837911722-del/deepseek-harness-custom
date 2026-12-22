@@ -64,6 +64,7 @@ def build(upstream, output, node_modules=None):
             "mobile-stream.patch",
             "lazy-host.patch",
             "channel-policy.patch",
+            "defer-transports.patch",
         )
         for patch in patches:
             subprocess.run(["patch", "--batch", "-F", "0", "-p1", "-i", str(SOURCE / patch)], cwd=package, check=True)
@@ -83,7 +84,7 @@ def build(upstream, output, node_modules=None):
                 raise ValueError("--node-modules must be a dependency directory")
             (package / "node_modules").symlink_to(node_modules.resolve(), target_is_directory=True)
 
-        env = {**os.environ, "NODE_ENV": "development", "DSH_IM_CLIENT_ID": "@xmanrui/dsh-im"}
+        env = {**os.environ, "NODE_ENV": "production", "DSH_IM_CLIENT_ID": "@xmanrui/dsh-im"}
         subprocess.run(["npm", "run", "build", "--ignore-scripts"], cwd=package, env=env, check=True)
         # Files created by patch and npm inherit the caller's umask. Normalize
         # all package inputs using the upstream executable map. Never traverse

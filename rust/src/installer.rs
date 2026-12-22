@@ -18,15 +18,15 @@ fn supported(name: &str, version: &str) -> bool {
             .is_some_and(|n| (from..=to).contains(&n))
     };
     match name {
-        CODINGNS => version == "0.3.0-rc.3" || range("0.3.0-rc.3+local.harness.", 1, 3),
-        BOTS => matches!(version, "1.1.0" | "1.1.1" | "1.1.2") || range("1.0.", 0, 21),
-        IM => range("5.11.0+local.weixintickets.", 4, 12),
+        CODINGNS => version == "0.3.0-rc.3" || range("0.3.0-rc.3+local.harness.", 1, 4),
+        BOTS => matches!(version, "1.1.0" | "1.1.1" | "1.1.2" | "1.1.3") || range("1.0.", 0, 21),
+        IM => range("5.11.0+local.weixintickets.", 4, 13),
         CODEX => {
-            matches!(version, "0.5.0" | "0.5.1" | "0.5.2" | "0.5.3")
+            matches!(version, "0.5.0" | "0.5.1" | "0.5.2" | "0.5.3" | "0.5.4")
                 || range("0.3.", 3, 6)
                 || range("0.4.", 0, 6)
         }
-        GIT => matches!(version, "0.1.0" | "0.1.1" | "0.2.0" | "0.2.1"),
+        GIT => matches!(version, "0.1.0" | "0.1.1" | "0.2.0" | "0.2.1" | "0.2.2"),
         RAIL => range("0.1.", 1, 3),
         BENCH => serde_json::from_str::<Vec<&str>>(include_str!(
             "../../dsh-plugin-agent-workbench/windows/setup/versions.json"
@@ -195,6 +195,24 @@ mod tests {
         assert!(validate(&data).is_err());
         assert_eq!(plan(&data).unwrap()["changes"], json!([IM]));
     }
+    #[test]
+    fn upgrade_from_v1_1_3() {
+        let mut data = sample();
+        for (name, version) in [
+            (BOTS, "1.1.3"),
+            (IM, "5.11.0+local.weixintickets.13"),
+            (CODEX, "0.5.4"),
+            (GIT, "0.2.2"),
+            (BENCH, "1.10.5"),
+            (CODINGNS, "0.3.0-rc.3+local.harness.4"),
+        ] {
+            data["installed"][name]["version"] = json!(version);
+        }
+        let result = plan(&data).unwrap();
+        assert_eq!(result["changes"], json!(COMMON));
+        assert_eq!(result["blocked"], json!([]));
+    }
+
     #[test]
     fn upgrade_from_v1_1_0() {
         let mut data = sample();

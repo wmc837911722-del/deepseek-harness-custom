@@ -88,7 +88,7 @@ pub fn process(bytes: &[u8]) -> Vec<u8> {
 #[allow(unsafe_code)] // exported symbol names only
 mod wasm {
     use std::cell::RefCell;
-    thread_local! { static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
+    thread_local! { pub(crate) static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
 
     #[unsafe(no_mangle)]
     pub extern "C" fn reserve_input(size: usize) -> *mut u8 {

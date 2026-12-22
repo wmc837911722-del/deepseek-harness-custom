@@ -3,9 +3,6 @@ use super::*;
 fn external(v: &Value) -> bool {
     v["kind"] == "codingns-external-turn"
 }
-fn identity(v: &Value) -> String {
-    json!([v["providerSessionId"], v["externalTurnId"]]).to_string()
-}
 fn read(a: &Value) -> Value {
     for row in rows(a).iter().rev() {
         if row["role"] != "user" {
@@ -25,74 +22,91 @@ fn read(a: &Value) -> Value {
     Value::Null
 }
 
-// Only message identities, inbox offsets and the presence of a text reply
-// cross the boundary. Keep the log and the actual output on the host.
-fn sync(a: &Value) -> Value {
-    let mut queues: [Vec<Option<String>>; 2] = Default::default();
+// Compact projection of the native event stream. Provider and turn IDs remain
+// opaque to Rust. Each external notice gets its own nonzero ordinal. Repeated
+// identities are folded into the native Map only when the host materializes it.
+fn sync(a: &Value) -> Result<Value, String> {
+    let start = &a["cursor"];
+    let mut current = start["current"].as_i64().unwrap_or(0);
+    let mut replied = start["replied"] == true;
+    let mut ordinal = start["ordinal"].as_i64().unwrap_or(0);
+    if !(0..=i32::MAX.into()).contains(&ordinal) || current.unsigned_abs() > ordinal as u64 {
+        return Err("Invalid CodingNS replay cursor".into());
+    }
+    let mut queues: [Vec<i64>; 2] = [0usize, 1].map(|i| {
+        rows(&start["queues"][i])
+            .iter()
+            .map(|v| v.as_i64().unwrap_or_default())
+            .collect()
+    });
     let mut delivered = Vec::new();
     let mut suppressed = Vec::new();
-    let mut attempts = serde_json::Map::new();
-    let mut current = None;
-    let mut replied = false;
-    for e in rows(a) {
-        match e["type"].as_str() {
-            Some("turn/start") => {
-                current = None;
-                replied = false
+    let mut attempts = Vec::new();
+    let mut edits = rows(&a["edits"]).iter();
+    let tape = a["tape"].as_str().ok_or("Missing CodingNS recovery tape")?;
+    for e in tape.bytes() {
+        match e {
+            b'S' => {
+                current = 0;
+                replied = false;
             }
-            Some("agent/inbox/spliced") => {
-                let q = match e["target"].as_str() {
+            b'I' => {
+                let edit = edits.next().ok_or("Missing inbox edit")?;
+                let q = match edit[0].as_str() {
                     Some("next-turn") => &mut queues[0],
                     Some("next-step") => &mut queues[1],
-                    _ => continue,
+                    _ => return Err("Invalid inbox target".into()),
                 };
-                let offset = e["start"].as_i64().unwrap_or(0);
+                let offset = edit[1].as_i64().unwrap_or(0);
                 let start = if offset < 0 {
                     (q.len() as u64).saturating_sub(offset.unsigned_abs())
                 } else {
                     (offset as u64).min(q.len() as u64)
                 };
                 let end = start
-                    .saturating_add(e["removedCount"].as_u64().unwrap_or_default())
+                    .saturating_add(edit[2].as_u64().unwrap_or_default())
                     .min(q.len() as u64);
                 q.splice(
                     start as usize..end as usize,
-                    rows(&e["inserted"])
-                        .iter()
-                        .map(|s| external(s).then(|| identity(s))),
+                    rows(&edit[3]).iter().map(|v| {
+                        if v == true {
+                            ordinal += 1;
+                            ordinal
+                        } else {
+                            0
+                        }
+                    }),
                 );
             }
-            Some("user/message") if external(&e["source"]) => {
-                let key = identity(&e["source"]);
-                let count = attempts.entry(key.clone()).or_insert(json!(0));
-                *count = json!(count.as_u64().unwrap_or_default() + 1);
-                current = Some((
-                    key,
-                    e["source"]["providerSessionId"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty()),
-                ));
+            b'U' | b'u' => {
+                ordinal += 1;
+                current = if e == b'U' { ordinal } else { -ordinal };
+                attempts.push(ordinal);
             }
-            Some("assistant/message") if e["text"] == true => replied = true,
-            Some("turn/end") => {
-                if let Some((key, bound)) = current.take() {
-                    if bound && replied && e["outcome"] == "completed" {
-                        delivered.push(key)
-                    } else if e["outcome"] == "aborted" && e["reason"] == "user" {
-                        suppressed.push(key)
-                    }
+            b'R' => replied = true,
+            b'C' | b'A' | b'E' => {
+                if current > 0 && replied && e == b'C' {
+                    delivered.push(current)
+                } else if current != 0 && e == b'A' {
+                    suppressed.push(current.abs())
                 }
+                current = 0;
                 replied = false;
             }
-            _ => (),
+            _ => return Err("Unknown CodingNS recovery event".into()),
         }
     }
-    let pending: Vec<_> = current
-        .into_iter()
-        .map(|t| t.0)
-        .chain(queues.into_iter().flatten().flatten())
+    if edits.next().is_some() {
+        return Err("Unused inbox edit".into());
+    }
+    let pending: Vec<_> = std::iter::once(current.abs())
+        .chain(queues.iter().flatten().copied())
+        .filter(|v| *v > 0)
         .collect();
-    json!({"pending":pending,"delivered":delivered,"suppressed":suppressed,"attempts":attempts})
+    Ok(
+        json!({"pending":pending,"delivered":delivered,"suppressed":suppressed,"attempts":attempts,
+        "cursor":{"current":current,"replied":replied,"ordinal":ordinal,"queues":queues}}),
+    )
 }
 fn supports(id: &Value) -> bool {
     matches!(id.as_str(), Some("claude-code" | "zcode"))
@@ -101,7 +115,7 @@ fn supports(id: &Value) -> bool {
 pub(super) fn dispatch(op: &str, a: Value) -> Result<Value, String> {
     Ok(match op {
         "read" => read(&a),
-        "sync" => sync(&a),
+        "sync" => return sync(&a),
         "supports" => json!(supports(&a)),
         "policy" => json!({"cooldown":15000,"maxQueued":4096,"pollInterval":2000}),
         "bound" => json!(
@@ -129,4 +143,40 @@ pub(super) fn dispatch(op: &str, a: Value) -> Result<Value, String> {
         ),
         _ => return Err("Unknown CodingNS delivery operation".into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuation_preserves_an_unfinished_turn_and_inbox_order() {
+        let first = sync(&json!({
+            "tape":"ISUR","edits":[["next-step",0,0,[true,false,true]]]
+        }))
+        .unwrap();
+        assert_eq!(first["attempts"], json!([3]));
+        assert_eq!(first["pending"], json!([3, 1, 2]));
+        let next = sync(&json!({
+            "cursor":first["cursor"],"tape":"CISuRCSUA",
+            "edits":[["next-step",-1,1,[true]]]
+        }))
+        .unwrap();
+        assert_eq!(next["delivered"], json!([3]));
+        assert_eq!(next["suppressed"], json!([6]));
+        assert_eq!(next["pending"], json!([1, 4]));
+        assert_eq!(next["attempts"], json!([5, 6]));
+    }
+
+    #[test]
+    fn missing_edits_and_unknown_operations_cannot_advance_the_cursor() {
+        for a in [
+            json!({"tape":"IX"}),
+            json!({"tape":"S?"}),
+            json!({"tape":"SR","edits":[[]]}),
+            json!({"tape":"C","cursor":{"ordinal":0,"current":1}}),
+        ] {
+            assert!(sync(&a).is_err());
+        }
+    }
 }

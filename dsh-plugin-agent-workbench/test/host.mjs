@@ -194,3 +194,30 @@ test('disconnected chat runtimes release capacity without losing native id',asyn
   await call('send',{id:first,text:'resume'})
   assert.equal(calls.at(-1).resumeId,native)
 })
+
+test('idle history stays compact on restore and repeated sync; reopening, rename and append preserve text',async t=>{
+  const {host,cfg,open,call,calls}=await fixture(t)
+  const id=await open()
+  const text='脚本 😀 payload\n'.repeat(3900)
+  await call('send',{id,text})
+  calls[0].emit({type:'text',text:'reply'})
+  calls[0].emit({type:'done'})
+  await call('close',{id})
+  assert.equal(host.tabs.get(id).items.length,0)
+  const restored=new Workbench(cfg)
+  t.after(()=>restored.dispose())
+  await restored.call('scan')
+  const state=await restored.call('sync')
+  assert.equal(state.tabs[0].hasHistory,true)
+  assert.equal(restored.tabs.get(id).items.length,0)
+  await restored.call('restore',{id})
+  await restored.call('rename',{id,title:'Renamed'})
+  for(let i=0;i<2;i++){
+    const {details}=await restored.call('sync',{views:[{id}]})
+    assert.equal(details[id].items[0].text,text)
+    assert.equal(restored.tabs.get(id).items.length,0)
+  }
+  await restored.call('send',{id,text:'next'})
+  const items=JSON.parse(readFileSync(restored.file(id),'utf8')).items
+  assert.deepEqual(items.map(item=>item.text),[text,'reply','next'])
+})

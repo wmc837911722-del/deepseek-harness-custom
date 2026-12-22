@@ -47,6 +47,22 @@ export function useFeed(rpc, panes) {
     const mountedTerminal=activeOnly=>state.current.tabs.some(
       t=>t.mode==='terminal'&&(!activeOnly||t.active)&&ids.current.includes(t.id))
     const needed=()=>document.visibilityState!=='hidden'||mountedTerminal(true)
+    // Minimized chat panes need neither a transcript nor its rendered tree.
+    // A mounted PTY still needs its generation and cursor offsets. Use the
+    // latest frame to distinguish them even during a chat/terminal switch.
+    const wanted=(requested,tabs)=>document.visibilityState!=='hidden' ? requested :
+      requested.filter(id=>tabs.find(t=>t.id===id)?.mode!=='chat')
+    function visibility(){
+      const current=state.current
+      const keep=wanted(ids.current,current.tabs)
+      const entries=Object.entries(current.details)
+      if(entries.some(([id])=>!keep.includes(id))){
+        const details=Object.fromEntries(entries.filter(([id])=>keep.includes(id)))
+        state.current={...current,details}
+        setBoard(state.current)
+      }
+      void poll()
+    }
     async function poll(){
       clearTimeout(timer)
       if (!alive || (!refreshPending && !needed())) return
@@ -61,7 +77,7 @@ export function useFeed(rpc, panes) {
         }
         const {instance,serial,details} = state.current
         const requested=ids.current
-        const views = requested.map(id=>{
+        const views = wanted(requested,state.current.tabs).map(id=>{
           const d = details[id]
           return {id,rev:d?.rev,end:d?.end,generation:d?.generation}
         })
@@ -78,7 +94,8 @@ export function useFeed(rpc, panes) {
           return
         }
         if (frame.instance !== instance || frame.tabs || Object.keys(frame.details).length) {
-          state.current = mergeFrame(state.current,frame,requested)
+          const retained=wanted(requested,frame.tabs||state.current.tabs)
+          state.current = mergeFrame(state.current,frame,retained)
           setBoard(state.current)
         }
         setError('')
@@ -103,12 +120,12 @@ export function useFeed(rpc, panes) {
       if (force) refreshPending = 'requested'
       return poll()
     }
-    document.addEventListener('visibilitychange',poll)
+    document.addEventListener('visibilitychange',visibility)
     void poll()
     return ()=>{
       alive=false
       clearTimeout(timer)
-      document.removeEventListener('visibilitychange',poll)
+      document.removeEventListener('visibilitychange',visibility)
     }
   },[rpc])
   return {board,error,refresh:()=>poke.current(true)}

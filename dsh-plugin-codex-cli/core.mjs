@@ -1,3 +1,4 @@
+import { isProxy } from 'node:util/types'
 import { rustCall } from './rust-core.mjs'
 
 // Preserve the Harness error contract. Never copy a CLI diagnostic or rejected
@@ -8,10 +9,66 @@ export function fromFailure(details) {
 export function failure(code, message) {
   return fromFailure({ code, message })
 }
+
+// Probe only ordinary fields. An accessor, proxy or custom serializer should
+// still be observed once by the normal JSON request, never by a dry run.
+const plain = value => value != null && typeof value === 'object' && !isProxy(value) && !('toJSON' in value)
+const field = (obj, key) => Object.getOwnPropertyDescriptor(obj, key)?.value
+const list = value => Array.isArray(value) && plain(value) && !Object.hasOwn(value, 'constructor')
+  && Object.getPrototypeOf(value) === Array.prototype
+
+// Plain text can dwarf a whole conversation's control metadata. Keep
+// immutable strings local when they only pass through the projection. Rust
+// confirms that a slot is eligible and returns its final coordinates. There
+// is no protocol marker inside user data, and no retained cross-turn state.
+function separateText(args) {
+  if (!plain(args)) return
+  const source = field(args, 'messages')
+  if (!list(source)) return
+  const slots = [], texts = []
+  let messages
+  for (let i = 0; i < source.length; i++) {
+    const msg = field(source, i)
+    if (!plain(msg)) continue
+    const role = field(msg, 'role')
+    if (role !== 'tool' && role !== 'assistant' &&
+        !(role === 'user' && !('source' in msg) && !field(args, 'skills'))) continue
+    const blocks = field(msg, 'content')
+    if (!list(blocks)) continue
+    let content
+    for (let j = 0; j < blocks.length; j++) {
+      const block = field(blocks, j)
+      if (!plain(block) || field(block, 'type') !== 'text') continue
+      const d = Object.getOwnPropertyDescriptor(block, 'text')
+      const text = d?.value
+      if (!d?.enumerable || typeof text !== 'string' || text.length < 65536 || !text.isWellFormed()) continue
+      content ??= Array.prototype.slice.call(blocks)
+      content[j] = { type: 'text', text: null }
+      slots.push([i, j])
+      texts.push(text)
+    }
+    if (content) {
+      messages ??= Array.prototype.slice.call(source)
+      messages[i] = { ...msg, content }
+    }
+  }
+  if (messages) return { args: { ...args, messages, slots }, texts }
+}
+
 export function codex(operation, args) {
-  const response = rustCall('codex.' + operation, args)
+  const detached = operation === 'project' && separateText(args)
+  const response = rustCall('codex.' + operation, detached ? detached.args : args)
   if (response.fault) throw fromFailure(response.fault)
-  return response.value
+  const result = response.value
+  if (detached) {
+    if (result.slots?.length !== detached.texts.length) throw new Error('Incomplete text projection')
+    for (let i = 0; i < result.slots.length; i++) {
+      const [message, block] = result.slots[i]
+      result.input.conversation[message].content[block].text = detached.texts[i]
+    }
+    delete result.slots
+  }
+  return result
 }
 
 export const policy = codex('policy', {})

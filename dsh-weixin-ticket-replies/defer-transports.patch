@@ -1,0 +1,96 @@
+--- a/plugin-src/host/build.mjs
++++ b/plugin-src/host/build.mjs
+@@ -49,4 +49,6 @@
+     ].join('\n'),
+   },
++  // This is a release bundle. Strip development-only dependency checks.
++  define: { 'process.env.NODE_ENV': '"production"' },
+   sourcemap: false,
+   minify: true,
+--- a/src/channels/shared/qrcode.mjs
++++ b/src/channels/shared/qrcode.mjs
+@@ -3,3 +3,3 @@
+ // Native require avoids empty CommonJS re-exports after DSH hot reloads (#537).
+ const require = createRequire(import.meta.url);
+-export default require('qrcode');
++export default { toDataURL: (...args) => require('qrcode').toDataURL(...args) };
+--- a/plugin-src/host/channels/weixin/production.mjs
++++ b/plugin-src/host/channels/weixin/production.mjs
+@@ -3,5 +3,6 @@
+ import { homedir } from 'node:os';
+ import { join, resolve } from 'node:path';
+-import { EnvHttpProxyAgent, fetch as undiciFetch } from 'undici';
++import { createRequire as createChannelRequire } from 'node:module';
++const channelRequire = createChannelRequire(import.meta.url);
+ 
+ import { WeixinConfigStore } from '../../../../src/channels/weixin/config-store.mjs';
+@@ -91,4 +92,5 @@
+     uploadFetchImpl: (url, options) => {
+       // Keep CDN response headers independent of the host's global dispatcher.
++      const { EnvHttpProxyAgent, fetch: undiciFetch } = channelRequire('undici');
+       uploadDispatcher ??= new EnvHttpProxyAgent();
+       return undiciFetch(url, { ...options, dispatcher: uploadDispatcher });
+--- a/src/channels/telegram/telegram-http.mjs
++++ b/src/channels/telegram/telegram-http.mjs
+@@ -1,11 +1,9 @@
+-import {
+-  EnvHttpProxyAgent,
+-  FormData as UndiciFormData,
+-  fetch as undiciFetch,
+-} from 'undici';
++import { createRequire as createChannelRequire } from 'node:module';
++const channelRequire = createChannelRequire(import.meta.url);
+ 
+ const TELEGRAM_CONNECTIONS = 4;
+ 
+ export function createTelegramHttpTransport() {
++  const { EnvHttpProxyAgent, FormData: UndiciFormData, fetch: undiciFetch } = channelRequire('undici');
+   const dispatcher = new EnvHttpProxyAgent({ connections: TELEGRAM_CONNECTIONS });
+   let destroyed = false;
+--- a/src/channels/wecom/wecom-runtime.mjs
++++ b/src/channels/wecom/wecom-runtime.mjs
+@@ -1,4 +1,5 @@
+ import { createConnectionDiagnostics, atConnectionStage } from '../shared/connection-error.mjs';
+-import { WSAuthFailureError, WSClient, WSReconnectExhaustedError } from '@wecom/aibot-node-sdk';
++import { createRequire as createChannelRequire } from 'node:module';
++const channelRequire = createChannelRequire(import.meta.url);
+ 
+ import { createWecomBridgeStatus, WecomHarnessBridge } from './wecom-bridge.mjs';
+@@ -62,5 +63,5 @@
+     connectTimeoutMs = 20_000,
+     maxReconnectAttempts = 10,
+-    createClient = (options) => new WSClient(options),
++    createClient = (options) => new (channelRequire('@wecom/aibot-node-sdk').WSClient)(options),
+     createBridge = (options) => new WecomHarnessBridge(options),
+   }) {
+@@ -175,4 +176,5 @@
+     const onError = (error) => {
+       if (this.#client !== client) return;
++      const { WSAuthFailureError, WSReconnectExhaustedError } = channelRequire('@wecom/aibot-node-sdk');
+       const terminal = error instanceof WSAuthFailureError || error instanceof WSReconnectExhaustedError;
+       if (!authenticated && terminal) readyReject(error);
+--- a/src/channels/wecom/wecom-bridge.mjs
++++ b/src/channels/wecom/wecom-bridge.mjs
+@@ -4,5 +4,7 @@
+ import { imageDownloadLimitMessage } from '../shared/image-prompt.mjs';
+ import { createDeferredDeliveryCoordinator, deferredOutcomeText } from '../shared/deferred-delivery-coordinator.mjs';
+-import { generateReqId } from '@wecom/aibot-node-sdk';
++import { createRequire as createChannelRequire } from 'node:module';
++const channelRequire = createChannelRequire(import.meta.url);
++const generateReqId = (...args) => channelRequire('@wecom/aibot-node-sdk').generateReqId(...args);
+ import { randomUUID } from 'node:crypto';
+ import { wecomSendDiagnostic, wecomSendError } from './send-error.mjs';
+--- a/src/channels/wecom-app/wecom-app-api.mjs
++++ b/src/channels/wecom-app/wecom-app-api.mjs
+@@ -1,3 +1,4 @@
+-import { WecomCrypto } from '@wecom/aibot-node-sdk';
++import { createRequire as createChannelRequire } from 'node:module';
++const channelRequire = createChannelRequire(import.meta.url);
+ 
+ import { t } from '../shared/i18n.mjs';
+@@ -142,4 +143,5 @@
+ 
+ export function createUserCrypto({ token, encodingAESKey, corpId }) {
++  const { WecomCrypto } = channelRequire('@wecom/aibot-node-sdk');
+   return new WecomCrypto(cleanString(token) ?? '', cleanString(encodingAESKey) ?? '', cleanString(corpId) ?? '');
+ }

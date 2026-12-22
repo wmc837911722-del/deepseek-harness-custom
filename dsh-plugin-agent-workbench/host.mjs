@@ -3,6 +3,8 @@ import { requirePrivateDirectory } from './windows/setup/home.mjs'
 import { isWindowsProject } from './project/windows.mjs'
 import { Accounts } from './engines/accounts.mjs'
 import { rustCall } from './rust-core.mjs'
+import { serialize, deserialize } from 'node:v8'
+import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { randomUUID } from 'node:crypto'
 import { basename, join, isAbsolute } from 'node:path'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, statSync, realpathSync, chmodSync } from 'node:fs'
@@ -14,11 +16,31 @@ const capabilities = entry => entry && ({
   name:entry.name, installed:!!entry.command, chat:entry.chat, terminal:entry.terminal,
 })
 
+// Large, inactive transcripts are cold after restore or a successful close.
+// Keep a lossless private memory snapshot instead of reopening session files
+// after the Windows ACL check. Never serialize handles or active streams.
+const cold = new WeakMap()
+function cool(s) {
+  if (s.runtime || s.size < 32768 || !s.items.length) return
+  try {
+    const bytes = deflateRawSync(serialize(s.items), { level: 1 })
+    if (bytes.byteLength >= s.size) return
+    // zlib may return a small view of its full output chunk.
+    cold.set(s, Uint8Array.from(bytes))
+    s.items = []
+  } catch { /* Compression is optional. Keep the original data intact. */ }
+}
+
+function transcript(s) {
+  const bytes = cold.get(s)
+  return bytes ? deserialize(inflateRawSync(bytes)) : s.items
+}
+
 // Keep process handles and transcript buffers out of state transitions.
 function metadata(s) {
   if (!s) return null
   const { runtime, drain, approvals, items, tail, ...fields } = s
-  return { ...fields, active:!!runtime, connected:runtime?.connected, hasHistory:!!items.length, approvals:[...approvals.keys()] }
+  return { ...fields, active:!!runtime, connected:runtime?.connected, hasHistory:!!items.length || cold.has(s), approvals:[...approvals.keys()] }
 }
 
 function rootAt(path) {
@@ -107,6 +129,7 @@ export class Workbench {
       if (!plan) continue
       const s = this.make(t)
       if (plan.interrupted) note(s,'status',plan.interrupted)
+      cool(s)
       tabs.set(id, s)
     }
     // Publish only when every file has been read. Never save a partial board.
@@ -125,7 +148,8 @@ export class Workbench {
     atomic(this.index, {version:1, projects:this.projects, sessions:[...this.tabs.keys()]})
   }
   save(s) {
-    const {id,projectId,agent,profile,mode,title,model,acpLabel,effort,fast,readOnly,native,open,items,truncated,updated} = s
+    const {id,projectId,agent,profile,mode,title,model,acpLabel,effort,fast,readOnly,native,open,truncated,updated} = s
+    const items = transcript(s)
     atomic(this.file(id), {id,projectId,agent,profile,mode,title,model,acpLabel,effort,fast,readOnly,native,open,items,truncated,updated,
       interrupted:policy('interrupted',s.status)})
   }
@@ -134,7 +158,7 @@ export class Workbench {
     s.updated = Date.now()
     this.serial++
     if (persist) {
-      try { this.save(s); s.saveError = false }
+      try { this.save(s); s.saveError = false; cool(s) }
       catch { s.saveError = true }
     }
   }
@@ -160,7 +184,7 @@ export class Workbench {
       if (!delta) continue
       const { skip, ...details } = delta
       out.details[s.id] = skip === undefined
-        ? { ...details, items:s.items, approvals:[...s.approvals.values()] }
+        ? { ...details, items:transcript(s), approvals:[...s.approvals.values()] }
         : { ...details, chunk:s.tail.slice(skip) }
     }
     return out
@@ -321,6 +345,12 @@ export class Workbench {
     const entry = this.agents.find(a=>a.id===s?.agent)
     const action = policy('command', { method, params:p, session:metadata(s), entry:capabilities(entry) })
     if (action.project) this.project(s.projectId)
+    // A view is a temporary projection. Only a new action can edit or append
+    // to the transcript. Reconstitute it before launching a synchronous driver.
+    if (cold.has(s)) {
+      s.items = transcript(s)
+      cold.delete(s)
+    }
     if (action.release) await this.release(s)
     if (action.start) this.start(s,p)
     applyTransition(s,action)

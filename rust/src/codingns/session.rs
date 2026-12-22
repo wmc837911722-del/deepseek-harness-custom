@@ -159,6 +159,54 @@ fn resume(a: &Value) -> Value {
     patch
 }
 
+// Archive is a tombstone. Late turn notifications cannot unarchive it.
+fn next_status(old: &Value, patch: &Value) -> Value {
+    if old == "archived" {
+        json!("archived")
+    } else {
+        patch
+            .as_str()
+            .or_else(|| old.as_str())
+            .map_or_else(|| json!("idle"), Value::from)
+    }
+}
+
+// Scalar updates with no role, provider probe, delegation or other dependent
+// fields. Only normalized changes cross back. Never reuse this path for a
+// different adapter: the full merge drops fields owned by the previous one.
+fn scalar_patch(a: &Value) -> Value {
+    let [agent, previous_status, next_agent, status, mode, title, fields @ ..] = rows(a) else {
+        return Value::Null;
+    };
+    let Some(agent) = agent.as_str() else {
+        return Value::Null;
+    };
+    let names = [
+        "providerSessionId",
+        "modelId",
+        "effortId",
+        "serviceTierId",
+        "providerId",
+        "cwd",
+    ];
+    if next_agent.as_str().is_some_and(|s| adapter(s) != agent) || fields.len() != names.len() {
+        return Value::Null;
+    }
+    let mut patch = json!({"status":next_status(previous_status,status)});
+    if approval::valid(agent, mode) {
+        patch["nativeApprovalMode"] = mode.clone();
+    }
+    if nonempty(title) {
+        patch["title"] = title.clone();
+    }
+    for (key, value) in names.into_iter().zip(fields) {
+        if let Some(value) = text(value) {
+            patch[key] = json!(value);
+        }
+    }
+    patch
+}
+
 fn upsert(a: &Value) -> Value {
     let old = &a["previous"];
     let p = &a["patch"];
@@ -183,15 +231,7 @@ fn upsert(a: &Value) -> Value {
     } else {
         base["createdAt"].clone()
     };
-    // Archive is a tombstone. Late turn notifications cannot unarchive it.
-    next["status"] = if base["status"] == "archived" {
-        json!("archived")
-    } else {
-        p["status"]
-            .as_str()
-            .or_else(|| base["status"].as_str())
-            .map_or_else(|| json!("idle"), Value::from)
-    };
+    next["status"] = next_status(&base["status"], &p["status"]);
     for &k in ROUTE.iter().chain(
         [
             "providerId",
@@ -492,6 +532,7 @@ pub(super) fn dispatch(op: &str, a: Value) -> Result<Value, String> {
         "selection" => selection(&a),
         "resume" => resume(&a),
         "upsert" => upsert(&a),
+        "scalarPatch" => scalar_patch(&a),
         "hydrate" => hydrate(&a),
         "migrate" => migrate(&a),
         "fork" => fork(&a),

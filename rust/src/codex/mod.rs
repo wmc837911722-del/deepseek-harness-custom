@@ -27,9 +27,10 @@ fn array(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 fn count(v: &Value) -> Option<u64> {
-    v.as_f64()
-        .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= MAX_SAFE as f64)
-        .map(|n| n as u64)
+    v.as_f64().and_then(token_count)
+}
+fn token_count(n: f64) -> Option<u64> {
+    (n.fract() == 0.0 && n >= 0.0 && n <= MAX_SAFE as f64).then_some(n as u64)
 }
 fn truthy(v: &Value) -> bool {
     match v {
@@ -70,18 +71,18 @@ pub fn dispatch(op: &str, args: Value) -> Result<Value, String> {
             "catalog":models::catalog(), "environment":models::ENVIRONMENT, "timingHistoryLimit":64,
             "idleMs":180000, "exitGraceMs":300, "frameBytes":scheduler::FRAME_BYTES,
             "catalogMs":30000, "requestMs":15000, "drainMs":250, "legacyFileGraceMs":1000,
-            "imageBatch":2, "maxBackoffLine":4096,
+            "timerLabels":timing::LABELS, "imageBatch":2, "maxBackoffLine":4096,
             "macApps":["ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex","Codex.app/Contents/Resources/codex"],
         })),
         "windows" => windows::dispatch(text(&args["op"]), &args["data"])
             .map_err(|message| fault("INVALID_CONFIG", message)),
         "model" => models::dispatch(&args),
         "project" => conversation::project(args),
-        "directory" => Ok(conversation::directory(
+        "directory" => conversation::directory(
             &args["descriptors"],
             &args["messages"],
             truthy(&args["bot"]),
-        )),
+        ),
         "skillEvidence" => Ok(conversation::evidence(&args)),
         "reply" => reply::dispatch(&args),
         "timer" => Ok(timing::advance(&args)),
